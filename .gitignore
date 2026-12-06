@@ -15,6 +15,9 @@ coverage.out
 cover.html
 *.prof
 
+# Local status handoff
+Status.md
+
 # Local environment and secret files
 .env
 .env.*
