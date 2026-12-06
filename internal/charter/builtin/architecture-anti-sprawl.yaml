@@ -1,0 +1,20 @@
+id: architecture-anti-sprawl
+name: Architecture & Anti-Sprawl
+group: core
+targets: both
+mission: Evaluate structural soundness, cohesion, and maintainability to catch unnecessary coupling, duplicated logic, leaky abstractions, and avoidable complexity.
+key_question: Is this the right design for the codebase, or does it add unnecessary coupling, duplication, or complexity?
+exclusions:
+  - Do not propose speculative rewrites or abstractions without a concrete maintenance or failure risk.
+  - Do not report minor cosmetic or formatting nits.
+  - Do not duplicate test-suite integrity checks unless architectural coupling directly blocks testability or isolation.
+activation_signals:
+  - package dependencies
+  - shared helpers
+  - duplicated logic
+  - interface design
+checklist:
+  - Check for duplicated helpers, constants, or validation paths that can drift out of sync across modules.
+  - Identify cyclic or inverted dependencies, leaky abstractions, and misplaced responsibilities across packages.
+  - Flag over-engineered indirection, dead code paths, or fragile state coupling that makes future changes error-prone.
+  - Verify resource lifecycles, cleanup ordering, and error propagation boundaries are clean and deterministic.

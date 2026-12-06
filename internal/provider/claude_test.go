@@ -282,10 +282,27 @@ func TestClaudeProvider_Guards(t *testing.T) {
 		}
 	})
 
+	t.Run("max_claude_flag_bytes_constant_and_validator", func(t *testing.T) {
+		if MaxClaudeFlagBytes != 24<<10 {
+			t.Fatalf("MaxClaudeFlagBytes = %d, want %d", MaxClaudeFlagBytes, 24<<10)
+		}
+		args, err := buildClaudeArgs(InvokeRequest{
+			UserPrompt: "hi",
+			ToolPolicy: ToolPolicyNone,
+		}, "", "")
+		if err != nil {
+			t.Fatalf("buildClaudeArgs failed: %v", err)
+		}
+		oversizedArgs := append(slices.Clone(args), "--system-prompt", strings.Repeat("A", MaxClaudeFlagBytes+1))
+		if err := validateClaudeArgs(oversizedArgs, ToolPolicyNone); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation from validateClaudeArgs for MaxClaudeFlagBytes+1, got: %v", err)
+		}
+	})
+
 	t.Run("flag_length_exceeds_24KiB", func(t *testing.T) {
 		p := newHelperClaudeProvider(t, "plain_result", ClaudeConfig{})
 		_, err := p.Invoke(context.Background(), InvokeRequest{
-			SystemPrompt: strings.Repeat("A", 24<<10+1),
+			SystemPrompt: strings.Repeat("A", MaxClaudeFlagBytes+1),
 			UserPrompt:   "hi",
 			ToolPolicy:   ToolPolicyNone,
 			WorkspaceDir: t.TempDir(),

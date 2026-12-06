@@ -45,20 +45,14 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 	fs.SetOutput(stderr)
 
 	var (
-		configPath   string
-		profileName  string
-		providerName string
-		modeFlag     string
-		modelFlag    string
-		timeoutFlag  time.Duration
+		configPath string
+		modeFlag   string
+		pf         providerFlags
 	)
 
 	fs.StringVar(&configPath, "config", "", "Path to explicit trusted YAML config file")
-	fs.StringVar(&profileName, "profile", "", "Named provider profile from config (mutually exclusive with --provider)")
-	fs.StringVar(&providerName, "provider", "", "Direct provider: claude, ollama, or mock (mutually exclusive with --profile)")
+	pf.register(fs)
 	fs.StringVar(&modeFlag, "mode", string(evidence.ModeBAR), "Probe mode: bar or car")
-	fs.StringVar(&modelFlag, "model", "", "Override provider model")
-	fs.DurationVar(&timeoutFlag, "timeout", 0, "Override provider timeout (e.g. 30s, 2m)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -70,8 +64,8 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 		return fmt.Errorf("%w: unexpected positional arguments: %s", secerr.ErrValidation, strings.Join(fs.Args(), " "))
 	}
 
-	if profileName != "" && providerName != "" {
-		return fmt.Errorf("%w: --profile and --provider are mutually exclusive", secerr.ErrValidation)
+	if err := pf.validate(fs); err != nil {
+		return err
 	}
 
 	mode := evidence.Mode(modeFlag)
@@ -79,88 +73,22 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 		return err
 	}
 
-	timeoutSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "timeout" {
-			timeoutSet = true
-		}
+	// probe NEVER loads repo-local skeptics.yaml (policyNever -> AllowRepoConfig: false).
+	loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
+		policy:       policyNever,
+		configPath:   configPath,
+		profileName:  pf.profile,
+		providerName: pf.provider,
+		modelFlag:    pf.model,
+		timeoutFlag:  pf.timeout,
 	})
-	if timeoutSet && timeoutFlag <= 0 {
-		return fmt.Errorf("%w: --timeout must be > 0 (got %s)", secerr.ErrValidation, timeoutFlag)
-	}
-
-	if modelFlag != "" {
-		if err := config.ValidateModel(modelFlag); err != nil {
-			return err
-		}
-	}
-
-	// probe NEVER loads repo-local skeptics.yaml (AllowRepoConfig: false).
-	loadOpts := r.buildLoadOptions(config.LoadOptions{
-		AllowRepoConfig:    false,
-		ExplicitConfigPath: configPath,
-		CLI: config.CLIOverrides{
-			Profile: profileName,
-			Model:   modelFlag,
-			Timeout: timeoutFlag,
-		},
-	})
-	cfg, err := config.Load(loadOpts)
 	if err != nil {
 		return err
 	}
 
-	getenv := loadOpts.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-
-	var provCfg provider.ProviderConfig
-	if providerName != "" {
-		pt := config.ProviderType(providerName)
-		if err := pt.Validate(); err != nil {
-			return err
-		}
-		provCfg = provider.ProviderConfig{
-			Provider: string(pt),
-			Model:    modelFlag,
-			Timeout:  timeoutFlag,
-		}
-		switch pt {
-		case config.ProviderClaude:
-			provCfg.ClaudeBinary = getenv("SKEPTICS_CLAUDE_BINARY")
-			if provCfg.Timeout == 0 {
-				provCfg.Timeout = 3 * time.Minute
-			}
-		case config.ProviderOllama:
-			if provCfg.Model == "" {
-				return fmt.Errorf("%w: --model is required when using --provider ollama", secerr.ErrValidation)
-			}
-			provCfg.OllamaHost = getenv("OLLAMA_HOST")
-			if provCfg.OllamaHost == "" {
-				provCfg.OllamaHost = "http://localhost:11434"
-			}
-			if provCfg.Timeout == 0 {
-				provCfg.Timeout = 5 * time.Minute
-			}
-		case config.ProviderMock:
-			if provCfg.Timeout == 0 {
-				provCfg.Timeout = 30 * time.Second
-			}
-		}
-	} else {
-		prof, err := cfg.ResolveProfile(profileName)
-		if err != nil {
-			return err
-		}
-		provCfg = provider.ProviderConfig{
-			Provider:     string(prof.Provider),
-			Model:        prof.Model,
-			Timeout:      prof.Timeout,
-			ClaudeBinary: prof.Claude.Binary,
-			ClaudeEffort: string(prof.Claude.Effort),
-			OllamaHost:   prof.Ollama.Host,
-		}
+	provCfg, err := resolveProviderConfig(loaded.cfg, pf, loaded.getenv)
+	if err != nil {
+		return err
 	}
 
 	// Provide a deterministic probe fixture for the built-in mock provider
@@ -177,7 +105,7 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 	if mode == evidence.ModeBAR {
 		return r.runProbeBAR(ctx, prov, provCfg, stdout, stderr)
 	}
-	return r.runProbeCAR(ctx, prov, provCfg, cfg.StagingCaps.MaxInlineBytes, stdout, stderr)
+	return r.runProbeCAR(ctx, prov, provCfg, loaded.cfg.StagingCaps.MaxInlineBytes, stdout, stderr)
 }
 
 func (r *Runner) runProbeBAR(ctx context.Context, prov provider.Provider, provCfg provider.ProviderConfig, stdout, stderr io.Writer) error {

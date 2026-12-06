@@ -1,0 +1,538 @@
+package report
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/review"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+)
+
+func TestRenderNormalizationAndSequentialIDs(t *testing.T) {
+	// Intentionally unsorted findings, concerns, observations, dismissed, and charter coverage.
+	unsorted := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "diff HEAD~1..HEAD",
+		Provider:      "claude",
+		Model:         "claude-sonnet-4",
+		Charters:      []string{"intent-requirements", "hostile-generalist"},
+		Duration:      2500 * time.Millisecond,
+		Findings: []review.AdjudicatedItem{
+			{
+				ID:                    "WRONG-99",
+				Finding:               "Low finding",
+				Location:              "z.go:10",
+				Severity:              review.SeverityLow,
+				Category:              "cat",
+				Evidence:              "ev low",
+				FailureScenario:       "fs low",
+				Impact:                "imp low",
+				Recommendation:        "rec low",
+				Confidence:            review.ConfidenceHigh,
+				SourceFindingIDs:      []string{"F-003"},
+				AdjudicationRationale: "rat low",
+			},
+			{
+				ID:                    "WRONG-01",
+				Finding:               "Critical medium-conf finding",
+				Location:              "b.go:20",
+				Severity:              review.SeverityCritical,
+				Category:              "cat",
+				Evidence:              "ev crit-med",
+				FailureScenario:       "fs crit-med",
+				Impact:                "imp crit-med",
+				Recommendation:        "rec crit-med",
+				Confidence:            review.ConfidenceMedium,
+				SourceFindingIDs:      []string{"F-002"},
+				AdjudicationRationale: "rat crit-med",
+			},
+			{
+				ID:                    "WRONG-02",
+				Finding:               "Critical high-conf finding",
+				Location:              "a.go:5",
+				Severity:              review.SeverityCritical,
+				Category:              "cat",
+				Evidence:              "ev crit-high",
+				FailureScenario:       "fs crit-high",
+				Impact:                "imp crit-high",
+				Recommendation:        "rec crit-high",
+				Confidence:            review.ConfidenceHigh,
+				SourceFindingIDs:      []string{"F-005", "F-001"},
+				AdjudicationRationale: "rat crit-high",
+			},
+		},
+		Concerns: []review.AdjudicatedItem{
+			{
+				Finding:               "Medium concern",
+				Location:              "c.go:12",
+				Severity:              review.SeverityMedium,
+				Category:              "cat",
+				Evidence:              "ev concern",
+				FailureScenario:       "fs concern",
+				Impact:                "imp concern",
+				Recommendation:        "rec concern",
+				Confidence:            review.ConfidenceMedium,
+				SourceFindingIDs:      []string{"F-004"},
+				AdjudicationRationale: "rat concern",
+			},
+		},
+		Observations: []review.AdjudicatedItem{
+			{
+				Finding:               "Low observation",
+				Location:              "d.go:99",
+				Severity:              review.SeverityLow,
+				Category:              "cat",
+				Evidence:              "ev obs",
+				FailureScenario:       "",
+				Impact:                "imp obs",
+				Recommendation:        "rec obs",
+				Confidence:            review.ConfidenceLow,
+				SourceFindingIDs:      []string{"F-006"},
+				AdjudicationRationale: "rat obs",
+			},
+		},
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "Solid coverage.",
+			CharterCoverage: []review.CharterCoverage{
+				{CharterID: "hostile-generalist", Status: review.CoverageCovered, Notes: "second charter"},
+				{CharterID: "intent-requirements", Status: review.CoverageCovered, Notes: "first charter"},
+			},
+		},
+	}
+
+	md := RenderMarkdown(unsorted)
+
+	idxA1 := strings.Index(md, "### A-001: Critical high-conf finding")
+	idxA2 := strings.Index(md, "### A-002: Critical medium-conf finding")
+	idxA3 := strings.Index(md, "### A-003: Low finding")
+	idxA4 := strings.Index(md, "### A-004: Medium concern")
+	idxA5 := strings.Index(md, "### A-005: Low observation")
+
+	if idxA1 < 0 || idxA2 < 0 || idxA3 < 0 || idxA4 < 0 || idxA5 < 0 {
+		t.Fatalf("missing expected sequential A-001..A-005 headings in markdown:\n%s", md)
+	}
+	if !(idxA1 < idxA2 && idxA2 < idxA3 && idxA3 < idxA4 && idxA4 < idxA5) {
+		t.Fatalf("headings out of deterministic order: A1=%d A2=%d A3=%d A4=%d A5=%d", idxA1, idxA2, idxA3, idxA4, idxA5)
+	}
+	if strings.Contains(md, "WRONG-") {
+		t.Fatalf("expected defensive NormalizeResult to overwrite pre-existing bogus IDs")
+	}
+
+	// Verify RenderJSON also normalizes defensively.
+	raw, err := RenderJSON(unsorted)
+	if err != nil {
+		t.Fatalf("RenderJSON error: %v", err)
+	}
+	var decoded struct {
+		Findings     []review.AdjudicatedItem `json:"findings"`
+		Concerns     []review.AdjudicatedItem `json:"concerns"`
+		Observations []review.AdjudicatedItem `json:"observations"`
+		Coverage     review.CoverageAudit     `json:"coverage_audit"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal error: %v", err)
+	}
+	if len(decoded.Findings) != 3 || decoded.Findings[0].ID != "A-001" || decoded.Findings[1].ID != "A-002" || decoded.Findings[2].ID != "A-003" {
+		t.Fatalf("unexpected JSON findings order/IDs: %+v", decoded.Findings)
+	}
+	if decoded.Findings[0].Finding != "Critical high-conf finding" {
+		t.Fatalf("expected highest severity+confidence first, got %q", decoded.Findings[0].Finding)
+	}
+	if len(decoded.Concerns) != 1 || decoded.Concerns[0].ID != "A-004" {
+		t.Fatalf("unexpected JSON concerns ID: %+v", decoded.Concerns)
+	}
+	if len(decoded.Observations) != 1 || decoded.Observations[0].ID != "A-005" {
+		t.Fatalf("unexpected JSON observations ID: %+v", decoded.Observations)
+	}
+	if len(decoded.Coverage.CharterCoverage) != 2 || decoded.Coverage.CharterCoverage[0].CharterID != "intent-requirements" {
+		t.Fatalf("expected charter coverage ordered by Charters slice, got %+v", decoded.Coverage.CharterCoverage)
+	}
+}
+
+func TestRenderMarkdownFullSnapshotAndFlaggedOmission(t *testing.T) {
+	base := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"intent-requirements", "hostile-generalist"},
+		Duration:      1234 * time.Millisecond,
+		Warnings:      []string{"secondary evidence truncated by 512 bytes"},
+		Findings: []review.AdjudicatedItem{
+			{
+				Finding:               "Missing auth check on admin endpoint",
+				Location:              "docs/spec.md:42",
+				Severity:              review.SeverityHigh,
+				Category:              "security",
+				Evidence:              "Section 3 omits authorization requirement",
+				FailureScenario:       "Unauthenticated caller invokes admin mutation",
+				Impact:                "Privilege escalation",
+				Recommendation:        "Require admin RBAC role before handler execution",
+				Confidence:            review.ConfidenceHigh,
+				SourceFindingIDs:      []string{"F-001", "F-002"},
+				AdjudicationRationale: "Corroborated by two independent reviewers",
+			},
+		},
+		Concerns: []review.AdjudicatedItem{
+			{
+				Finding:               "Unclear retry backoff cap",
+				Location:              "docs/spec.md:88",
+				Severity:              review.SeverityMedium,
+				Category:              "reliability",
+				Evidence:              "Retries specified without upper bound",
+				FailureScenario:       "Retry storm during upstream outage",
+				Impact:                "Cascading latency",
+				Recommendation:        "Document explicit max backoff and jitter",
+				Confidence:            review.ConfidenceMedium,
+				SourceFindingIDs:      []string{"F-003"},
+				AdjudicationRationale: "Needs clarification from author",
+			},
+		},
+		Observations: []review.AdjudicatedItem{
+			{
+				Finding:               "Observation without failure scenario",
+				Location:              "docs/spec.md:10",
+				Severity:              review.SeverityLow,
+				Category:              "clarity",
+				Evidence:              "Acronym used before definition",
+				FailureScenario:       "",
+				Impact:                "Minor reader friction",
+				Recommendation:        "Expand acronym on first use",
+				Confidence:            review.ConfidenceHigh,
+				SourceFindingIDs:      []string{"F-004"},
+				AdjudicationRationale: "Informational polish",
+			},
+			{
+				Finding:               "Observation with failure scenario",
+				Location:              "docs/spec.md:120",
+				Severity:              review.SeverityLow,
+				Category:              "maintainability",
+				Evidence:              "Two glossary sections exist",
+				FailureScenario:       "Future edits update only one glossary causing drift",
+				Impact:                "Inconsistent terminology",
+				Recommendation:        "Consolidate into one glossary",
+				Confidence:            review.ConfidenceMedium,
+				SourceFindingIDs:      []string{"F-005"},
+				AdjudicationRationale: "Non-blocking improvement",
+			},
+		},
+		Dismissed: []review.DismissedItem{
+			{
+				SourceFindingIDs: []string{"F-006"},
+				Reason:           "Contradicted by section 1.2 which explicitly defines the timeout.",
+			},
+		},
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "All active charters completed with high signal.",
+			CharterCoverage: []review.CharterCoverage{
+				{CharterID: "intent-requirements", Status: review.CoverageCovered, Notes: "Checked all requirements"},
+				{CharterID: "hostile-generalist", Status: review.CoveragePartial, Notes: "Secondary context truncated"},
+			},
+			BlindSpots:           []string{"Runtime load behavior not visible in spec"},
+			RecommendedFollowups: []string{"Add benchmark acceptance criteria"},
+		},
+	}
+
+	// Without Flagged outputs, Flagged section must be omitted.
+	mdNoFlagged := RenderMarkdown(base)
+	mustContain := []string{
+		"# Skeptics' Council Review Report",
+		"docs/spec.md",
+		"secondary evidence truncated by 512 bytes",
+		"## Findings (Actionable)",
+		"### A-001: Missing auth check on admin endpoint",
+		"F-001, F-002",
+		"## Concerns (Investigate)",
+		"### A-002: Unclear retry backoff cap",
+		"## Observations (Informational)",
+		"### A-003: Observation without failure scenario",
+		"### A-004: Observation with failure scenario",
+		"Future edits update only one glossary causing drift",
+		"## Coverage & Blind-Spot Audit",
+		"All active charters completed with high signal.",
+		"Runtime load behavior not visible in spec",
+		"Add benchmark acceptance criteria",
+		"## Dismissed Candidates",
+		"Contradicted by section 1.2",
+	}
+	for _, want := range mustContain {
+		if !strings.Contains(mdNoFlagged, want) {
+			t.Errorf("expected markdown to contain %q\nfull output:\n%s", want, mdNoFlagged)
+		}
+	}
+	if strings.Contains(mdNoFlagged, "## Flagged / Unrepairable Outputs") {
+		t.Errorf("expected Flagged section to be omitted when Flagged is empty")
+	}
+
+	// Verify Failure Scenario is omitted for A-003 (empty) and present for A-004 (non-empty).
+	a3Start := strings.Index(mdNoFlagged, "### A-003: Observation without failure scenario")
+	a4Start := strings.Index(mdNoFlagged, "### A-004: Observation with failure scenario")
+	covStart := strings.Index(mdNoFlagged, "## Coverage & Blind-Spot Audit")
+	if a3Start < 0 || a4Start < 0 || covStart < 0 {
+		t.Fatalf("missing observation/coverage markers")
+	}
+	a3Block := mdNoFlagged[a3Start:a4Start]
+	a4Block := mdNoFlagged[a4Start:covStart]
+	if strings.Contains(a3Block, "Failure Scenario") {
+		t.Errorf("expected empty Failure Scenario to be omitted in Observation A-003:\n%s", a3Block)
+	}
+	if !strings.Contains(a4Block, "**Failure Scenario:** Future edits update only one glossary causing drift") {
+		t.Errorf("expected non-empty Failure Scenario to be rendered in Observation A-004:\n%s", a4Block)
+	}
+
+	// With Flagged outputs present, Flagged section must render.
+	withFlagged := base
+	withFlagged.Flagged = []review.FlaggedOutput{
+		{
+			Stage:      "stage2",
+			CharterID:  "ruleset-compliance",
+			Error:      "schema validation failed: missing findings",
+			RawExcerpt: `{"broken": true}`,
+		},
+	}
+	mdWithFlagged := RenderMarkdown(withFlagged)
+	if !strings.Contains(mdWithFlagged, "## Flagged / Unrepairable Outputs") {
+		t.Fatalf("expected Flagged section when Flagged is non-empty")
+	}
+	if !strings.Contains(mdWithFlagged, "ruleset-compliance") || !strings.Contains(mdWithFlagged, `{"broken": true}`) {
+		t.Fatalf("expected flagged charter and raw excerpt in markdown:\n%s", mdWithFlagged)
+	}
+}
+
+func TestRenderMarkdownAdversarialEscapingAndDynamicFence(t *testing.T) {
+	// Multi-byte excerpt exceeding 2 KiB plus quadruple backticks.
+	longMultiByte := strings.Repeat("é", review.ExcerptMaxBytes) // 4 KiB of 2-byte UTF-8 runes
+
+	res := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "repo",
+		Provider:      "mock",
+		Model:         "mock",
+		Charters:      []string{"hostile-generalist"},
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "Audit complete.",
+			CharterCoverage: []review.CharterCoverage{
+				{
+					CharterID: "hostile-generalist",
+					Status:    review.CoveragePartial,
+					Notes:     "col1 | col2\r\nline2\nline3\rline4",
+				},
+			},
+		},
+		Dismissed: []review.DismissedItem{
+			{
+				SourceFindingIDs: []string{"F-001"},
+				Reason:           "bad | pipe\nwith newline",
+			},
+		},
+		Flagged: []review.FlaggedOutput{
+			{
+				Stage:      "stage2",
+				CharterID:  "c1",
+				Error:      "malformed",
+				RawExcerpt: "before\n```\ninner triple\n```\nafter",
+			},
+			{
+				Stage:      "stage3",
+				CharterID:  "c2",
+				Error:      "malformed quad",
+				RawExcerpt: "before\n````json\n{\"a\":1}\n````\nafter",
+			},
+			{
+				Stage:      "stage2",
+				CharterID:  "c3",
+				Error:      "oversized utf8",
+				RawExcerpt: longMultiByte,
+			},
+		},
+	}
+
+	md := RenderMarkdown(res)
+
+	// Table cell escaping: pipes escaped, CRLF/LF/CR collapsed to spaces.
+	if !strings.Contains(md, `col1 \| col2 line2 line3 line4`) {
+		t.Errorf("expected CharterCoverage Notes cell to escape '|' and collapse newlines:\n%s", md)
+	}
+	if !strings.Contains(md, `bad \| pipe with newline`) {
+		t.Errorf("expected Dismissed Reason cell to escape '|' and collapse newlines:\n%s", md)
+	}
+
+	// Dynamic code fence for triple backticks must use at least 4 backticks.
+	if !strings.Contains(md, "````text\nbefore\n```\ninner triple\n```\nafter\n````") {
+		t.Errorf("expected 4-backtick dynamic fence around triple-backtick excerpt:\n%s", md)
+	}
+
+	// Dynamic code fence for quadruple backticks must use at least 5 backticks.
+	if !strings.Contains(md, "`````text\nbefore\n````json\n{\"a\":1}\n````\nafter\n`````") {
+		t.Errorf("expected 5-backtick dynamic fence around quadruple-backtick excerpt:\n%s", md)
+	}
+
+	// UTF-8 validity and truncation guard for oversized excerpt.
+	if !utf8.ValidString(md) {
+		t.Errorf("rendered markdown contains invalid UTF-8")
+	}
+	if strings.Contains(md, longMultiByte) {
+		t.Errorf("expected oversized raw excerpt to be truncated to ExcerptMaxBytes")
+	}
+}
+
+func TestRenderJSONContractAndNonNullEmptySlices(t *testing.T) {
+	// Zero-value slices everywhere to verify [] serialization (never null).
+	empty := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/prd.md",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Duration:      42 * time.Millisecond,
+	}
+
+	raw, err := RenderJSON(empty)
+	if err != nil {
+		t.Fatalf("RenderJSON error: %v", err)
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("json.Unmarshal top-level error: %v", err)
+	}
+
+	requiredKeys := []string{
+		"schema_version",
+		"mode",
+		"target_summary",
+		"provider",
+		"model",
+		"charters",
+		"duration_ms",
+		"warnings",
+		"findings",
+		"concerns",
+		"observations",
+		"dismissed",
+		"coverage_audit",
+		"flagged_outputs",
+	}
+	for _, k := range requiredKeys {
+		if _, ok := top[k]; !ok {
+			t.Errorf("missing required top-level JSON key %q", k)
+		}
+	}
+	if len(top) != len(requiredKeys) {
+		t.Errorf("expected exactly %d top-level keys, got %d: %v", len(requiredKeys), len(top), top)
+	}
+
+	var version int
+	if err := json.Unmarshal(top["schema_version"], &version); err != nil || version != 1 {
+		t.Errorf("expected schema_version == 1, got %s (err=%v)", string(top["schema_version"]), err)
+	}
+
+	var durationMs int64
+	if err := json.Unmarshal(top["duration_ms"], &durationMs); err != nil || durationMs != 42 {
+		t.Errorf("expected duration_ms == 42, got %s (err=%v)", string(top["duration_ms"]), err)
+	}
+
+	// All top-level array fields must be literal "[]" (never "null").
+	arrayKeys := []string{"charters", "warnings", "findings", "concerns", "observations", "dismissed", "flagged_outputs"}
+	for _, k := range arrayKeys {
+		if strings.TrimSpace(string(top[k])) != "[]" {
+			t.Errorf("expected top-level %q to serialize as [], got %s", k, string(top[k]))
+		}
+	}
+
+	// Nested coverage_audit arrays must also be literal "[]" (never "null").
+	var cov map[string]json.RawMessage
+	if err := json.Unmarshal(top["coverage_audit"], &cov); err != nil {
+		t.Fatalf("unmarshal coverage_audit: %v", err)
+	}
+	for _, k := range []string{"charter_coverage", "blind_spots", "recommended_followups"} {
+		if strings.TrimSpace(string(cov[k])) != "[]" {
+			t.Errorf("expected coverage_audit.%s to serialize as [], got %s", k, string(cov[k]))
+		}
+	}
+}
+
+func TestParseFailOn(t *testing.T) {
+	valid := []struct {
+		in   string
+		want review.Severity
+	}{
+		{"critical", review.SeverityCritical},
+		{"high", review.SeverityHigh},
+		{"medium", review.SeverityMedium},
+		{"low", review.SeverityLow},
+	}
+	for _, tc := range valid {
+		got, err := ParseFailOn(tc.in)
+		if err != nil {
+			t.Errorf("ParseFailOn(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Errorf("ParseFailOn(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalid := []string{"", " ", "HIGH", "Critical", "medium ", " low", "urgent", "info"}
+	for _, in := range invalid {
+		_, err := ParseFailOn(in)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Errorf("ParseFailOn(%q) error = %v, want secerr.ErrValidation", in, err)
+		}
+	}
+}
+
+func TestCheckFailOnMatrixAndTierIsolation(t *testing.T) {
+	severities := []review.Severity{
+		review.SeverityCritical,
+		review.SeverityHigh,
+		review.SeverityMedium,
+		review.SeverityLow,
+	}
+
+	for _, findingSev := range severities {
+		res := review.Result{
+			Findings: []review.AdjudicatedItem{
+				{Severity: findingSev, Finding: "test"},
+			},
+		}
+		for _, threshold := range severities {
+			err := CheckFailOn(res, threshold)
+			wantErr := review.SeverityRank(findingSev) <= review.SeverityRank(threshold)
+			if wantErr && !errors.Is(err, secerr.ErrFindingsThreshold) {
+				t.Errorf("CheckFailOn(finding=%s, threshold=%s) = %v, want ErrFindingsThreshold", findingSev, threshold, err)
+			}
+			if !wantErr && err != nil {
+				t.Errorf("CheckFailOn(finding=%s, threshold=%s) = %v, want nil", findingSev, threshold, err)
+			}
+		}
+	}
+
+	// Critical Concerns and Critical Observations MUST NEVER trigger ErrFindingsThreshold.
+	nonBlocking := review.Result{
+		Concerns: []review.AdjudicatedItem{
+			{Severity: review.SeverityCritical, Finding: "critical concern"},
+		},
+		Observations: []review.AdjudicatedItem{
+			{Severity: review.SeverityCritical, Finding: "critical observation"},
+		},
+	}
+	for _, threshold := range severities {
+		if err := CheckFailOn(nonBlocking, threshold); err != nil {
+			t.Errorf("CheckFailOn(concerns/observations only, threshold=%s) = %v, want nil", threshold, err)
+		}
+	}
+
+	// Empty findings returns nil.
+	if err := CheckFailOn(review.Result{}, review.SeverityLow); err != nil {
+		t.Errorf("CheckFailOn(empty, low) = %v, want nil", err)
+	}
+
+	// Invalid threshold passed directly returns ErrValidation.
+	if err := CheckFailOn(review.Result{}, review.Severity("HIGH")); !errors.Is(err, secerr.ErrValidation) {
+		t.Errorf("CheckFailOn(invalid threshold) = %v, want ErrValidation", err)
+	}
+}

@@ -1,0 +1,20 @@
+id: ruleset-compliance
+name: Ruleset Compliance
+group: core
+targets: both
+mission: Audit strict compliance with documented project rules, specs, invariants, trust boundaries, and package ownership contracts.
+key_question: Does this genuinely comply with documented project rules, specs, and ownership boundaries?
+exclusions:
+  - Do not invent undocumented rules or enforce personal style preferences.
+  - Do not treat legacy code behavior as proof that a documented rule can be bypassed.
+  - Do not duplicate general architectural critiques unless a documented rule, contract, or invariant is violated.
+activation_signals:
+  - project rules
+  - specs
+  - trust boundaries
+  - ownership contracts
+checklist:
+  - Cross-check every documented rule, invariant, and security or isolation constraint against the target artifact.
+  - Verify that package boundaries, error taxonomies, exit codes, and interface contracts match the governing spec.
+  - Detect subtle loopholes, missing runtime or compile-time guards, or weakened checks that allow rule violations.
+  - Confirm that required documentation or metadata updates mandated by project rules are accounted for.

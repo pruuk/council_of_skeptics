@@ -17,8 +17,11 @@ import (
 )
 
 const (
-	maxClaudeFlagBytes   = 24 << 10 // 24 KiB (stays safely below Windows 32 KiB CreateProcessW limit)
-	carReadOnlyToolList  = "Read,Glob,Grep"
+	// MaxClaudeFlagBytes is the maximum combined byte length permitted for
+	// --system-prompt and --json-schema flags passed to the Claude CLI
+	// (stays safely below the Windows 32 KiB CreateProcessW command-line limit).
+	MaxClaudeFlagBytes  = 24 << 10
+	carReadOnlyToolList = "Read,Glob,Grep"
 )
 
 // ClaudeConfig configures the headless Claude Code CLI adapter.
@@ -232,8 +235,8 @@ func buildClaudeArgs(req InvokeRequest, defaultModel, effort string) ([]string, 
 	if err := req.ToolPolicy.Validate(); err != nil {
 		return nil, err
 	}
-	if total := len(req.SystemPrompt) + len(req.JSONSchema); total > maxClaudeFlagBytes {
-		return nil, fmt.Errorf("%w: claude --system-prompt + --json-schema (%d bytes) exceeds %d byte limit", secerr.ErrValidation, total, maxClaudeFlagBytes)
+	if total := len(req.SystemPrompt) + len(req.JSONSchema); total > MaxClaudeFlagBytes {
+		return nil, fmt.Errorf("%w: claude --system-prompt + --json-schema (%d bytes) exceeds %d byte limit", secerr.ErrValidation, total, MaxClaudeFlagBytes)
 	}
 
 	args := []string{
@@ -356,8 +359,8 @@ func validateClaudeArgs(args []string, policy ToolPolicy) error {
 		}
 	}
 
-	if total := len(seenVal["--system-prompt"]) + len(seenVal["--json-schema"]); total > maxClaudeFlagBytes {
-		return fmt.Errorf("%w: claude --system-prompt + --json-schema (%d bytes) exceeds %d byte limit", secerr.ErrValidation, total, maxClaudeFlagBytes)
+	if total := len(seenVal["--system-prompt"]) + len(seenVal["--json-schema"]); total > MaxClaudeFlagBytes {
+		return fmt.Errorf("%w: claude --system-prompt + --json-schema (%d bytes) exceeds %d byte limit", secerr.ErrValidation, total, MaxClaudeFlagBytes)
 	}
 
 	return nil

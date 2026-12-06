@@ -1,0 +1,20 @@
+id: test-integrity
+name: Test Integrity
+group: core
+targets: code
+mission: Verify that tests genuinely prove correctness and catch regressions rather than encoding tautologies, weak assertions, mocks that hide bugs, or untested failure paths.
+key_question: What broken implementation could still pass this test suite?
+exclusions:
+  - Do not demand arbitrary coverage percentages or redundant boilerplate tests.
+  - Do not critique production code style unrelated to testability or verification gaps.
+  - Do not treat passing tests as sufficient if assertions are weakened or critical failure modes are unexercised.
+activation_signals:
+  - unit tests
+  - integration tests
+  - mocks and stubs
+  - error-path coverage
+checklist:
+  - Identify broken implementations, inverted guards, or dropped checks that would still pass the current tests.
+  - Check for weakened assertions, ignored error values, overly permissive mocks, or tests that only verify mock wiring.
+  - Verify that negative cases, boundary inputs, concurrency races, and cleanup/error paths are explicitly asserted.
+  - Flag flaky timing assumptions, shared mutable test state, or platform-dependent test blind spots.

@@ -9,14 +9,14 @@ Owns the pluggable LLM provider abstraction (`Provider` interface with `Name()`,
 - `schema.go`: Shared `ValidateJSON(schemaBytes, payload []byte) error` backed by `github.com/santhosh-tekuri/jsonschema/v6`.
 - `mock.go`: `MockProvider` with configurable `SupportsReadOnlyTools`, deterministic JSON/custom responses, and injectable sentinel errors.
 - `ollama.go`: `OllamaProvider` (`SupportsReadOnlyTools: false`), `NormalizeOllamaHost`, hardened `http.Client` (no redirects, 8 MiB response cap), `POST /api/chat` (`stream: false`, `think: false` when `JSONSchema` is set), and timeout/404/schema error mapping.
-- `claude.go`: `ClaudeProvider` (`SupportsReadOnlyTools: true`), strict headless isolation flags (`buildClaudeArgs` / `validateClaudeArgs`), case-insensitive Windows/Unix env allowlist (`filterClaudeEnv`), bounded concurrent stdout/stderr capture (`boundedWriter`), and Claude JSON envelope parsing.
+- `claude.go`: `ClaudeProvider` (`SupportsReadOnlyTools: true`), exported `MaxClaudeFlagBytes` (`24 << 10`), strict headless isolation flags (`buildClaudeArgs` / `validateClaudeArgs`), case-insensitive Windows/Unix env allowlist (`filterClaudeEnv`), bounded concurrent stdout/stderr capture (`boundedWriter`), and Claude JSON envelope parsing.
 - `shim.go`, `shim_windows.go`, `shim_other.go`: Pure OS-independent `.cmd` shim parser (`parseCmdShim`) and platform binary resolution (never invokes `cmd /c` or `powershell`).
 - `proc_windows.go`, `proc_unix.go`: Process-tree isolation and reaping (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Windows Job Object / Unix `Setpgid` + `syscall.Kill(-pid, SIGKILL)`).
 
 ## Invariants & Guards
 - Compile-time interface assertions: `var _ Provider = (*MockProvider)(nil)`, `(*OllamaProvider)(nil)`, `(*ClaudeProvider)(nil)`.
 - `ClaudeProvider.Invoke` fails closed (`secerr.ErrIsolation`) if `req.WorkspaceDir == ""` (never inherits host CWD).
-- `buildClaudeArgs` / `validateClaudeArgs` return typed errors (never panic) if `--bare` is present, any required isolation flag is missing, or `--system-prompt` + `--json-schema` exceeds 24 KiB.
+- `buildClaudeArgs` / `validateClaudeArgs` return typed errors (never panic) if `--bare` is present, any required isolation flag is missing, or `--system-prompt` + `--json-schema` exceeds `MaxClaudeFlagBytes` (`24 << 10`, 24 KiB).
 - `filterClaudeEnv` matches keys case-insensitively (`strings.ToUpper`) to preserve Windows mixed-case essentials (`Path`, `SystemRoot`) while explicitly stripping `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, and non-allowlisted host secrets.
 - `ClaudeProvider.Invoke` always reaps the child process tree (`cmd.Wait()` bounded by `WaitDelay` + Job Object / process-group kill) **before returning**, so immediate `os.RemoveAll(wsDir)` succeeds on Windows.
 - `OllamaProvider` checks `!strings.Contains(raw, "://")` before `url.Parse`, normalizes `0.0.0.0` → `127.0.0.1`, disables HTTP redirects, caps response bodies at 8 MiB, and maps both `*url.Error` and direct `context.DeadlineExceeded` body-read errors to `ErrTimeout`.

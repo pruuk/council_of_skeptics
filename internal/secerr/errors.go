@@ -14,6 +14,8 @@ var (
 	ErrIsolation = errors.New("isolation violation")
 	// ErrInterrupted indicates execution was terminated by an OS interrupt signal (SIGINT/SIGTERM).
 	ErrInterrupted = errors.New("interrupted")
+	// ErrFindingsThreshold indicates review findings met or exceeded the configured --fail-on severity threshold.
+	ErrFindingsThreshold = errors.New("findings threshold exceeded")
 )
 
 // ExitCode maps an error to a deterministic CLI exit code using strict precedence:
@@ -21,6 +23,7 @@ var (
 //   - ErrInterrupted -> 130 (never mapped from raw context.Canceled)
 //   - ErrTrustBoundary or ErrIsolation -> 3
 //   - ErrValidation -> 2
+//   - ErrFindingsThreshold -> 4
 //   - any other non-nil error -> 1
 func ExitCode(err error) int {
 	if err == nil {
@@ -34,6 +37,9 @@ func ExitCode(err error) int {
 	}
 	if errors.Is(err, ErrValidation) {
 		return 2
+	}
+	if errors.Is(err, ErrFindingsThreshold) {
+		return 4
 	}
 	return 1
 }

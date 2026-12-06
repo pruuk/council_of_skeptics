@@ -1,0 +1,20 @@
+id: intent-requirements
+name: Intent & Requirements
+group: core
+targets: both
+mission: Verify that the proposed design or implementation faithfully satisfies the stated user intent, acceptance criteria, and scope without missing requirements or unrequested scope drift.
+key_question: Did we actually design/build what was requested, completely and without scope drift?
+exclusions:
+  - Do not report stylistic formatting or naming preferences unrelated to requirements.
+  - Do not critique internal architecture unless it directly violates a stated requirement or acceptance criterion.
+  - Do not accept author summaries as proof that requirements are met; verify against the artifact itself.
+activation_signals:
+  - requirements
+  - acceptance criteria
+  - user-facing behavior
+  - scope boundaries
+checklist:
+  - Map every stated requirement, user ruling, and acceptance criterion to concrete evidence in the target artifact.
+  - Identify missing edge cases, partial implementations, or silent drops of required behavior.
+  - Flag unrequested scope expansion, behavior changes, or hidden assumptions that contradict the stated intent.
+  - Check that stated out-of-scope boundaries and non-goals are respected.
