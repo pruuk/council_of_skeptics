@@ -1,0 +1,136 @@
+// Package cli implements the Council of Skeptics command-line subcommands
+// (stage, probe, version), flag parsing, and output formatting.
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/pruuk/council_of_skeptics/internal/config"
+	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+)
+
+// Version is the CLI version string, overridable at build time via -ldflags.
+var Version = "0.1.0-dev"
+
+// Runner executes CLI subcommands with injectable dependencies for testing.
+type Runner struct {
+	// ProviderFactory constructs a Provider from ProviderConfig. Defaults to provider.New.
+	ProviderFactory func(cfg provider.ProviderConfig) (provider.Provider, error)
+	// LoadOptionsHook allows tests to customize config.LoadOptions (e.g. DisableUserConfig, Getenv).
+	LoadOptionsHook func(opts *config.LoadOptions)
+	// OnWorkspace is an optional observer invoked with a staged workspace directory before Close().
+	OnWorkspace func(dir string)
+}
+
+// DefaultRunner returns a Runner wired with production defaults.
+func DefaultRunner() *Runner {
+	return &Runner{
+		ProviderFactory: provider.New,
+	}
+}
+
+// Run executes the CLI using production defaults.
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	return DefaultRunner().Run(ctx, args, stdout, stderr)
+}
+
+// Run dispatches the top-level subcommand (stage, probe, version).
+func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if r == nil {
+		r = DefaultRunner()
+	}
+	if r.ProviderFactory == nil {
+		r.ProviderFactory = provider.New
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
+	if len(args) == 0 {
+		printRootUsage(stderr)
+		return fmt.Errorf("%w: missing subcommand (expected: stage, probe, version)", secerr.ErrValidation)
+	}
+
+	switch args[0] {
+	case "-h", "--help", "help":
+		printRootUsage(stdout)
+		return nil
+	case "stage":
+		return r.runStage(ctx, args[1:], stdout, stderr)
+	case "probe":
+		return r.runProbe(ctx, args[1:], stdout, stderr)
+	case "version":
+		return r.runVersion(args[1:], stdout, stderr)
+	default:
+		printRootUsage(stderr)
+		return fmt.Errorf("%w: unknown subcommand %q (expected: stage, probe, version)", secerr.ErrValidation, args[0])
+	}
+}
+
+func (r *Runner) runVersion(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("%w: %v", secerr.ErrValidation, err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected arguments for version: %s", secerr.ErrValidation, strings.Join(fs.Args(), " "))
+	}
+	fmt.Fprintf(stdout, "skeptics %s\n", Version)
+	return nil
+}
+
+// TranslateSignalError wraps err with secerr.ErrInterrupted when sigCtx was
+// canceled by an OS signal (SIGINT/SIGTERM), ensuring secerr.ExitCode returns 130.
+func TranslateSignalError(sigCtx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if sigCtx != nil && sigCtx.Err() != nil && !errors.Is(err, secerr.ErrInterrupted) {
+		return fmt.Errorf("%w: %v", secerr.ErrInterrupted, err)
+	}
+	return err
+}
+
+func printRootUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: skeptics <command> [flags]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Commands:")
+	fmt.Fprintln(w, "  stage    Stage an isolated, read-only evidence workspace (BAR or CAR)")
+	fmt.Fprintln(w, "  probe    Verify provider connectivity, isolation flags, and structured JSON output")
+	fmt.Fprintln(w, "  version  Print CLI version")
+}
+
+// stringSliceFlag implements flag.Value for repeatable string flags (--target, --rules).
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("flag value must not be empty")
+	}
+	*s = append(*s, val)
+	return nil
+}
+
+func (r *Runner) buildLoadOptions(opts config.LoadOptions) config.LoadOptions {
+	if r.LoadOptionsHook != nil {
+		r.LoadOptionsHook(&opts)
+	}
+	return opts
+}

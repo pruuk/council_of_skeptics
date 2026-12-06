@@ -1,0 +1,27 @@
+# Built binaries and compiled artifacts
+/skeptics
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Coverage and profiling
+coverage.txt
+coverage.out
+*.coverprofile
+cover.html
+*.prof
+
+# Local environment and secret files
+.env
+.env.*
+!.env.example
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

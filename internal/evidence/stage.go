@@ -1,0 +1,746 @@
+package evidence
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+)
+
+var errSurroundingCapReached = errors.New("surrounding cap reached")
+
+// Stage builds an immutable, read-only staged evidence workspace according to
+// req.Mode (ModeBAR or ModeCAR) and returns a StagedWorkspace whose Close()
+// restores writable permissions and deletes the temporary directory.
+func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := req.Mode.Validate(); err != nil {
+		return nil, err
+	}
+	caps, err := req.Caps.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	if req.Task != "" && req.TaskFile != "" {
+		return nil, fmt.Errorf("%w: --task and --task-file are mutually exclusive", secerr.ErrValidation)
+	}
+	diffSpec := strings.TrimSpace(req.DiffSpec)
+	if len(req.Targets) == 0 && diffSpec == "" {
+		return nil, fmt.Errorf("%w: at least one target or diff must be provided", secerr.ErrValidation)
+	}
+
+	wsDir, err := os.MkdirTemp("", "skeptics-stage-*")
+	if err != nil {
+		return nil, fmt.Errorf("create staging directory: %w", err)
+	}
+
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = cleanupWorkspaceDir(wsDir)
+		}
+	}()
+
+	s := &stager{
+		wsDir:       wsDir,
+		caps:        caps,
+		manifest:    Manifest{Mode: req.Mode},
+		touchedDirs: make(map[string]struct{}),
+		git:         newSafeGitRunner(),
+	}
+
+	// Resolve canonical repo root if needed (CAR mode or diff requested).
+	repoRoot := req.RepoRoot
+	if repoRoot == "" && (req.Mode == ModeCAR || diffSpec != "") {
+		repoRoot = "."
+	}
+	var canonRepoRoot string
+	if req.Mode == ModeCAR {
+		absRepo, err := filepath.Abs(repoRoot)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolve repo root %q: %v", secerr.ErrValidation, repoRoot, err)
+		}
+		canonRepoRoot, err = filepath.EvalSymlinks(absRepo)
+		if err != nil {
+			return nil, fmt.Errorf("%w: canonicalize repo root %q: %v", secerr.ErrValidation, repoRoot, err)
+		}
+		info, err := os.Stat(canonRepoRoot)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%w: repo root %q is not a directory", secerr.ErrValidation, repoRoot)
+		}
+		s.canonRepoRoot = canonRepoRoot
+	}
+
+	// 1. Task (meta/task.md)
+	if err := s.stageTask(req.Task, req.TaskFile); err != nil {
+		return nil, err
+	}
+
+	// 2. Rules (rules/<nn>-<base>)
+	if err := s.stageRules(req.Rules); err != nil {
+		return nil, err
+	}
+
+	// 3. Diff (diff/changes.patch)
+	if diffSpec != "" {
+		if err := s.stageDiff(ctx, repoRoot, diffSpec, len(req.Targets) == 0); err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. Explicit Targets (targets/<nn>-<base> or targets/<nn>-<sanitized-dir>/<rel>)
+	if err := s.stageTargets(ctx, req.Targets); err != nil {
+		return nil, err
+	}
+
+	// 5 & 6. CAR Repo Context: context.md -> Surrounding Repo Files (touched dirs first, then lexicographical)
+	if req.Mode == ModeCAR {
+		if err := s.stageCARRepoContext(ctx, canonRepoRoot, req.ExtraExcludeGlobs); err != nil {
+			return nil, err
+		}
+	}
+
+	// Lock down staged workspace permissions bottom-up.
+	if err := lockDownWorkspace(wsDir); err != nil {
+		return nil, fmt.Errorf("lock down staged workspace: %w", err)
+	}
+
+	succeeded = true
+	return &StagedWorkspace{
+		Dir:                   wsDir,
+		Mode:                  req.Mode,
+		Manifest:              s.manifest,
+		defaultMaxInlineBytes: caps.MaxInlineBytes,
+	}, nil
+}
+
+type stager struct {
+	wsDir         string
+	caps          Caps
+	manifest      Manifest
+	canonRepoRoot string
+	touchedDirs   map[string]struct{}
+	git           *safeGitRunner
+}
+
+func (s *stager) stageTask(taskText, taskFile string) error {
+	if taskText != "" {
+		_, err := s.writeStagedFile("meta/task.md", RoleTask, []byte(taskText), true)
+		return err
+	}
+	if taskFile == "" {
+		return nil
+	}
+	if matched, rule := IsSecretPath(taskFile); matched {
+		return fmt.Errorf("%w: task file %q matches secret denylist (%s)", secerr.ErrIsolation, taskFile, rule)
+	}
+	data, err := ReadStandaloneFile(taskFile, s.caps.MaxFileBytes)
+	if err != nil {
+		return err
+	}
+	_, err = s.writeStagedFile("meta/task.md", RoleTask, data, true)
+	return err
+}
+
+func (s *stager) stageRules(rules []string) error {
+	for i, rulePath := range rules {
+		if matched, rule := IsSecretPath(rulePath); matched {
+			return fmt.Errorf("%w: rule file %q matches secret denylist (%s)", secerr.ErrIsolation, rulePath, rule)
+		}
+		data, err := ReadStandaloneFile(rulePath, s.caps.MaxFileBytes)
+		if err != nil {
+			return err
+		}
+		rel := fmt.Sprintf("rules/%02d-%s", i+1, sanitizeSegment(filepath.Base(rulePath)))
+		if _, err := s.writeStagedFile(rel, RoleRules, data, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *stager) stageDiff(ctx context.Context, repoRoot, diffSpec string, diffOnly bool) error {
+	diffBytes, err := s.git.Diff(ctx, repoRoot, diffSpec, s.caps.MaxDiffBytes)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(diffBytes)) == 0 {
+		if diffOnly {
+			return fmt.Errorf("%w: git diff %q produced empty evidence", secerr.ErrValidation, diffSpec)
+		}
+		s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+			Path:   "diff/changes.patch",
+			Reason: "empty diff",
+		})
+		return nil
+	}
+
+	for _, dir := range parseDiffTouchedDirs(diffBytes) {
+		s.touchedDirs[dir] = struct{}{}
+	}
+	_, err = s.writeStagedFile("diff/changes.patch", RoleDiff, diffBytes, true)
+	return err
+}
+
+func (s *stager) stageTargets(ctx context.Context, targets []string) error {
+	for i, targetPath := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if matched, rule := IsSecretPath(targetPath); matched {
+			return fmt.Errorf("%w: explicit target %q matches secret denylist (%s)", secerr.ErrIsolation, targetPath, rule)
+		}
+
+		info, err := os.Stat(targetPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: target %q does not exist", secerr.ErrValidation, targetPath)
+			}
+			return fmt.Errorf("stat target %q: %w", targetPath, err)
+		}
+
+		if !info.IsDir() {
+			data, err := ReadStandaloneFile(targetPath, s.caps.MaxFileBytes)
+			if err != nil {
+				return err
+			}
+			rel := fmt.Sprintf("targets/%02d-%s", i+1, sanitizeSegment(filepath.Base(targetPath)))
+			if _, err := s.writeStagedFile(rel, RoleTarget, data, true); err != nil {
+				return err
+			}
+			s.recordTouchedPath(targetPath, false)
+			continue
+		}
+
+		if err := s.stageTargetDir(ctx, i+1, targetPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *stager) stageTargetDir(ctx context.Context, index int, targetPath string) error {
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return fmt.Errorf("%w: resolve target dir %q: %v", secerr.ErrValidation, targetPath, err)
+	}
+	canonTarget, err := filepath.EvalSymlinks(absTarget)
+	if err != nil {
+		return fmt.Errorf("%w: canonicalize target dir %q: %v", secerr.ErrValidation, targetPath, err)
+	}
+	s.recordTouchedPath(canonTarget, true)
+
+	root, err := os.OpenRoot(canonTarget)
+	if err != nil {
+		return fmt.Errorf("open target root %q: %w", targetPath, err)
+	}
+	defer root.Close()
+
+	dirName := sanitizeTargetDirName(targetPath)
+	prefix := fmt.Sprintf("targets/%02d-%s", index, dirName)
+
+	return filepath.WalkDir(canonTarget, func(entryPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entryPath == canonTarget {
+			return nil
+		}
+
+		relOS, err := filepath.Rel(canonTarget, entryPath)
+		if err != nil {
+			return fmt.Errorf("%w: rel path for %q: %v", secerr.ErrIsolation, entryPath, err)
+		}
+		relSlash := filepath.ToSlash(relOS)
+
+		// Inspect EVERY WalkDir entry where ModeSymlink or ModeIrregular is set
+		// (covers Unix symlinks AND Windows NTFS junctions, which Go 1.23+ reports
+		// with ModeIrregular). Any escape outside canonTarget fails closed.
+		if isSymlinkOrReparse(d.Type()) {
+			resolved, err := checkSymlinkOrJunctionContained(canonTarget, entryPath)
+			if err != nil {
+				return fmt.Errorf("%w: target dir %q contains escaping symlink/junction %q: %v", secerr.ErrIsolation, targetPath, relSlash, err)
+			}
+			targetInfo, err := os.Stat(resolved)
+			if err != nil {
+				return fmt.Errorf("%w: stat symlink target %q: %v", secerr.ErrIsolation, relSlash, err)
+			}
+			if targetInfo.IsDir() {
+				// Prevent descending into contained directory junctions on Windows
+				// (where Go 1.23+ reports d.IsDir() == true for NTFS junctions).
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   relSlash,
+					Reason: "directory symlink inside target",
+				})
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+
+		if d.IsDir() {
+			if strings.EqualFold(d.Name(), ".git") {
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   relSlash,
+					Reason: "secret path (segment:.git)",
+				})
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if matched, rule := IsSecretPath(relSlash); matched {
+			s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+				Path:   relSlash,
+				Reason: "secret path (" + rule + ")",
+			})
+			return nil
+		}
+
+		if !isSymlinkOrReparse(d.Type()) && !d.Type().IsRegular() {
+			s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+				Path:   relSlash,
+				Reason: "non-regular file",
+			})
+			return nil
+		}
+
+		data, err := ReadContainedFile(root, relOS, s.caps.MaxFileBytes)
+		if err != nil {
+			return err
+		}
+		if IsBinary(data) {
+			s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+				Path:   relSlash,
+				Reason: "binary file",
+			})
+			return nil
+		}
+
+		_, err = s.writeStagedFile(prefix+"/"+relSlash, RoleTarget, data, true)
+		return err
+	})
+}
+
+func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, extraExcludeGlobs []string) error {
+	repoRootFS, err := os.OpenRoot(canonRepoRoot)
+	if err != nil {
+		return fmt.Errorf("open repo root %q: %w", canonRepoRoot, err)
+	}
+	defer repoRootFS.Close()
+
+	candidates, err := s.discoverRepoFiles(ctx, canonRepoRoot, repoRootFS)
+	if err != nil {
+		return err
+	}
+
+	// Build ancestor touched dirs set (for context.md prioritization).
+	contextPriorityDirs := map[string]struct{}{".": {}}
+	for td := range s.touchedDirs {
+		cur := td
+		for cur != "" && cur != "." && cur != "/" {
+			contextPriorityDirs[cur] = struct{}{}
+			next := path.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+	}
+
+	var (
+		priorityContext []string
+		otherContext    []string
+		touchedFiles    []string
+		otherFiles      []string
+		seen            = make(map[string]struct{}, len(candidates))
+	)
+
+	for _, rawRel := range candidates {
+		relSlash := normalizeSlashPath(rawRel)
+		if relSlash == "" || relSlash == "." {
+			continue
+		}
+		if _, dup := seen[relSlash]; dup {
+			continue
+		}
+		seen[relSlash] = struct{}{}
+
+		fullPath := filepath.Join(canonRepoRoot, filepath.FromSlash(relSlash))
+		info, err := os.Lstat(fullPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Deleted tracked file in git working tree; skip silently.
+				continue
+			}
+			s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+				Path:   relSlash,
+				Reason: "lstat error",
+			})
+			continue
+		}
+
+		// In CAR --repo walk, escaping symlinks/junctions are skipped and recorded in manifest.
+		if isSymlinkOrReparse(info.Mode()) {
+			resolved, err := checkSymlinkOrJunctionContained(canonRepoRoot, fullPath)
+			if err != nil {
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   relSlash,
+					Reason: "escaping symlink/junction",
+				})
+				continue
+			}
+			targetInfo, err := os.Stat(resolved)
+			if err != nil || !targetInfo.Mode().IsRegular() {
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   relSlash,
+					Reason: "non-regular symlink target",
+				})
+				continue
+			}
+		} else if !info.Mode().IsRegular() {
+			// Skip git submodules (directories) or FIFOs/devices.
+			s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+				Path:   relSlash,
+				Reason: "non-regular file",
+			})
+			continue
+		}
+
+		if matched, rule := IsSecretPath(relSlash); matched {
+			s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+				Path:   relSlash,
+				Reason: "secret path (" + rule + ")",
+			})
+			continue
+		}
+
+		isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
+		if !isContextFile && len(extraExcludeGlobs) > 0 {
+			if matched, pat := matchExtraExcludeGlobs(relSlash, extraExcludeGlobs); matched {
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   relSlash,
+					Reason: "excluded by extra_exclude_globs (" + pat + ")",
+				})
+				continue
+			}
+		}
+
+		dir := path.Dir(relSlash)
+		if isContextFile {
+			if _, ok := contextPriorityDirs[dir]; ok {
+				priorityContext = append(priorityContext, relSlash)
+			} else {
+				otherContext = append(otherContext, relSlash)
+			}
+		} else if _, ok := s.touchedDirs[dir]; ok {
+			touchedFiles = append(touchedFiles, relSlash)
+		} else {
+			otherFiles = append(otherFiles, relSlash)
+		}
+	}
+
+	sort.Strings(priorityContext)
+	sort.Strings(otherContext)
+	sort.Strings(touchedFiles)
+	sort.Strings(otherFiles)
+
+	type tier struct {
+		role  string
+		files []string
+	}
+	tiers := []tier{
+		{RoleContext, priorityContext},
+		{RoleContext, otherContext},
+		{RoleRepo, touchedFiles},
+		{RoleRepo, otherFiles},
+	}
+
+	for _, t := range tiers {
+		for _, relSlash := range t.files {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			data, err := ReadContainedFile(repoRootFS, filepath.FromSlash(relSlash), s.caps.MaxFileBytes)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if errors.Is(err, secerr.ErrValidation) {
+					s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+						Path:   relSlash,
+						Reason: "exceeds max_file_bytes",
+					})
+					continue
+				}
+				if errors.Is(err, secerr.ErrIsolation) {
+					s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+						Path:   relSlash,
+						Reason: "containment check failed",
+					})
+					continue
+				}
+				return err
+			}
+			if IsBinary(data) {
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   relSlash,
+					Reason: "binary file",
+				})
+				continue
+			}
+
+			_, err = s.writeStagedFile("repo/"+relSlash, t.role, data, false)
+			if errors.Is(err, errSurroundingCapReached) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func (s *stager) discoverRepoFiles(ctx context.Context, canonRepoRoot string, repoRootFS *os.Root) ([]string, error) {
+	// If .git exists directly in canonRepoRoot, use the unified safeGitRunner.
+	if _, err := os.Lstat(filepath.Join(canonRepoRoot, ".git")); err == nil {
+		return s.git.ListFiles(ctx, canonRepoRoot)
+	}
+
+	// Non-git directory: load root .gitignore if present and walk with built-in ignores.
+	var gitignoreBytes []byte
+	if data, err := ReadContainedFile(repoRootFS, ".gitignore", maxGitConfigBytes); err == nil {
+		gitignoreBytes = data
+	}
+	matcher := newGitignoreMatcher(gitignoreBytes)
+
+	var files []string
+	err := filepath.WalkDir(canonRepoRoot, func(entryPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entryPath == canonRepoRoot {
+			return nil
+		}
+
+		relOS, err := filepath.Rel(canonRepoRoot, entryPath)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(relOS)
+
+		// Skip escaping symlinks/junctions in non-git CAR walk and record in manifest.
+		if isSymlinkOrReparse(d.Type()) {
+			if _, err := checkSymlinkOrJunctionContained(canonRepoRoot, entryPath); err != nil {
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   relSlash,
+					Reason: "escaping symlink/junction",
+				})
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+
+		if d.IsDir() {
+			if matcher.CanPruneDir(relSlash) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if matcher.Match(relSlash, false) {
+			return nil
+		}
+
+		files = append(files, relSlash)
+		return nil
+	})
+	return files, err
+}
+
+func (s *stager) writeStagedFile(relPath, role string, content []byte, isPrimary bool) (bool, error) {
+	// Redact secrets BEFORE writing to disk so CAR tool-capable providers never
+	// read unredacted secrets.
+	redacted, hits := RedactSecrets(content)
+
+	fileCap := s.caps.MaxFileBytes
+	if role == RoleDiff {
+		fileCap = s.caps.MaxDiffBytes
+	}
+	if int64(len(redacted)) > fileCap {
+		if isPrimary {
+			return false, fmt.Errorf("%w: primary input %q (%d bytes) exceeds cap of %d bytes", secerr.ErrValidation, relPath, len(redacted), fileCap)
+		}
+		s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+			Path:   relPath,
+			Reason: "exceeds max_file_bytes",
+		})
+		return false, nil
+	}
+
+	if len(s.manifest.StagedFiles) >= s.caps.MaxStagedFiles {
+		if isPrimary {
+			return false, fmt.Errorf("%w: staging %q exceeds max_staged_files cap (%d)", secerr.ErrValidation, relPath, s.caps.MaxStagedFiles)
+		}
+		s.manifest.Truncations = append(s.manifest.Truncations,
+			fmt.Sprintf("stopped staging surrounding repo files: reached max_staged_files cap (%d) before %s", s.caps.MaxStagedFiles, relPath),
+		)
+		return false, errSurroundingCapReached
+	}
+
+	if s.manifest.TotalBytes+int64(len(redacted)) > s.caps.MaxTotalStagedBytes {
+		if isPrimary {
+			return false, fmt.Errorf("%w: staging %q exceeds max_total_staged_bytes cap (%d)", secerr.ErrValidation, relPath, s.caps.MaxTotalStagedBytes)
+		}
+		s.manifest.Truncations = append(s.manifest.Truncations,
+			fmt.Sprintf("stopped staging surrounding repo files: reached max_total_staged_bytes cap (%d) before %s", s.caps.MaxTotalStagedBytes, relPath),
+		)
+		return false, errSurroundingCapReached
+	}
+
+	destPath := filepath.Join(s.wsDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return false, fmt.Errorf("create staged parent dir for %q: %w", relPath, err)
+	}
+	if err := os.WriteFile(destPath, redacted, 0o600); err != nil {
+		return false, fmt.Errorf("write staged file %q: %w", relPath, err)
+	}
+
+	s.manifest.StagedFiles = append(s.manifest.StagedFiles, StagedFile{
+		RelPath:    relPath,
+		Role:       role,
+		Bytes:      int64(len(redacted)),
+		Redactions: len(hits),
+	})
+	s.manifest.TotalBytes += int64(len(redacted))
+	return true, nil
+}
+
+func (s *stager) recordTouchedPath(p string, isDir bool) {
+	if s.canonRepoRoot == "" {
+		return
+	}
+	resolved, err := CheckContainedPath(s.canonRepoRoot, p)
+	if err != nil {
+		return
+	}
+	rel, err := filepath.Rel(s.canonRepoRoot, resolved)
+	if err != nil {
+		return
+	}
+	relSlash := filepath.ToSlash(rel)
+	if isDir {
+		if relSlash == "" {
+			relSlash = "."
+		}
+		s.touchedDirs[relSlash] = struct{}{}
+		return
+	}
+	s.touchedDirs[path.Dir(relSlash)] = struct{}{}
+}
+
+func parseDiffTouchedDirs(diffBytes []byte) []string {
+	dirSet := make(map[string]struct{})
+	lines := strings.Split(strings.ReplaceAll(string(diffBytes), "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		var rel string
+		switch {
+		case strings.HasPrefix(line, "+++ b/"):
+			rel = strings.TrimPrefix(line, "+++ b/")
+		case strings.HasPrefix(line, "--- a/"):
+			rel = strings.TrimPrefix(line, "--- a/")
+		default:
+			continue
+		}
+		rel = strings.TrimSpace(rel)
+		if rel == "" || rel == "/dev/null" {
+			continue
+		}
+		rel = strings.Trim(rel, `"`)
+		dirSet[path.Dir(filepath.ToSlash(rel))] = struct{}{}
+	}
+	dirs := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func sanitizeTargetDirName(rawPath string) string {
+	cleaned := filepath.Clean(rawPath)
+	if cleaned == "." || cleaned == string(filepath.Separator) {
+		return "root"
+	}
+	vol := filepath.VolumeName(cleaned)
+	if vol != "" && (cleaned == vol || cleaned == vol+string(filepath.Separator)) {
+		return "root"
+	}
+	base := filepath.Base(cleaned)
+	if base == "." || base == ".." || base == string(filepath.Separator) || base == "" {
+		return "root"
+	}
+	return sanitizeSegment(base)
+}
+
+func isSymlinkOrReparse(m fs.FileMode) bool {
+	return m&(os.ModeSymlink|os.ModeIrregular) != 0
+}
+
+// checkSymlinkOrJunctionContained verifies that a symlink or Windows NTFS
+// junction resolves inside canonRoot. Checking os.Readlink explicitly is
+// required on Go 1.23+ Windows because filepath.EvalSymlinks does not always
+// dereference a trailing NTFS mount point/junction without os.Readlink.
+func checkSymlinkOrJunctionContained(canonRoot, entryPath string) (string, error) {
+	if linkTarget, err := os.Readlink(entryPath); err == nil {
+		if !filepath.IsAbs(linkTarget) {
+			linkTarget = filepath.Join(filepath.Dir(entryPath), linkTarget)
+		}
+		if _, err := CheckContainedPath(canonRoot, linkTarget); err != nil {
+			return "", err
+		}
+	}
+	return CheckContainedPath(canonRoot, entryPath)
+}
+
+func sanitizeSegment(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return "root"
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" || out == "." || out == ".." {
+		return "root"
+	}
+	return out
+}
