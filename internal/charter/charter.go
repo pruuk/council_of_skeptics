@@ -1,5 +1,6 @@
 // Package charter defines declarative reviewer charters, strict YAML parsing,
-// embedded built-in Core charters, and mode-aware charter selection.
+// embedded built-in charters, hardened repo-local charter loading, and
+// mode/target-aware charter selection.
 package charter
 
 import (
@@ -8,6 +9,14 @@ import (
 	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+)
+
+// Source identifies where a charter was loaded from.
+type Source string
+
+const (
+	SourceBuiltin Source = "builtin"
+	SourceRepo    Source = "repo"
 )
 
 // Group classifies a charter as either Core or Specialist.
@@ -53,12 +62,41 @@ type Charter struct {
 	Name              string     `yaml:"name"`
 	Group             Group      `yaml:"group"`
 	Targets           TargetKind `yaml:"targets"`
+	Source            Source     `yaml:"-"`
 	Mission           string     `yaml:"mission"`
 	KeyQuestion       string     `yaml:"key_question"`
 	Exclusions        []string   `yaml:"exclusions"`
 	ActivationSignals []string   `yaml:"activation_signals,omitempty"`
 	Checklist         []string   `yaml:"checklist"`
 	Stage3Guidance    string     `yaml:"stage3_guidance,omitempty"`
+}
+
+// CompatibleWith reports whether the charter may run for the given review mode
+// ("bar" or "car") and classified review targetKind (TargetSpec or TargetCode).
+// Invalid modes or targetKinds fail closed (return false).
+func (c Charter) CompatibleWith(mode string, targetKind TargetKind) bool {
+	switch mode {
+	case "bar":
+		switch targetKind {
+		case TargetSpec:
+			return c.Targets == TargetBoth || c.Targets == TargetSpec
+		case TargetCode:
+			return c.Targets == TargetBoth
+		default:
+			return false
+		}
+	case "car":
+		switch targetKind {
+		case TargetSpec:
+			return c.Targets == TargetBoth || c.Targets == TargetSpec
+		case TargetCode:
+			return c.Targets == TargetBoth || c.Targets == TargetCode
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 var idSlugPattern = regexp.MustCompile(`^[a-z0-9-]+$`)

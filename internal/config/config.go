@@ -106,25 +106,29 @@ func DefaultStagingCaps() StagingCaps {
 
 // Config is the resolved, validated configuration for a CLI invocation.
 type Config struct {
-	DefaultProfile    string             `yaml:"default_profile,omitempty"`
-	DefaultMode       string             `yaml:"default_mode,omitempty"`
-	StagingCaps       StagingCaps        `yaml:"staging_caps,omitempty"`
-	Profiles          map[string]Profile `yaml:"profiles,omitempty"`
-	Rules             []string           `yaml:"rules,omitempty"`
-	ExtraExcludeGlobs []string           `yaml:"extra_exclude_globs,omitempty"`
+	DefaultProfile      string             `yaml:"default_profile,omitempty"`
+	DefaultMode         string             `yaml:"default_mode,omitempty"`
+	MaxReviewers        int                `yaml:"max_reviewers,omitempty"`
+	StagingCaps         StagingCaps        `yaml:"staging_caps,omitempty"`
+	Profiles            map[string]Profile `yaml:"profiles,omitempty"`
+	Rules               []string           `yaml:"rules,omitempty"`
+	ExtraExcludeGlobs   []string           `yaml:"extra_exclude_globs,omitempty"`
+	RepoDowngradedToBAR bool               `yaml:"-"`
 }
 
 const (
 	defaultProfileTimeout = 3 * time.Minute
 	defaultOllamaHost     = "http://localhost:11434"
 	defaultOllamaModel    = "qwen3.5:9b"
+	defaultMaxReviewers   = 6
 )
 
 // DefaultConfig returns the built-in configuration defaults.
 func DefaultConfig() Config {
 	return Config{
 		DefaultProfile: "daytime",
-		DefaultMode:    "car",
+		DefaultMode:    "auto",
+		MaxReviewers:   defaultMaxReviewers,
 		StagingCaps:    DefaultStagingCaps(),
 		Profiles: map[string]Profile{
 			"daytime": {

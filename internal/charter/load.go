@@ -19,13 +19,21 @@ import (
 //go:embed builtin/*.yaml
 var builtinFS embed.FS
 
-// builtinOrder defines the canonical deterministic roster order for the embedded Core charters.
+// builtinOrder defines the canonical deterministic roster order for all 12
+// embedded built-in charters (5 Core + 7 Specialist).
 var builtinOrder = []string{
 	"intent-requirements",
 	"ruleset-compliance",
 	"architecture-anti-sprawl",
 	"hostile-generalist",
 	"test-integrity",
+	"security-abuse",
+	"state-data-integrity",
+	"concurrency-distributed",
+	"api-integration-contracts",
+	"rules-interactions-emergent",
+	"performance-resilience",
+	"product-ux-design",
 }
 
 // ParseYAML strictly decodes a single-document YAML charter with KnownFields(true)
@@ -76,6 +84,7 @@ func LoadBuiltins() ([]Charter, error) {
 		if _, dup := byID[c.ID]; dup {
 			return nil, fmt.Errorf("%w: duplicate embedded charter id %q", secerr.ErrValidation, c.ID)
 		}
+		c.Source = SourceBuiltin
 		byID[c.ID] = c
 	}
 
@@ -106,29 +115,35 @@ func LoadBuiltins() ([]Charter, error) {
 	return result, nil
 }
 
-// Select filters builtins for the given review mode ("bar" or "car") and optional requested charter IDs.
-// When requested is empty, all mode-compatible charters are returned in builtins order.
-// When requested is non-empty, unknown/empty IDs and mode-incompatible charters return secerr.ErrValidation,
-// and the result is deduplicated while preserving builtins roster order.
-func Select(builtins []Charter, mode string, requested []string) ([]Charter, error) {
+// SelectForTarget filters catalog for the given review mode ("bar" or "car"),
+// classified targetKind (TargetSpec or TargetCode), and optional requested charter IDs.
+// When requested is empty, all compatible charters are returned in catalog order.
+// When requested is non-empty, unknown/empty IDs and incompatible charters return
+// secerr.ErrValidation, and the result is deduplicated while preserving catalog order.
+func SelectForTarget(catalog []Charter, mode string, targetKind TargetKind, requested []string) ([]Charter, error) {
 	switch mode {
 	case "bar", "car":
 	default:
 		return nil, fmt.Errorf("%w: invalid review mode %q (must be \"bar\" or \"car\")", secerr.ErrValidation, mode)
 	}
+	switch targetKind {
+	case TargetSpec, TargetCode:
+	default:
+		return nil, fmt.Errorf("%w: invalid review target kind %q (must be %q or %q)", secerr.ErrValidation, targetKind, TargetSpec, TargetCode)
+	}
 
 	if len(requested) == 0 {
-		selected := make([]Charter, 0, len(builtins))
-		for _, c := range builtins {
-			if compatibleWithMode(c.Targets, mode) {
+		selected := make([]Charter, 0, len(catalog))
+		for _, c := range catalog {
+			if c.CompatibleWith(mode, targetKind) {
 				selected = append(selected, c)
 			}
 		}
 		return selected, nil
 	}
 
-	byID := make(map[string]Charter, len(builtins))
-	for _, c := range builtins {
+	byID := make(map[string]Charter, len(catalog))
+	for _, c := range catalog {
 		byID[c.ID] = c
 	}
 
@@ -141,14 +156,14 @@ func Select(builtins []Charter, mode string, requested []string) ([]Charter, err
 		if !ok {
 			return nil, fmt.Errorf("%w: unknown charter ID %q", secerr.ErrValidation, id)
 		}
-		if !compatibleWithMode(c.Targets, mode) {
-			return nil, fmt.Errorf("%w: charter %q (targets %q) is not compatible with mode %q", secerr.ErrValidation, c.ID, c.Targets, mode)
+		if !c.CompatibleWith(mode, targetKind) {
+			return nil, fmt.Errorf("%w: charter %q (targets %q) is not compatible with mode %q and target kind %q", secerr.ErrValidation, c.ID, c.Targets, mode, targetKind)
 		}
 		wanted[id] = struct{}{}
 	}
 
 	selected := make([]Charter, 0, len(wanted))
-	for _, c := range builtins {
+	for _, c := range catalog {
 		if _, ok := wanted[c.ID]; ok {
 			selected = append(selected, c)
 		}
@@ -156,13 +171,30 @@ func Select(builtins []Charter, mode string, requested []string) ([]Charter, err
 	return selected, nil
 }
 
-func compatibleWithMode(targets TargetKind, mode string) bool {
+// Select filters catalog for the given review mode ("bar" or "car") and optional requested charter IDs.
+// When requested is empty, only compatible GroupCore charters are returned (preserving the M2 default
+// 4 BAR / 5 CAR panel). When requested is non-empty, Select delegates directly to SelectForTarget
+// across all charters in catalog.
+func Select(catalog []Charter, mode string, requested []string) ([]Charter, error) {
+	var defaultTarget TargetKind
 	switch mode {
 	case "bar":
-		return targets == TargetBoth || targets == TargetSpec
+		defaultTarget = TargetSpec
 	case "car":
-		return targets == TargetBoth || targets == TargetCode
+		defaultTarget = TargetCode
 	default:
-		return false
+		return nil, fmt.Errorf("%w: invalid review mode %q (must be \"bar\" or \"car\")", secerr.ErrValidation, mode)
 	}
+
+	if len(requested) == 0 {
+		selected := make([]Charter, 0, len(catalog))
+		for _, c := range catalog {
+			if c.Group == GroupCore && c.CompatibleWith(mode, defaultTarget) {
+				selected = append(selected, c)
+			}
+		}
+		return selected, nil
+	}
+
+	return SelectForTarget(catalog, mode, defaultTarget, requested)
 }

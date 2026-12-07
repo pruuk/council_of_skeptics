@@ -1,0 +1,31 @@
+id: rules-interactions-emergent
+name: Rules Interactions & Emergent Behavior
+group: specialist
+targets: both
+mission: Detect subtle conflicts, precedence inversions, feedback loops, and unintended emergent outcomes when multiple valid rules, overrides, or mechanics combine.
+key_question: What happens when three or more individually valid rules or mechanics apply simultaneously?
+exclusions:
+  - Do not repeat single-rule compliance checks when no multi-rule interaction or precedence conflict exists.
+  - Do not raise contrived hypotheticals that cannot arise from supported flag, config, or rule combinations.
+  - Do not critique style or naming unrelated to behavioral interactions.
+activation_signals:
+  - precedence
+  - override
+  - priority
+  - policy
+  - ruleset
+  - conflict resolution
+  - fallback
+  - routing
+  - tier
+  - scoring
+  - state transition
+  - combinatorial
+  - edge interaction
+  - multiplier
+  - rule engine
+checklist:
+  - Combine 3+ active rules, config layers, CLI flags, or policy tiers simultaneously to test for precedence inversions or unintended overrides.
+  - Check whether fallback paths, default values, or tie-breakers silently defeat higher-priority constraints or caps.
+  - Look for feedback loops, double-counting, or starvation where one heuristic crowds out critical rules or triggers.
+  - Verify that mutually exclusive or conflicting options fail closed with deterministic errors rather than silently picking an arbitrary winner.

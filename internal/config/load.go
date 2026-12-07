@@ -13,12 +13,12 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/pruuk/council_of_skeptics/internal/safeyaml"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
 const (
 	repoConfigFilename = "skeptics.yaml"
-	maxRepoConfigBytes = 64 << 10 // 64 KiB
 )
 
 // CLIOverrides captures layer-6 CLI flag overrides.
@@ -27,6 +27,7 @@ type CLIOverrides struct {
 	Mode           string
 	Model          string
 	Timeout        time.Duration
+	MaxReviewers   int
 	MaxInlineBytes int64
 	Rules          []string
 }
@@ -62,6 +63,7 @@ type repoConfigRaw struct {
 type trustedConfigRaw struct {
 	DefaultProfile    string                 `yaml:"default_profile"`
 	DefaultMode       string                 `yaml:"default_mode"`
+	MaxReviewers      *int                   `yaml:"max_reviewers"`
 	StagingCaps       *stagingCapsRaw        `yaml:"staging_caps"`
 	Profiles          map[string]profileRaw  `yaml:"profiles"`
 	Rules             []string               `yaml:"rules"`
@@ -183,6 +185,9 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) {
 	if raw.DefaultMode != "" {
 		cfg.DefaultMode = raw.DefaultMode
 	}
+	if raw.MaxReviewers != nil {
+		cfg.MaxReviewers = *raw.MaxReviewers
+	}
 	if raw.StagingCaps != nil {
 		if raw.StagingCaps.MaxStagedFiles != nil {
 			cfg.StagingCaps.MaxStagedFiles = *raw.StagingCaps.MaxStagedFiles
@@ -263,8 +268,9 @@ func mergeRepoConfig(cfg *Config, raw *repoConfigRaw) {
 		cfg.DefaultMode = raw.DefaultMode
 	}
 	// If repo-local skeptics.yaml downgrades default_mode to "bar",
-	// discard its rules and extra_exclude_globs to uphold BAR isolation.
+	// record the downgrade and discard its rules and extra_exclude_globs to uphold BAR isolation.
 	if raw.DefaultMode == "bar" {
+		cfg.RepoDowngradedToBAR = true
 		return
 	}
 	if len(raw.Rules) > 0 {
@@ -304,6 +310,9 @@ func applyCLIOverrides(cfg *Config, cli CLIOverrides) {
 	if cli.Mode != "" {
 		cfg.DefaultMode = cli.Mode
 	}
+	if cli.MaxReviewers != 0 {
+		cfg.MaxReviewers = cli.MaxReviewers
+	}
 	if cli.MaxInlineBytes != 0 {
 		cfg.StagingCaps.MaxInlineBytes = cli.MaxInlineBytes
 	}
@@ -333,72 +342,20 @@ func loadUntrustedRepoConfig(repoRoot string) (*repoConfigRaw, error) {
 	}
 	defer root.Close()
 
-	linfo, err := root.Lstat(repoConfigFilename)
+	data, err := safeyaml.ReadConfinedRegularFile(root, repoRoot, repoConfigFilename, safeyaml.DefaultMaxUntrustedBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("%w: %s: %v", secerr.ErrTrustBoundary, sourcePath, err)
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %s: symlink is not permitted", secerr.ErrTrustBoundary, sourcePath)
-	}
-	if !linfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s: non-regular file is not permitted", secerr.ErrTrustBoundary, sourcePath)
+		return nil, err
 	}
 
-	f, err := root.Open(repoConfigFilename)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", secerr.ErrTrustBoundary, sourcePath, err)
-	}
-	defer f.Close()
-
-	finfo, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s: stat open file: %v", secerr.ErrTrustBoundary, sourcePath, err)
-	}
-	if !finfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s: non-regular file is not permitted", secerr.ErrTrustBoundary, sourcePath)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxRepoConfigBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s: read failed: %v", secerr.ErrTrustBoundary, sourcePath, err)
-	}
-	if len(data) > maxRepoConfigBytes {
-		return nil, fmt.Errorf("%w: %s: exceeds maximum size of %d bytes", secerr.ErrTrustBoundary, sourcePath, maxRepoConfigBytes)
-	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return &repoConfigRaw{}, nil
-	}
-
-	// Parse into yaml.Node first to reject multi-document YAML and alias bombs
-	// before any alias expansion can occur.
-	nodeDec := yaml.NewDecoder(bytes.NewReader(data))
-	var doc yaml.Node
-	if err := nodeDec.Decode(&doc); err != nil {
-		if errors.Is(err, io.EOF) {
-			return &repoConfigRaw{}, nil
-		}
-		return nil, fmt.Errorf("%w: %s: invalid YAML: %v", secerr.ErrTrustBoundary, sourcePath, err)
-	}
-	var extra yaml.Node
-	if err := nodeDec.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("%w: %s: multi-document YAML is not permitted", secerr.ErrTrustBoundary, sourcePath)
-	}
-	if hasAliasNode(&doc) {
-		return nil, fmt.Errorf("%w: %s: YAML aliases are not permitted", secerr.ErrTrustBoundary, sourcePath)
-	}
-
-	// Decode strictly into the 3-field allowlist struct with KnownFields(true).
-	strictDec := yaml.NewDecoder(bytes.NewReader(data))
-	strictDec.KnownFields(true)
 	var raw repoConfigRaw
-	if err := strictDec.Decode(&raw); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: %s: disallowed or invalid field: %v", secerr.ErrTrustBoundary, sourcePath, err)
+	if err := safeyaml.DecodeSingleDocNoAliases(data, &raw, secerr.ErrTrustBoundary); err != nil {
+		return nil, fmt.Errorf("%s: %w", sourcePath, err)
 	}
 
-	if err := ValidateMode(raw.DefaultMode); err != nil {
+	if err := validateRepoMode(raw.DefaultMode); err != nil {
 		return nil, fmt.Errorf("%s: %w", sourcePath, err)
 	}
 
@@ -415,6 +372,18 @@ func loadUntrustedRepoConfig(repoRoot string) (*repoConfigRaw, error) {
 	}
 
 	return &raw, nil
+}
+
+// validateRepoMode strictly allows only "", "bar", or "car" in untrusted
+// repo-local skeptics.yaml, failing closed with secerr.ErrTrustBoundary on
+// "auto" or any other value.
+func validateRepoMode(mode string) error {
+	switch mode {
+	case "", "bar", "car":
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid repo default_mode %q (must be \"bar\" or \"car\")", secerr.ErrTrustBoundary, mode)
+	}
 }
 
 func validateRepoRulePath(root *os.Root, canonicalRoot, sourcePath, rulePath string) error {
@@ -467,19 +436,4 @@ func hasDrivePrefix(p string) bool {
 	}
 	c := p[0]
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-func hasAliasNode(n *yaml.Node) bool {
-	if n == nil {
-		return false
-	}
-	if n.Kind == yaml.AliasNode {
-		return true
-	}
-	for _, child := range n.Content {
-		if hasAliasNode(child) {
-			return true
-		}
-	}
-	return false
 }

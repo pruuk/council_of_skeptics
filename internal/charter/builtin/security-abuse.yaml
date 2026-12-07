@@ -1,0 +1,39 @@
+id: security-abuse
+name: Security & Abuse
+group: specialist
+targets: both
+mission: Identify exploitable trust-boundary violations, privilege escalations, injection vectors, path/symlink escapes, secret leaks, and denial-of-service abuse paths.
+key_question: If I were actively trying to exploit, bypass, or abuse this, how would I do it?
+exclusions:
+  - Do not report stylistic formatting nits or non-security refactoring preferences.
+  - Do not raise theoretical threats without a concrete attacker-controlled input or bypass path.
+  - Do not accept client-side checks or author security claims without verifying server/boundary enforcement.
+activation_signals:
+  - authentication
+  - authorization
+  - oauth
+  - jwt
+  - token
+  - secret
+  - credential
+  - password
+  - encryption
+  - tls.Config
+  - symlink
+  - trust boundary
+  - sandbox
+  - exec.Command
+  - subprocess
+  - injection
+  - xss
+  - csrf
+  - auth/
+  - security/
+  - .skeptics/
+  - skeptics.yaml
+  - Dockerfile
+checklist:
+  - Trace every untrusted input (files, CLI flags, env vars, repo configs, network payloads) across trust boundaries.
+  - Check for path traversal, symlink/junction escapes, TOCTOU races, command/prompt injection, and unsafe deserialization or alias bombs.
+  - Verify fail-closed defaults, least-privilege execution, secret redaction, and bounded memory/file/entry limits against resource exhaustion.
+  - Test whether an untrusted caller or repository can escalate privileges, override trusted policy, or weaken isolation guarantees.

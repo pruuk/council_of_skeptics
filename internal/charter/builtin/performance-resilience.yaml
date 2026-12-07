@@ -1,0 +1,33 @@
+id: performance-resilience
+name: Performance & Operational Resilience
+group: specialist
+targets: both
+mission: Identify unbounded resource growth, algorithmic bottlenecks at scale, missing timeouts or backpressure, and operational blind spots that impede diagnosis and recovery.
+key_question: What breaks at 100x scale, and when it fails in production, can we diagnose and recover?
+exclusions:
+  - Do not suggest premature micro-optimizations on cold paths with no plausible scale or resource-exhaustion risk.
+  - Do not report stylistic logging preferences unless diagnostics genuinely obscure root causes during failures.
+  - Do not duplicate security DoS findings unless addressing operational degradation, recovery, or observability gaps.
+activation_signals:
+  - timeout
+  - backoff
+  - rate limit
+  - circuit breaker
+  - latency
+  - throughput
+  - memory leak
+  - bounded
+  - max_bytes
+  - streaming
+  - pagination
+  - cache
+  - telemetry
+  - metrics
+  - observability
+  - graceful shutdown
+  - resource exhaustion
+checklist:
+  - Check for unbounded reads, directory walks, allocations, goroutines, or O(N^2) loops under 100x input size or file count.
+  - Verify timeouts, cancellation propagation, retry/backoff bounds, and cleanup of temporary files or subprocesses on failure.
+  - Evaluate whether failure modes emit actionable diagnostics (stage, cause, context) without leaking sensitive data.
+  - Confirm graceful degradation and clean recovery when external dependencies stall, rate-limit, or return malformed responses.

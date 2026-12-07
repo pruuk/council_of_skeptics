@@ -7,6 +7,8 @@ import (
 
 	"github.com/pruuk/council_of_skeptics/internal/charter"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
 // Stage4PromptInput bundles all inputs needed to build the Stage 4 Adjudicator UserPrompt.
@@ -273,6 +275,39 @@ func BuildRepairUserPrompt(stage string, validationErr error, rawOutput string, 
 	}
 
 	return b.String(), nil
+}
+
+// ValidateCharterPromptBudget verifies that a charter's Stage 2 and Stage 3
+// (SystemPrompt + JSONSchema) byte lengths stay within provider.MaxClaudeFlagBytes
+// for the given review mode (checking both toolsEnabled=false and toolsEnabled=true
+// in CAR mode).
+func ValidateCharterPromptBudget(c charter.Charter, mode evidence.Mode) error {
+	if err := mode.Validate(); err != nil {
+		return err
+	}
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	toolModes := []bool{false}
+	if mode == evidence.ModeCAR {
+		toolModes = []bool{false, true}
+	}
+	for _, usesTools := range toolModes {
+		p2 := BuildStage2SystemPrompt(c, mode, usesTools)
+		if total := len(p2) + len(s2Schema); total > provider.MaxClaudeFlagBytes {
+			return fmt.Errorf(
+				"%w: charter %q stage2 system prompt + schema (%d bytes) exceeds max flag budget (%d bytes)",
+				secerr.ErrValidation, c.ID, total, provider.MaxClaudeFlagBytes,
+			)
+		}
+		p3 := BuildStage3SystemPrompt(c, mode, usesTools)
+		if total := len(p3) + len(s3Schema); total > provider.MaxClaudeFlagBytes {
+			return fmt.Errorf(
+				"%w: charter %q stage3 system prompt + schema (%d bytes) exceeds max flag budget (%d bytes)",
+				secerr.ErrValidation, c.ID, total, provider.MaxClaudeFlagBytes,
+			)
+		}
+	}
+	return nil
 }
 
 func nonNilSlice[T any](in []T) []T {

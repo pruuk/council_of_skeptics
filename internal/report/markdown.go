@@ -68,6 +68,16 @@ func RenderMarkdown(res review.Result) string {
 	} else {
 		b.WriteString("- **Charters:** none\n")
 	}
+	if norm.Estimate != nil {
+		fmt.Fprintf(&b, "- **Target Kind:** `%s`\n", norm.Estimate.TargetKind)
+		fmt.Fprintf(&b, "- **Scope Tier:** `%s`\n", norm.Estimate.ScopeTier)
+		fmt.Fprintf(&b, "- **Panel Cap:** %d\n", norm.Estimate.MaxReviewers)
+		if len(norm.Estimate.MatchedSignals) > 0 {
+			fmt.Fprintf(&b, "- **Matched Signals:** %s\n", strings.Join(norm.Estimate.MatchedSignals, ", "))
+		} else {
+			b.WriteString("- **Matched Signals:** none\n")
+		}
+	}
 	fmt.Fprintf(&b, "- **Duration:** %dms\n", norm.Duration.Milliseconds())
 	if len(norm.Flagged) > 0 {
 		fmt.Fprintf(&b, "- **Summary:** %d Findings (Actionable), %d Concerns (Investigate), %d Observations (Informational), %d Dismissed, %d Flagged\n",

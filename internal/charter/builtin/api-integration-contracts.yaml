@@ -1,0 +1,33 @@
+id: api-integration-contracts
+name: API & Integration Contracts
+group: specialist
+targets: both
+mission: Audit wire schemas, CLI/JSON/MCP interfaces, versioning, error taxonomy contracts, and cross-boundary integration assumptions between producers and consumers.
+key_question: Do interacting systems actually agree on schemas, errors, versions, and partial-failure semantics?
+exclusions:
+  - Do not critique internal private helper signatures that do not cross module, CLI, IPC, or network boundaries.
+  - Do not report stylistic field-naming preferences when the contract is already consistent and documented.
+  - Do not duplicate security exploit analysis unless an integration contract ambiguity directly causes unsafe interpretation.
+activation_signals:
+  - openapi
+  - swagger
+  - protobuf
+  - grpc
+  - graphql
+  - webhook
+  - endpoint
+  - http.Handler
+  - json_schema
+  - schema_version
+  - backward compatibility
+  - breaking change
+  - contract
+  - status code
+  - mcp
+  - api/
+  - proto/
+checklist:
+  - Verify request/response schemas, required vs. optional fields, null vs. empty-array semantics, and strict unknown-field handling.
+  - Check backward compatibility, version negotiation, deprecation paths, and whether additive fields break existing consumers.
+  - Audit error codes, exit codes, status mappings, and partial-failure responses to confirm callers can distinguish retryable vs. fatal failures.
+  - Cross-check producer output against consumer parsing (including framing, encoding, quoting, and OS path conventions).

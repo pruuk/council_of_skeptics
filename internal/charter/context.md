@@ -1,23 +1,25 @@
 # `charter` Context
 
 ## Purpose
-Owns the declarative reviewer charter schema, strict single-document YAML parser, embedded 5 Core starter charters, and mode-aware charter selection (`bar` vs. `car`). Deliberately does *not* own prompt construction (`internal/review`), repo-local `.skeptics/charters/` discovery (deferred to M3), or dynamic Estimator panel sizing (deferred to M3).
+Owns the declarative reviewer charter schema, strict single-document YAML parser, all 12 embedded built-in charters (5 Core + 7 Specialist), canonical `(mode, targetKind)` compatibility checking, hardened CAR-only additive repo-local charter loading (`.skeptics/charters/*.yaml`), and mode/target-aware charter selection. Deliberately does *not* own prompt construction (`internal/review`) or dynamic Estimator panel sizing (`internal/estimator`).
 
 ## Key Files & Entry Points
-- `charter.go`: `Charter`, `Group` (`core` | `specialist`), `TargetKind` (`both` | `code` | `spec`), and `Validate()` invariants.
-- `load.go`: `//go:embed builtin/*.yaml`, `ParseYAML(data []byte)`, `LoadBuiltins()`, and `Select(builtins []Charter, mode string, requested []string)`.
-- `builtin/*.yaml`: The 5 Core embedded charters (`intent-requirements`, `ruleset-compliance`, `architecture-anti-sprawl`, `hostile-generalist`, `test-integrity`).
-- `charter_test.go`: Unit tests covering embedded roster loading/order, strict YAML rejection, and `Select` mode/subset/dedup/error matrices.
+- `charter.go`: `Charter`, `Source` (`builtin` | `repo`, tagged `yaml:"-"`), `Group` (`core` | `specialist`), `TargetKind` (`both` | `code` | `spec`), `Validate()`, and canonical `CompatibleWith(mode string, targetKind TargetKind) bool`.
+- `load.go`: `//go:embed builtin/*.yaml`, `ParseYAML(data []byte)`, `LoadBuiltins()`, `SelectForTarget(catalog, mode, targetKind, requested)`, and backward-compatible `Select(catalog, mode, requested)`.
+- `repo.go`: `LoadRepoCharters(repoRoot string, builtins []Charter)` for hardened CAR-only additive custom charters under `.skeptics/charters/*.yaml`.
+- `builtin/*.yaml`: All 12 embedded charters in canonical roster order — 5 Core (`intent-requirements`, `ruleset-compliance`, `architecture-anti-sprawl`, `hostile-generalist`, `test-integrity`) + 7 Specialist (`security-abuse`, `state-data-integrity`, `concurrency-distributed`, `api-integration-contracts`, `rules-interactions-emergent`, `performance-resilience`, `product-ux-design`).
+- `charter_test.go`: Unit tests covering all 12 built-ins, the 4×3 `CompatibleWith` truth table, `Select`/`SelectForTarget`, and the full `LoadRepoCharters` adversarial trust-boundary matrix.
 
 ## Invariants & Guards
-- `ParseYAML` uses `yaml.Decoder` with `KnownFields(true)`, maps empty/comment-only YAML (`io.EOF`) to `secerr.ErrValidation`, and rejects multi-document YAML (`---`) and unknown fields with `secerr.ErrValidation`.
-- `Charter.Validate()` requires slug `id` matching `^[a-z0-9-]+$`, valid `Group`/`TargetKind` enums, non-whitespace `name`/`mission`/`key_question`, non-empty `exclusions`/`checklist` with no blank items, and no blank items in `activation_signals`.
-- `LoadBuiltins()` returns the 5 Core charters in deterministic roster order (`intent-requirements`, `ruleset-compliance`, `architecture-anti-sprawl`, `hostile-generalist`, `test-integrity`) with zero duplicate IDs; `hostile-generalist` declares `stage3_guidance` as data rather than hardcoding ID checks downstream.
-- `Select` accepts only exact `"bar"` or `"car"` modes (`secerr.ErrValidation` otherwise), rejects empty/unknown IDs and mode-incompatible charters (e.g., `test-integrity` with `targets: code` in `bar` mode), and deduplicates explicit subsets while preserving built-in roster order.
+- `Charter.Source` is tagged `yaml:"-"` so `KnownFields(true)` rejects untrusted `source:` overrides in YAML (`secerr.ErrTrustBoundary`).
+- `Charter.CompatibleWith(mode, targetKind)` enforces the single canonical 4×3 truth table: `(bar, spec)` → `both|spec`; `(bar, code)` → `both`; `(car, spec)` → `both|spec`; `(car, code)` → `both|code`; invalid combinations fail closed (`false`).
+- `LoadBuiltins()` returns all 12 charters in deterministic `builtinOrder` with `Source == SourceBuiltin` and non-empty `ActivationSignals` on all 7 Specialists; `hostile-generalist` declares `stage3_guidance` as data.
+- `Select` with empty `requested` filters to `GroupCore` + `CompatibleWith` (preserving 4 BAR / 5 CAR defaults); non-empty `requested` delegates directly to `SelectForTarget` across all charters.
+- `LoadRepoCharters` uses `os.OpenRoot`, `safeyaml.VerifyConfinedDir` on `.skeptics` and `.skeptics/charters` (missing returns `(nil, nil)`), bounded `dirFile.ReadDir(33)` (max 32 dir entries, max 20 `.yaml` files), per-entry `root.Lstat` rejecting symlinks/irregular entries/subdirectories, `safeyaml.ReadConfinedRegularFile` (64 KiB cap), and `safeyaml.DecodeSingleDocNoAliases`. Rejects `group != specialist`, reserved `"adjudicator"` ID, built-in ID collisions, and duplicate repo IDs — all failing closed with `secerr.ErrTrustBoundary`, and sorts results by `ID` ascending with `Source == SourceRepo`.
 
 ## Dependencies & Shared Helpers
-- Depends only on Go stdlib, `gopkg.in/yaml.v3`, and `internal/secerr` (preserving the strictly acyclic package graph).
-- Consumed by `internal/review` (prompt building and orchestration) and `internal/cli` (`--charters` resolution).
+- Depends only on Go stdlib, `gopkg.in/yaml.v3`, `internal/safeyaml`, and `internal/secerr` (strictly acyclic leaf package).
+- Consumed by `internal/estimator`, `internal/review`, and `internal/cli`.
 
 ## Testing Notes
 - Run `go vet ./internal/charter` and `go test -count=1 ./internal/charter` (and `-race` in CI).

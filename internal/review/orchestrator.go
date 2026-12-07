@@ -26,10 +26,31 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	diag := newDiagLogger(req.Stderr)
-	toolsEnabled := req.Mode == evidence.ModeCAR && req.Provider.Capabilities().SupportsReadOnlyTools
-	toolPolicy := provider.ToolPolicyNone
-	if toolsEnabled {
-		toolPolicy = provider.ToolPolicyReadOnly
+	toolPolicy, err := ResolveToolPolicy(req.Mode, req.AccessPolicy, req.Provider.Capabilities().SupportsReadOnlyTools)
+	if err != nil {
+		return Result{}, err
+	}
+	toolsEnabled := toolPolicy == provider.ToolPolicyReadOnly
+
+	if req.Estimate != nil {
+		sigNote := "none"
+		if len(req.Estimate.MatchedSignals) > 0 {
+			sigNote = strings.Join(req.Estimate.MatchedSignals, ",")
+		}
+		diag.log(diagEvent{
+			Stage:  "estimate",
+			Status: "ok",
+			Note: fmt.Sprintf(
+				"recommended_mode=%s effective_mode=%s target_kind=%s scope_tier=%s max_reviewers=%d selected=%d signals=%s",
+				req.Estimate.RecommendedMode,
+				req.Estimate.EffectiveMode,
+				req.Estimate.TargetKind,
+				req.Estimate.ScopeTier,
+				req.Estimate.MaxReviewers,
+				len(req.Estimate.Selected),
+				sigNote,
+			),
+		})
 	}
 
 	selectedCharterIDs := make([]string, len(req.Charters))
@@ -148,6 +169,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		Provider:      req.Provider.Name(),
 		Model:         effectiveModel,
 		Charters:      selectedCharterIDs,
+		Estimate:      req.Estimate,
 		Duration:      time.Since(start),
 		Warnings:      warnings,
 		Findings:      stage4Out.Findings,
@@ -170,6 +192,16 @@ func validateRequest(req Request) error {
 	if err := req.Mode.Validate(); err != nil {
 		return err
 	}
+	accessPolicy := req.AccessPolicy
+	if accessPolicy == "" {
+		accessPolicy = AccessAuto
+	}
+	if _, err := ParseAccessPolicy(string(accessPolicy)); err != nil {
+		return err
+	}
+	if _, err := ResolveToolPolicy(req.Mode, accessPolicy, req.Provider.Capabilities().SupportsReadOnlyTools); err != nil {
+		return err
+	}
 	if len(req.Charters) == 0 {
 		return fmt.Errorf("%w: at least one charter must be selected", secerr.ErrValidation)
 	}
@@ -182,6 +214,9 @@ func validateRequest(req Request) error {
 			return fmt.Errorf("%w: duplicate charter id %q", secerr.ErrValidation, c.ID)
 		}
 		seen[c.ID] = struct{}{}
+		if err := ValidateCharterPromptBudget(c, req.Mode); err != nil {
+			return err
+		}
 	}
 	if req.MaxConcurrency < 0 {
 		return fmt.Errorf("%w: max concurrency must be >= 0 (got %d)", secerr.ErrValidation, req.MaxConcurrency)

@@ -12,6 +12,7 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/charter"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
 // ErrSemanticValidation indicates that a provider response passed JSON Schema
@@ -239,15 +240,92 @@ type FlaggedOutput struct {
 	RawExcerpt string `json:"raw_excerpt"`
 }
 
+// AccessPolicy controls whether reviewers inspect staged workspaces via
+// read-only tools or strictly via inlined evidence packs.
+type AccessPolicy string
+
+const (
+	AccessAuto     AccessPolicy = "auto"
+	AccessInline   AccessPolicy = "inline"
+	AccessReadOnly AccessPolicy = "read-only"
+)
+
+// ParseAccessPolicy validates an exact lowercase access policy value.
+func ParseAccessPolicy(raw string) (AccessPolicy, error) {
+	switch AccessPolicy(raw) {
+	case AccessAuto, AccessInline, AccessReadOnly:
+		return AccessPolicy(raw), nil
+	default:
+		return "", fmt.Errorf("%w: invalid access policy %q (must be auto, inline, or read-only)", secerr.ErrValidation, raw)
+	}
+}
+
+// ResolveToolPolicy resolves the effective provider.ToolPolicy from review mode,
+// access policy, and provider tool capability. Empty access defaults to AccessAuto.
+func ResolveToolPolicy(mode evidence.Mode, access AccessPolicy, supportsReadOnlyTools bool) (provider.ToolPolicy, error) {
+	if err := mode.Validate(); err != nil {
+		return "", err
+	}
+	if access == "" {
+		access = AccessAuto
+	}
+	if _, err := ParseAccessPolicy(string(access)); err != nil {
+		return "", err
+	}
+
+	switch access {
+	case AccessReadOnly:
+		if mode == evidence.ModeBAR {
+			return "", fmt.Errorf("%w: access policy %q is forbidden in BAR mode", secerr.ErrIsolation, access)
+		}
+		if !supportsReadOnlyTools {
+			return "", fmt.Errorf("%w: access policy %q requires a provider that supports read-only tools", secerr.ErrValidation, access)
+		}
+		return provider.ToolPolicyReadOnly, nil
+	case AccessInline:
+		return provider.ToolPolicyNone, nil
+	case AccessAuto:
+		if mode == evidence.ModeCAR && supportsReadOnlyTools {
+			return provider.ToolPolicyReadOnly, nil
+		}
+		return provider.ToolPolicyNone, nil
+	default:
+		return "", fmt.Errorf("%w: invalid access policy %q", secerr.ErrValidation, access)
+	}
+}
+
+// EstimateSelection records why a single charter was selected by the Estimator.
+type EstimateSelection struct {
+	CharterID      string   `json:"charter_id"`
+	Group          string   `json:"group"`
+	Source         string   `json:"source"`
+	Reason         string   `json:"reason"`
+	MatchedSignals []string `json:"matched_signals"`
+}
+
+// EstimateSummary captures the Estimator's routing and panel selection metadata
+// for diagnostics and Stage 5 Markdown/JSON reports.
+type EstimateSummary struct {
+	RecommendedMode string              `json:"recommended_mode"`
+	EffectiveMode   string              `json:"effective_mode"`
+	TargetKind      string              `json:"target_kind"`
+	ScopeTier       string              `json:"scope_tier"`
+	MaxReviewers    int                 `json:"max_reviewers"`
+	MatchedSignals  []string            `json:"matched_signals"`
+	Selected        []EstimateSelection `json:"selected"`
+}
+
 // Request configures an end-to-end Stages 2–4 review execution.
 type Request struct {
 	Mode           evidence.Mode
+	AccessPolicy   AccessPolicy
 	TargetSummary  string
 	Workspace      *evidence.StagedWorkspace
 	Provider       provider.Provider
 	Model          string
 	Timeout        time.Duration
 	Charters       []charter.Charter
+	Estimate       *EstimateSummary
 	MaxConcurrency int // 0 = all selected charters (reserved for M4)
 	Stderr         io.Writer
 }
@@ -259,6 +337,7 @@ type Result struct {
 	Provider      string
 	Model         string
 	Charters      []string
+	Estimate      *EstimateSummary
 	Duration      time.Duration
 	Warnings      []string
 	Findings      []AdjudicatedItem

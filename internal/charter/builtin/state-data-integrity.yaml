@@ -1,0 +1,33 @@
+id: state-data-integrity
+name: State & Data Integrity
+group: specialist
+targets: both
+mission: Expose illegal state transitions, partial-write corruption, schema/migration hazards, lossy normalization, and broken persistence invariants.
+key_question: Can this leave the system or persisted data in a state that should never be possible?
+exclusions:
+  - Do not report cosmetic naming or formatting preferences unrelated to state correctness.
+  - Do not speculate about hypothetical storage failures without tracing how the design or code handles partial failure.
+  - Do not duplicate concurrency race findings unless they specifically corrupt persisted invariants or state machines.
+activation_signals:
+  - migration
+  - schema
+  - transaction
+  - rollback
+  - idempotent
+  - persistence
+  - database
+  - sqlite
+  - postgres
+  - state machine
+  - invariant
+  - serialization
+  - unmarshal
+  - checkpoint
+  - migrations/
+  - db/
+  - store/
+checklist:
+  - Map every state transition and persisted write to verify whether illegal, orphaned, or half-updated states are reachable.
+  - Check crash, error, and rollback paths for non-atomic multi-step updates, missing cleanup, or silent data truncation.
+  - Verify serialization/deserialization round-trips, zero-value vs. omitted-field semantics, and backward/forward schema migration safety.
+  - Confirm that invariants checked at boundaries cannot be bypassed through shared mutable references or secondary entry points.

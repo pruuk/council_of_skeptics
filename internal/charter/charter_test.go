@@ -2,11 +2,17 @@ package charter_test
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/pruuk/council_of_skeptics/internal/charter"
+	"github.com/pruuk/council_of_skeptics/internal/safeyaml"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -22,15 +28,32 @@ func TestLoadBuiltins(t *testing.T) {
 		"architecture-anti-sprawl",
 		"hostile-generalist",
 		"test-integrity",
+		"security-abuse",
+		"state-data-integrity",
+		"concurrency-distributed",
+		"api-integration-contracts",
+		"rules-interactions-emergent",
+		"performance-resilience",
+		"product-ux-design",
 	}
 
 	if len(got) != len(wantOrder) {
 		t.Fatalf("LoadBuiltins() returned %d charters, want %d", len(got), len(wantOrder))
 	}
 
+	wantCore := map[string]bool{
+		"intent-requirements":      true,
+		"ruleset-compliance":       true,
+		"architecture-anti-sprawl": true,
+		"hostile-generalist":       true,
+		"test-integrity":           true,
+	}
+
 	seen := make(map[string]struct{}, len(got))
 	gotOrder := make([]string, 0, len(got))
 	byID := make(map[string]charter.Charter, len(got))
+	coreCount := 0
+	specialistCount := 0
 	for _, c := range got {
 		if _, dup := seen[c.ID]; dup {
 			t.Fatalf("LoadBuiltins() returned duplicate charter ID %q", c.ID)
@@ -42,9 +65,27 @@ func TestLoadBuiltins(t *testing.T) {
 		if err := c.Validate(); err != nil {
 			t.Errorf("builtin charter %q failed Validate(): %v", c.ID, err)
 		}
-		if c.Group != charter.GroupCore {
-			t.Errorf("builtin charter %q has group %q, want %q", c.ID, c.Group, charter.GroupCore)
+		if c.Source != charter.SourceBuiltin {
+			t.Errorf("builtin charter %q Source = %q, want %q", c.ID, c.Source, charter.SourceBuiltin)
 		}
+		if wantCore[c.ID] {
+			coreCount++
+			if c.Group != charter.GroupCore {
+				t.Errorf("builtin charter %q has group %q, want %q", c.ID, c.Group, charter.GroupCore)
+			}
+		} else {
+			specialistCount++
+			if c.Group != charter.GroupSpecialist {
+				t.Errorf("builtin charter %q has group %q, want %q", c.ID, c.Group, charter.GroupSpecialist)
+			}
+			if len(c.ActivationSignals) == 0 {
+				t.Errorf("specialist builtin charter %q must declare non-empty activation_signals", c.ID)
+			}
+		}
+	}
+
+	if coreCount != 5 || specialistCount != 7 {
+		t.Fatalf("LoadBuiltins() counts: core=%d specialist=%d, want core=5 specialist=7", coreCount, specialistCount)
 	}
 
 	if !reflect.DeepEqual(gotOrder, wantOrder) {
@@ -59,9 +100,54 @@ func TestLoadBuiltins(t *testing.T) {
 		t.Errorf("test-integrity Targets = %q, want %q", byID["test-integrity"].Targets, charter.TargetCode)
 	}
 
-	for _, id := range []string{"intent-requirements", "ruleset-compliance", "architecture-anti-sprawl", "hostile-generalist"} {
+	for _, id := range wantOrder {
+		if id == "test-integrity" {
+			continue
+		}
 		if byID[id].Targets != charter.TargetBoth {
 			t.Errorf("builtin charter %q Targets = %q, want %q", id, byID[id].Targets, charter.TargetBoth)
+		}
+	}
+}
+
+func TestCompatibleWithTruthTable(t *testing.T) {
+	cases := []struct {
+		mode           string
+		reviewTarget   charter.TargetKind
+		charterTargets charter.TargetKind
+		want           bool
+	}{
+		// (bar, spec) -> TargetBoth || TargetSpec
+		{"bar", charter.TargetSpec, charter.TargetBoth, true},
+		{"bar", charter.TargetSpec, charter.TargetSpec, true},
+		{"bar", charter.TargetSpec, charter.TargetCode, false},
+		// (bar, code) -> TargetBoth
+		{"bar", charter.TargetCode, charter.TargetBoth, true},
+		{"bar", charter.TargetCode, charter.TargetSpec, false},
+		{"bar", charter.TargetCode, charter.TargetCode, false},
+		// (car, spec) -> TargetBoth || TargetSpec
+		{"car", charter.TargetSpec, charter.TargetBoth, true},
+		{"car", charter.TargetSpec, charter.TargetSpec, true},
+		{"car", charter.TargetSpec, charter.TargetCode, false},
+		// (car, code) -> TargetBoth || TargetCode
+		{"car", charter.TargetCode, charter.TargetBoth, true},
+		{"car", charter.TargetCode, charter.TargetSpec, false},
+		{"car", charter.TargetCode, charter.TargetCode, true},
+		// Invalid combinations fail closed
+		{"", charter.TargetSpec, charter.TargetBoth, false},
+		{"auto", charter.TargetSpec, charter.TargetBoth, false},
+		{"bar", charter.TargetBoth, charter.TargetBoth, false},
+		{"car", charter.TargetBoth, charter.TargetBoth, false},
+		{"bar", charter.TargetKind("invalid"), charter.TargetBoth, false},
+		{"car", charter.TargetCode, charter.TargetKind("invalid"), false},
+	}
+
+	for _, tc := range cases {
+		c := charter.Charter{ID: "sample", Targets: tc.charterTargets}
+		got := c.CompatibleWith(tc.mode, tc.reviewTarget)
+		if got != tc.want {
+			t.Errorf("Charter{Targets:%q}.CompatibleWith(%q, %q) = %v, want %v",
+				tc.charterTargets, tc.mode, tc.reviewTarget, got, tc.want)
 		}
 	}
 }
@@ -320,12 +406,13 @@ func TestSelect(t *testing.T) {
 			Checklist:   []string{"Check requirements."},
 		})
 
+		// Empty requested defaults to GroupCore only (preserving M2 4 BAR / 5 CAR defaults).
 		gotBAR, err := charter.Select(custom, "bar", nil)
 		if err != nil {
 			t.Fatalf("Select(custom, bar, nil) unexpected error: %v", err)
 		}
-		if len(gotBAR) != 5 {
-			t.Fatalf("Select(custom, bar, nil) len = %d, want 5", len(gotBAR))
+		if len(gotBAR) != 4 {
+			t.Fatalf("Select(custom, bar, nil) len = %d, want 4", len(gotBAR))
 		}
 
 		gotCAR, err := charter.Select(custom, "car", nil)
@@ -336,8 +423,427 @@ func TestSelect(t *testing.T) {
 			t.Fatalf("Select(custom, car, nil) len = %d, want 5", len(gotCAR))
 		}
 
+		// Non-empty requested delegates to SelectForTarget across all charters (including specialists).
+		gotSpecOnly, err := charter.Select(custom, "bar", []string{"spec-only", "security-abuse"})
+		if err != nil {
+			t.Fatalf("Select(custom, bar, [spec-only, security-abuse]) unexpected error: %v", err)
+		}
+		wantExplicit := []string{"security-abuse", "spec-only"}
+		if !reflect.DeepEqual(extractIDs(gotSpecOnly), wantExplicit) {
+			t.Fatalf("Select(custom, bar, explicit) = %v, want %v", extractIDs(gotSpecOnly), wantExplicit)
+		}
+
 		if _, err := charter.Select(custom, "car", []string{"spec-only"}); !errors.Is(err, secerr.ErrValidation) {
 			t.Fatalf("Select(custom, car, [spec-only]) error = %v, want secerr.ErrValidation", err)
+		}
+	})
+}
+
+func TestSelectForTarget(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins() unexpected error: %v", err)
+	}
+	catalog := append([]charter.Charter(nil), builtins...)
+	catalog = append(catalog, charter.Charter{
+		ID:          "spec-only",
+		Name:        "Spec Only",
+		Group:       charter.GroupSpecialist,
+		Targets:     charter.TargetSpec,
+		Mission:     "Check spec clarity.",
+		KeyQuestion: "Is the spec unambiguous?",
+		Exclusions:  []string{"Code style."},
+		Checklist:   []string{"Check requirements."},
+	})
+
+	extractIDs := func(cs []charter.Charter) []string {
+		ids := make([]string, len(cs))
+		for i, c := range cs {
+			ids[i] = c.ID
+		}
+		return ids
+	}
+
+	t.Run("bar+spec allows TargetBoth and TargetSpec, forbids TargetCode", func(t *testing.T) {
+		got, err := charter.SelectForTarget(catalog, "bar", charter.TargetSpec, nil)
+		if err != nil {
+			t.Fatalf("SelectForTarget(bar, spec, nil) error: %v", err)
+		}
+		// 11 TargetBoth builtins + 1 TargetSpec = 12 (excludes test-integrity)
+		if len(got) != 12 {
+			t.Fatalf("SelectForTarget(bar, spec, nil) len = %d, want 12 (%v)", len(got), extractIDs(got))
+		}
+		if _, err := charter.SelectForTarget(catalog, "bar", charter.TargetSpec, []string{"test-integrity"}); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("SelectForTarget(bar, spec, [test-integrity]) = %v, want ErrValidation", err)
+		}
+	})
+
+	t.Run("bar+code allows only TargetBoth", func(t *testing.T) {
+		got, err := charter.SelectForTarget(catalog, "bar", charter.TargetCode, nil)
+		if err != nil {
+			t.Fatalf("SelectForTarget(bar, code, nil) error: %v", err)
+		}
+		// 11 TargetBoth builtins only
+		if len(got) != 11 {
+			t.Fatalf("SelectForTarget(bar, code, nil) len = %d, want 11", len(got))
+		}
+		for _, bad := range []string{"test-integrity", "spec-only"} {
+			if _, err := charter.SelectForTarget(catalog, "bar", charter.TargetCode, []string{bad}); !errors.Is(err, secerr.ErrValidation) {
+				t.Errorf("SelectForTarget(bar, code, [%s]) = %v, want ErrValidation", bad, err)
+			}
+		}
+	})
+
+	t.Run("car+spec allows TargetBoth and TargetSpec, forbids test-integrity", func(t *testing.T) {
+		got, err := charter.SelectForTarget(catalog, "car", charter.TargetSpec, []string{"spec-only", "security-abuse"})
+		if err != nil {
+			t.Fatalf("SelectForTarget(car, spec, explicit) error: %v", err)
+		}
+		want := []string{"security-abuse", "spec-only"}
+		if !reflect.DeepEqual(extractIDs(got), want) {
+			t.Fatalf("SelectForTarget(car, spec, explicit) = %v, want %v", extractIDs(got), want)
+		}
+		if _, err := charter.SelectForTarget(catalog, "car", charter.TargetSpec, []string{"test-integrity"}); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("SelectForTarget(car, spec, [test-integrity]) = %v, want ErrValidation", err)
+		}
+	})
+
+	t.Run("car+code allows TargetBoth and TargetCode, forbids TargetSpec", func(t *testing.T) {
+		got, err := charter.SelectForTarget(catalog, "car", charter.TargetCode, nil)
+		if err != nil {
+			t.Fatalf("SelectForTarget(car, code, nil) error: %v", err)
+		}
+		// All 12 builtins, excluding spec-only
+		if len(got) != 12 {
+			t.Fatalf("SelectForTarget(car, code, nil) len = %d, want 12", len(got))
+		}
+		if _, err := charter.SelectForTarget(catalog, "car", charter.TargetCode, []string{"spec-only"}); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("SelectForTarget(car, code, [spec-only]) = %v, want ErrValidation", err)
+		}
+	})
+
+	t.Run("invalid mode or targetKind returns ErrValidation", func(t *testing.T) {
+		if _, err := charter.SelectForTarget(catalog, "auto", charter.TargetSpec, nil); !errors.Is(err, secerr.ErrValidation) {
+			t.Errorf("SelectForTarget(auto, spec) = %v, want ErrValidation", err)
+		}
+		if _, err := charter.SelectForTarget(catalog, "car", charter.TargetBoth, nil); !errors.Is(err, secerr.ErrValidation) {
+			t.Errorf("SelectForTarget(car, both) = %v, want ErrValidation", err)
+		}
+		if _, err := charter.SelectForTarget(catalog, "car", charter.TargetKind(""), nil); !errors.Is(err, secerr.ErrValidation) {
+			t.Errorf("SelectForTarget(car, empty) = %v, want ErrValidation", err)
+		}
+	})
+}
+
+func TestLoadRepoCharters(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins() unexpected error: %v", err)
+	}
+
+	validCharterYAML := func(id string) string {
+		return fmt.Sprintf(`id: %s
+name: Custom %s
+group: specialist
+targets: both
+mission: Check custom domain invariants for %s.
+key_question: Does %s violate domain constraints?
+exclusions:
+  - Do not report style nits.
+activation_signals:
+  - %s
+checklist:
+  - Verify custom invariants.
+`, id, id, id, id, id)
+	}
+
+	writeTestFile := func(t *testing.T, p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	createDirLink := func(t *testing.T, targetDir, linkPath string) {
+		t.Helper()
+		if runtime.GOOS == "windows" {
+			cmd := exec.Command("cmd", "/c", "mklink", "/J", linkPath, targetDir)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("mklink /J %s %s failed: %v (%s)", linkPath, targetDir, err, string(out))
+			}
+			return
+		}
+		if err := os.Symlink(targetDir, linkPath); err != nil {
+			t.Fatalf("os.Symlink(%s, %s) failed: %v", targetDir, linkPath, err)
+		}
+	}
+
+	t.Run("missing .skeptics returns nil, nil", func(t *testing.T) {
+		repoDir := t.TempDir()
+		got, err := charter.LoadRepoCharters(repoDir, builtins)
+		if err != nil {
+			t.Fatalf("LoadRepoCharters(missing) unexpected error: %v", err)
+		}
+		if got != nil {
+			t.Fatalf("LoadRepoCharters(missing) = %v, want nil", got)
+		}
+	})
+
+	t.Run("missing .skeptics/charters returns nil, nil", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repoDir, ".skeptics"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, err := charter.LoadRepoCharters(repoDir, builtins)
+		if err != nil {
+			t.Fatalf("LoadRepoCharters(missing charters dir) unexpected error: %v", err)
+		}
+		if got != nil {
+			t.Fatalf("LoadRepoCharters(missing charters dir) = %v, want nil", got)
+		}
+	})
+
+	t.Run("valid custom charters sorted by ID ascending and skips README.md", func(t *testing.T) {
+		repoDir := t.TempDir()
+		chartersDir := filepath.Join(repoDir, ".skeptics", "charters")
+		writeTestFile(t, filepath.Join(chartersDir, "z-last.yaml"), validCharterYAML("zeta-domain"))
+		writeTestFile(t, filepath.Join(chartersDir, "a-first.yaml"), validCharterYAML("alpha-domain"))
+		writeTestFile(t, filepath.Join(chartersDir, "README.md"), "# Custom Charters\n")
+
+		got, err := charter.LoadRepoCharters(repoDir, builtins)
+		if err != nil {
+			t.Fatalf("LoadRepoCharters(valid) unexpected error: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("LoadRepoCharters(valid) len = %d, want 2", len(got))
+		}
+		if got[0].ID != "alpha-domain" || got[1].ID != "zeta-domain" {
+			t.Fatalf("LoadRepoCharters(valid) IDs = [%s, %s], want [alpha-domain, zeta-domain]", got[0].ID, got[1].ID)
+		}
+		for _, c := range got {
+			if c.Source != charter.SourceRepo {
+				t.Errorf("repo charter %q Source = %q, want %q", c.ID, c.Source, charter.SourceRepo)
+			}
+		}
+	})
+
+	t.Run("builtin ID collision rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "override.yaml"), validCharterYAML("security-abuse"))
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("builtin collision err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("duplicate repo ID rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "one.yaml"), validCharterYAML("dup-domain"))
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "two.yaml"), validCharterYAML("dup-domain"))
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("duplicate repo ID err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("reserved adjudicator ID rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "adj.yaml"), validCharterYAML("adjudicator"))
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("reserved adjudicator err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("group core rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		coreYAML := strings.Replace(validCharterYAML("escalated-core"), "group: specialist", "group: core", 1)
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "core.yaml"), coreYAML)
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("group core err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("untrusted source field rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		spoofed := validCharterYAML("spoof-source") + "source: builtin\n"
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "spoof.yaml"), spoofed)
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("untrusted source field err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("empty and comment-only yaml rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{"empty", ""},
+			{"comment-only", "# just a comment\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repoDir := t.TempDir()
+				writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "bad.yaml"), tc.content)
+				_, err := charter.LoadRepoCharters(repoDir, builtins)
+				if !errors.Is(err, secerr.ErrTrustBoundary) {
+					t.Fatalf("%s yaml err = %v, want ErrTrustBoundary", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("regular file .skeptics rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics"), "not a directory\n")
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("regular file .skeptics err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("regular file .skeptics/charters rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters"), "not a directory\n")
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("regular file .skeptics/charters err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("symlinked .skeptics dir rejected", func(t *testing.T) {
+		outer := t.TempDir()
+		outsideDir := filepath.Join(outer, "outside-skeptics")
+		writeTestFile(t, filepath.Join(outsideDir, "charters", "c.yaml"), validCharterYAML("escaped-domain"))
+		repoDir := filepath.Join(outer, "repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		createDirLink(t, outsideDir, filepath.Join(repoDir, ".skeptics"))
+
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("symlinked .skeptics err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("NTFS junction or symlink .skeptics/charters dir rejected", func(t *testing.T) {
+		outer := t.TempDir()
+		outsideCharters := filepath.Join(outer, "outside-charters")
+		writeTestFile(t, filepath.Join(outsideCharters, "c.yaml"), validCharterYAML("junction-domain"))
+		repoDir := filepath.Join(outer, "repo")
+		if err := os.MkdirAll(filepath.Join(repoDir, ".skeptics"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		createDirLink(t, outsideCharters, filepath.Join(repoDir, ".skeptics", "charters"))
+
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("junction .skeptics/charters err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("leaf symlink .yaml rejected", func(t *testing.T) {
+		outer := t.TempDir()
+		outsideFile := filepath.Join(outer, "outside.yaml")
+		writeTestFile(t, outsideFile, validCharterYAML("leaf-link"))
+		repoDir := filepath.Join(outer, "repo")
+		chartersDir := filepath.Join(repoDir, ".skeptics", "charters")
+		if err := os.MkdirAll(chartersDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(chartersDir, "link.yaml")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("file symlink creation unavailable on Windows: %v", err)
+			}
+			t.Fatalf("os.Symlink failed: %v", err)
+		}
+
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("leaf symlink .yaml err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("subdirectory inside .skeptics/charters rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repoDir, ".skeptics", "charters", "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("subdirectory inside charters err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("file exceeding 64 KiB rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		oversized := validCharterYAML("too-big") + "# " + strings.Repeat("x", int(safeyaml.DefaultMaxUntrustedBytes)+1) + "\n"
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "big.yaml"), oversized)
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf(">64KiB file err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("alias bomb rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		bomb := "id: alias-bomb\nname: Bomb\ngroup: specialist\ntargets: both\nmission: Boom.\nkey_question: Boom?\n" +
+			"exclusions:\n  - &a [\"x\",\"x\",\"x\"]\nchecklist:\n  - *a\n"
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "bomb.yaml"), bomb)
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("alias bomb err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("multi-doc YAML rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		multi := validCharterYAML("doc-one") + "---\n" + validCharterYAML("doc-two")
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "multi.yaml"), multi)
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("multi-doc YAML err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("unknown YAML field rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		unknown := validCharterYAML("unknown-field") + "extra_key: forbidden\n"
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "unknown.yaml"), unknown)
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("unknown YAML field err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("more than 32 dir entries rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		chartersDir := filepath.Join(repoDir, ".skeptics", "charters")
+		for i := 0; i < 33; i++ {
+			writeTestFile(t, filepath.Join(chartersDir, fmt.Sprintf("note-%02d.txt", i)), "noop\n")
+		}
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf(">32 dir entries err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("more than 20 yaml files rejected", func(t *testing.T) {
+		repoDir := t.TempDir()
+		chartersDir := filepath.Join(repoDir, ".skeptics", "charters")
+		for i := 0; i < 21; i++ {
+			id := fmt.Sprintf("custom-%02d", i)
+			writeTestFile(t, filepath.Join(chartersDir, id+".yaml"), validCharterYAML(id))
+		}
+		_, err := charter.LoadRepoCharters(repoDir, builtins)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf(">20 yaml files err = %v, want ErrTrustBoundary", err)
 		}
 	})
 }

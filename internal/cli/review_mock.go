@@ -12,11 +12,11 @@ import (
 
 // defaultReviewMockConfig returns a stateless, concurrency-safe MockConfig for
 // `--profile ci` / `--provider mock` review runs. It scales cleanly for any
-// N = len(selectedCharters) >= 1 by matching req.JSONSchema bytes against
-// Stage2Schema, Stage3Schema, and Stage4Schema.
-func defaultReviewMockConfig(selectedCharters []string) *provider.MockConfig {
-	charters := append([]string(nil), selectedCharters...)
-	n := len(charters)
+// N = len(selectedCharters()) >= 1 by matching req.JSONSchema bytes against
+// Stage2Schema, Stage3Schema, and Stage4Schema. selectedCharters is invoked
+// strictly at response time so callers can construct the provider upfront
+// before dynamic Estimator panel selection completes.
+func defaultReviewMockConfig(selectedCharters func() []string) *provider.MockConfig {
 	stage2Schema := review.Stage2Schema()
 	stage3Schema := review.Stage3Schema()
 	stage4Schema := review.Stage4Schema()
@@ -68,6 +68,12 @@ func defaultReviewMockConfig(selectedCharters []string) *provider.MockConfig {
 				return string(b), nil
 
 			case bytes.Equal(req.JSONSchema, stage4Schema):
+				var charters []string
+				if selectedCharters != nil {
+					charters = append([]string(nil), selectedCharters()...)
+				}
+				n := len(charters)
+
 				findings := make([]review.AdjudicatedItem, 0, 1)
 				concerns := make([]review.AdjudicatedItem, 0)
 				observations := make([]review.AdjudicatedItem, 0)

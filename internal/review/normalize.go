@@ -18,6 +18,7 @@ func NormalizeResult(res Result) Result {
 
 	out.Charters = cloneStringSlice(res.Charters)
 	out.Warnings = cloneStringSlice(res.Warnings)
+	out.Estimate = cloneEstimateSummary(res.Estimate)
 
 	out.Findings = cloneAndSortAdjudicated(res.Findings)
 	out.Concerns = cloneAndSortAdjudicated(res.Concerns)
@@ -56,6 +57,35 @@ func cloneStringSlice(in []string) []string {
 	cp := make([]string, len(in))
 	copy(cp, in)
 	return cp
+}
+
+func cloneEstimateSummary(in *EstimateSummary) *EstimateSummary {
+	if in == nil {
+		return nil
+	}
+	out := &EstimateSummary{
+		RecommendedMode: in.RecommendedMode,
+		EffectiveMode:   in.EffectiveMode,
+		TargetKind:      in.TargetKind,
+		ScopeTier:       in.ScopeTier,
+		MaxReviewers:    in.MaxReviewers,
+		MatchedSignals:  cloneStringSlice(in.MatchedSignals),
+	}
+	if len(in.Selected) == 0 {
+		out.Selected = []EstimateSelection{}
+		return out
+	}
+	out.Selected = make([]EstimateSelection, len(in.Selected))
+	for i, sel := range in.Selected {
+		out.Selected[i] = EstimateSelection{
+			CharterID:      sel.CharterID,
+			Group:          sel.Group,
+			Source:         sel.Source,
+			Reason:         sel.Reason,
+			MatchedSignals: cloneStringSlice(sel.MatchedSignals),
+		}
+	}
+	return out
 }
 
 func cloneAndSortAdjudicated(in []AdjudicatedItem) []AdjudicatedItem {

@@ -1,0 +1,33 @@
+id: product-ux-design
+name: Product, UX & Design
+group: specialist
+targets: both
+mission: Evaluate end-user workflows, CLI/UI ergonomics, error clarity, discoverability, and accessibility to catch confusing defaults, friction, and dead ends.
+key_question: Does this actually serve the end user cleanly, intuitively, and accessibly without friction or dead ends?
+exclusions:
+  - Do not critique internal backend refactoring that has zero observable effect on user workflows or outputs.
+  - Do not impose subjective visual or wording preferences when the existing UX is clear and consistent.
+  - Do not duplicate requirements-completeness checks unless a requirement is met in a way that creates real user friction or confusion.
+activation_signals:
+  - user experience
+  - accessibility
+  - a11y
+  - onboarding
+  - error message
+  - help text
+  - cli flag
+  - usage
+  - workflow
+  - report format
+  - markdown
+  - layout
+  - navigation
+  - ui/
+  - frontend/
+  - web/
+  - docs/
+checklist:
+  - Walk the end-to-end user journey (happy path, common overrides, and failure recovery) to spot dead ends or surprising defaults.
+  - Check CLI flags, help text, report structure, and error messages for clarity, consistency, and actionable next steps.
+  - Verify that outputs clearly explain why decisions were made (e.g., mode selection, skipped items, truncation) without overwhelming noise.
+  - Flag accessibility barriers, ambiguous terminology, or footguns where a reasonable user can easily misconfigure or misread results.

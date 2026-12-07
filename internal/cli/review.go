@@ -11,51 +11,29 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/pruuk/council_of_skeptics/internal/charter"
-	"github.com/pruuk/council_of_skeptics/internal/config"
 	"github.com/pruuk/council_of_skeptics/internal/report"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
-
-// charterListFlag implements flag.Value for repeatable, comma-separated --charters.
-// It trims whitespace around commas and rejects empty tokens ("", "a,,b", "a, ,b").
-type charterListFlag []string
-
-func (c *charterListFlag) String() string {
-	return strings.Join(*c, ",")
-}
-
-func (c *charterListFlag) Set(val string) error {
-	parts := strings.Split(val, ",")
-	for _, p := range parts {
-		tok := strings.TrimSpace(p)
-		if tok == "" {
-			return fmt.Errorf("--charters must not contain empty tokens")
-		}
-		*c = append(*c, tok)
-	}
-	return nil
-}
 
 func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	var (
-		configPath   string
-		sf           stageFlags
-		pf           providerFlags
-		chartersFlag charterListFlag
-		outPath      string
-		jsonOutPath  string
-		failOnRaw    string
+		configPath  string
+		sf          stageFlags
+		pf          providerFlags
+		plf         panelFlags
+		outPath     string
+		jsonOutPath string
+		failOnRaw   string
 	)
 
 	fs.StringVar(&configPath, "config", "", "Path to explicit trusted YAML config file")
 	sf.register(fs)
 	pf.register(fs)
-	fs.Var(&chartersFlag, "charters", "Comma-separated or repeatable charter IDs to run")
+	plf.register(fs)
 	fs.StringVar(&outPath, "out", "", "Write Markdown report to file instead of stdout")
 	fs.StringVar(&jsonOutPath, "json-out", "", "Write versioned JSON report artifact (schema_version: 1) to file")
 	fs.StringVar(&failOnRaw, "fail-on", "", "Exit with code 4 if any Tier 1 Finding meets/exceeds severity: critical, high, medium, low")
@@ -74,6 +52,10 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		return err
 	}
 	if err := pf.validate(fs); err != nil {
+		return err
+	}
+	maxReviewersSet, accessPolicy, err := plf.validate(fs)
+	if err != nil {
 		return err
 	}
 
@@ -126,66 +108,34 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		return fmt.Errorf("%w: --out and --json-out must not resolve to the same path (%q)", secerr.ErrValidation, outPath)
 	}
 
-	loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
-		policy:         policyCAROnly,
-		configPath:     configPath,
-		repoRoot:       sf.repoRoot,
-		modeFlag:       sf.mode,
-		profileName:    pf.profile,
-		providerName:   pf.provider,
-		modelFlag:      pf.model,
-		timeoutFlag:    pf.timeout,
-		maxInlineBytes: sf.maxInlineBytes,
-		rules:          []string(sf.rules),
+	panel, err := prepareReviewPanel(ctx, r, reviewPanelOptions{
+		configPath:      configPath,
+		sf:              sf,
+		pf:              pf,
+		charters:        []string(plf.charters),
+		maxReviewers:    plf.maxReviewers,
+		maxReviewersSet: maxReviewersSet,
+		accessPolicy:    accessPolicy,
 	})
 	if err != nil {
 		return err
 	}
-
-	builtins, err := charter.LoadBuiltins()
-	if err != nil {
-		return err
-	}
-	selectedCharters, err := charter.Select(builtins, string(loaded.effectiveMode), []string(chartersFlag))
-	if err != nil {
-		return err
-	}
-	selectedIDs := make([]string, len(selectedCharters))
-	for i, c := range selectedCharters {
-		selectedIDs[i] = c.ID
-	}
-
-	provCfg, err := resolveProviderConfig(loaded.cfg, pf, loaded.getenv)
-	if err != nil {
-		return err
-	}
-	if provCfg.Provider == string(config.ProviderMock) && provCfg.Mock == nil {
-		provCfg.Mock = defaultReviewMockConfig(selectedIDs)
-	}
-
-	prov, err := r.ProviderFactory(provCfg)
-	if err != nil {
-		return err
-	}
-
-	ws, cleanup, err := sf.stageWorkspace(ctx, r, loaded)
-	if err != nil {
-		return err
-	}
-	defer cleanup(stderr)
+	defer panel.cleanup(stderr)
 
 	if sf.keepStage {
-		fmt.Fprintf(stderr, "skeptics: kept staged workspace: %s\n", ws.Dir)
+		fmt.Fprintf(stderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
 	}
 
 	res, err := review.Run(ctx, review.Request{
-		Mode:          loaded.effectiveMode,
+		Mode:          panel.loaded.effectiveMode,
+		AccessPolicy:  panel.accessPolicy,
 		TargetSummary: buildTargetSummary(sf.targets, sf.diffSpec),
-		Workspace:     ws,
-		Provider:      prov,
-		Model:         provCfg.Model,
-		Timeout:       provCfg.Timeout,
-		Charters:      selectedCharters,
+		Workspace:     panel.ws,
+		Provider:      panel.prov,
+		Model:         panel.provCfg.Model,
+		Timeout:       panel.provCfg.Timeout,
+		Charters:      panel.selectedCharters,
+		Estimate:      toEstimateSummary(panel.estimate),
 		Stderr:        stderr,
 	})
 	if err != nil {

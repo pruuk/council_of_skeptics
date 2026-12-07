@@ -11,6 +11,7 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/charter"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
 var nonceDelimRe = regexp.MustCompile(`<<<UNTRUSTED_REVIEW_DATA_([0-9a-f]{32})>>>`)
@@ -216,8 +217,8 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBuiltins: %v", err)
 	}
-	if len(builtins) != 5 {
-		t.Fatalf("expected 5 embedded charters, got %d", len(builtins))
+	if len(builtins) != 12 {
+		t.Fatalf("expected 12 embedded charters, got %d", len(builtins))
 	}
 
 	s2Schema := Stage2Schema()
@@ -226,18 +227,8 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 
 	for _, c := range builtins {
 		for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
-			for _, tools := range []bool{false, true} {
-				p2 := BuildStage2SystemPrompt(c, mode, tools)
-				if total := len(p2) + len(s2Schema); total >= provider.MaxClaudeFlagBytes {
-					t.Errorf("Stage 2 (%s, mode=%s, tools=%v): SystemPrompt(%d) + Schema(%d) = %d >= MaxClaudeFlagBytes(%d)",
-						c.ID, mode, tools, len(p2), len(s2Schema), total, provider.MaxClaudeFlagBytes)
-				}
-
-				p3 := BuildStage3SystemPrompt(c, mode, tools)
-				if total := len(p3) + len(s3Schema); total >= provider.MaxClaudeFlagBytes {
-					t.Errorf("Stage 3 (%s, mode=%s, tools=%v): SystemPrompt(%d) + Schema(%d) = %d >= MaxClaudeFlagBytes(%d)",
-						c.ID, mode, tools, len(p3), len(s3Schema), total, provider.MaxClaudeFlagBytes)
-				}
+			if err := ValidateCharterPromptBudget(c, mode); err != nil {
+				t.Errorf("ValidateCharterPromptBudget(%s, %s) failed: %v", c.ID, mode, err)
 			}
 		}
 	}
@@ -245,8 +236,8 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
 		for _, tools := range []bool{false, true} {
 			p4 := BuildStage4SystemPrompt(mode, tools)
-			if total := len(p4) + len(s4Schema); total >= provider.MaxClaudeFlagBytes {
-				t.Errorf("Stage 4 (mode=%s, tools=%v): SystemPrompt(%d) + Schema(%d) = %d >= MaxClaudeFlagBytes(%d)",
+			if total := len(p4) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
+				t.Errorf("Stage 4 (mode=%s, tools=%v): SystemPrompt(%d) + Schema(%d) = %d > MaxClaudeFlagBytes(%d)",
 					mode, tools, len(p4), len(s4Schema), total, provider.MaxClaudeFlagBytes)
 			}
 		}
@@ -262,9 +253,55 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 	}
 	for _, rc := range repairCases {
 		rp := BuildRepairSystemPrompt(rc.stage)
-		if total := len(rp) + len(rc.schema); total >= provider.MaxClaudeFlagBytes {
-			t.Errorf("Repair (%s): SystemPrompt(%d) + Schema(%d) = %d >= MaxClaudeFlagBytes(%d)",
+		if total := len(rp) + len(rc.schema); total > provider.MaxClaudeFlagBytes {
+			t.Errorf("Repair (%s): SystemPrompt(%d) + Schema(%d) = %d > MaxClaudeFlagBytes(%d)",
 				rc.stage, len(rp), len(rc.schema), total, provider.MaxClaudeFlagBytes)
 		}
+	}
+}
+
+func TestValidateCharterPromptBudget_Boundaries(t *testing.T) {
+	base := charter.Charter{
+		ID:          "boundary-test",
+		Name:        "Boundary Test",
+		Group:       charter.GroupSpecialist,
+		Targets:     charter.TargetBoth,
+		Mission:     "m",
+		KeyQuestion: "q",
+		Checklist:   []string{"item"},
+		Exclusions:  []string{"excl"},
+	}
+
+	// Stage 2 exact boundary (CAR tools=true is the longest Stage 2 variant).
+	s2Base := len(BuildStage2SystemPrompt(base, evidence.ModeCAR, true)) + len(Stage2Schema())
+	padExact := provider.MaxClaudeFlagBytes - s2Base
+	exactS2 := base
+	exactS2.Mission = "m" + strings.Repeat("a", padExact)
+	if err := ValidateCharterPromptBudget(exactS2, evidence.ModeCAR); err != nil {
+		t.Fatalf("expected exact MaxClaudeFlagBytes Stage 2 prompt+schema to pass, got: %v", err)
+	}
+	overS2 := base
+	overS2.Mission = "m" + strings.Repeat("a", padExact+1)
+	if err := ValidateCharterPromptBudget(overS2, evidence.ModeCAR); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("expected MaxClaudeFlagBytes+1 Stage 2 prompt+schema to fail ErrValidation, got: %v", err)
+	}
+
+	// Stage 3 exact boundary via Stage3Guidance (while Stage 2 stays tiny).
+	s3Base := len(BuildStage3SystemPrompt(base, evidence.ModeCAR, true)) + len(Stage3Schema())
+	// Account for the "Stage 3 Charter Guidance: \n" line added when Stage3Guidance becomes non-empty.
+	withOne := base
+	withOne.Stage3Guidance = "x"
+	s3WithOne := len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, true)) + len(Stage3Schema())
+	_ = s3Base
+	padS3 := provider.MaxClaudeFlagBytes - s3WithOne
+	exactS3 := base
+	exactS3.Stage3Guidance = "x" + strings.Repeat("g", padS3)
+	if err := ValidateCharterPromptBudget(exactS3, evidence.ModeCAR); err != nil {
+		t.Fatalf("expected exact MaxClaudeFlagBytes Stage 3 prompt+schema to pass, got: %v", err)
+	}
+	overS3 := base
+	overS3.Stage3Guidance = "x" + strings.Repeat("g", padS3+1)
+	if err := ValidateCharterPromptBudget(overS3, evidence.ModeCAR); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("expected MaxClaudeFlagBytes+1 Stage 3 prompt+schema to fail ErrValidation, got: %v", err)
 	}
 }

@@ -45,6 +45,13 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatalf("DefaultConfig().Validate() unexpected error: %v", err)
 	}
 
+	if cfg.DefaultMode != "auto" {
+		t.Errorf("DefaultMode = %q, want auto", cfg.DefaultMode)
+	}
+	if cfg.MaxReviewers != 6 {
+		t.Errorf("MaxReviewers = %d, want 6", cfg.MaxReviewers)
+	}
+
 	if cfg.StagingCaps.MaxStagedFiles != 500 {
 		t.Errorf("MaxStagedFiles = %d, want 500", cfg.StagingCaps.MaxStagedFiles)
 	}
@@ -275,6 +282,9 @@ extra_exclude_globs:
 	if cfg.DefaultMode != "bar" {
 		t.Errorf("DefaultMode = %q, want bar", cfg.DefaultMode)
 	}
+	if !cfg.RepoDowngradedToBAR {
+		t.Errorf("RepoDowngradedToBAR = false, want true when repo config sets default_mode: bar")
+	}
 	if len(cfg.Rules) != 0 {
 		t.Errorf("Rules = %v, want empty when repo config downgrades to bar", cfg.Rules)
 	}
@@ -362,6 +372,18 @@ func TestRepoConfigTrustBoundaryRejectsDisallowedKeysAndPayloads(t *testing.T) {
 		{
 			name: "oversized 100 KiB payload",
 			yaml: "default_mode: car\n# " + strings.Repeat("A", 100*1024) + "\n",
+		},
+		{
+			name: "max_reviewers disallowed in repo config",
+			yaml: "max_reviewers: 3\n",
+		},
+		{
+			name: "default_mode auto disallowed in repo config",
+			yaml: "default_mode: auto\n",
+		},
+		{
+			name: "invalid default_mode in repo config returns ErrTrustBoundary",
+			yaml: "default_mode: hybrid\n",
 		},
 	}
 
@@ -562,6 +584,14 @@ func TestValidationFailures(t *testing.T) {
 			yaml: "staging_caps:\n  max_staged_files: 0\n",
 		},
 		{
+			name: "explicit max_reviewers zero",
+			yaml: "max_reviewers: 0\n",
+		},
+		{
+			name: "explicit max_reviewers negative",
+			yaml: "max_reviewers: -2\n",
+		},
+		{
 			name: "unknown field in trusted config",
 			yaml: "unknown_top_level: 123\n",
 		},
@@ -624,6 +654,50 @@ profiles:
 	}
 	if p.Roles["style"].Model != "qwen3.5:9b" || p.Roles["style"].Timeout != 90*time.Second {
 		t.Errorf("unexpected style role override: %+v", p.Roles["style"])
+	}
+}
+
+func TestMaxReviewersPrecedenceAndValidateModeAuto(t *testing.T) {
+	for _, m := range []string{"", "auto", "bar", "car"} {
+		if err := ValidateMode(m); err != nil {
+			t.Errorf("ValidateMode(%q) unexpected error: %v", m, err)
+		}
+	}
+
+	tmp := t.TempDir()
+	userCfgPath := filepath.Join(tmp, "user.yaml")
+	writeTestFile(t, userCfgPath, "default_mode: auto\nmax_reviewers: 8\n")
+	explicitCfgPath := filepath.Join(tmp, "explicit.yaml")
+	writeTestFile(t, explicitCfgPath, "max_reviewers: 4\n")
+
+	cfg, err := Load(LoadOptions{
+		UserConfigPath:     userCfgPath,
+		ExplicitConfigPath: explicitCfgPath,
+		Getenv:             emptyGetenv,
+	})
+	if err != nil {
+		t.Fatalf("Load unexpected error: %v", err)
+	}
+	if cfg.MaxReviewers != 4 {
+		t.Errorf("MaxReviewers = %d, want 4 (explicit overrides user)", cfg.MaxReviewers)
+	}
+	if cfg.RepoDowngradedToBAR {
+		t.Errorf("RepoDowngradedToBAR = true, want false when repo config not loaded")
+	}
+
+	cfgCLI, err := Load(LoadOptions{
+		UserConfigPath:     userCfgPath,
+		ExplicitConfigPath: explicitCfgPath,
+		Getenv:             emptyGetenv,
+		CLI: CLIOverrides{
+			MaxReviewers: 2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Load(CLI MaxReviewers) unexpected error: %v", err)
+	}
+	if cfgCLI.MaxReviewers != 2 {
+		t.Errorf("CLI MaxReviewers = %d, want 2", cfgCLI.MaxReviewers)
 	}
 }
 

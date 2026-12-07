@@ -1,5 +1,5 @@
 // Package cli implements the Council of Skeptics command-line subcommands
-// (review, stage, probe, version), flag parsing, and output formatting.
+// (review, estimate, stage, probe, version), flag parsing, and output formatting.
 package cli
 
 import (
@@ -40,7 +40,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	return DefaultRunner().Run(ctx, args, stdout, stderr)
 }
 
-// Run dispatches the top-level subcommand (review, stage, probe, version).
+// Run dispatches the top-level subcommand (review, estimate, stage, probe, version).
 func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if r == nil {
 		r = DefaultRunner()
@@ -57,7 +57,7 @@ func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Write
 
 	if len(args) == 0 {
 		printRootUsage(stderr)
-		return fmt.Errorf("%w: missing subcommand (expected: review, stage, probe, version)", secerr.ErrValidation)
+		return fmt.Errorf("%w: missing subcommand (expected: review, estimate, stage, probe, version)", secerr.ErrValidation)
 	}
 
 	switch args[0] {
@@ -66,6 +66,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Write
 		return nil
 	case "review":
 		return r.runReview(ctx, args[1:], stdout, stderr)
+	case "estimate":
+		return r.runEstimate(ctx, args[1:], stdout, stderr)
 	case "stage":
 		return r.runStage(ctx, args[1:], stdout, stderr)
 	case "probe":
@@ -74,7 +76,7 @@ func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Write
 		return r.runVersion(args[1:], stdout, stderr)
 	default:
 		printRootUsage(stderr)
-		return fmt.Errorf("%w: unknown subcommand %q (expected: review, stage, probe, version)", secerr.ErrValidation, args[0])
+		return fmt.Errorf("%w: unknown subcommand %q (expected: review, estimate, stage, probe, version)", secerr.ErrValidation, args[0])
 	}
 }
 
@@ -110,10 +112,11 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: skeptics <command> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintln(w, "  review   Run the 5-stage Skeptics' Room review pipeline and emit Markdown/JSON report")
-	fmt.Fprintln(w, "  stage    Stage an isolated, read-only evidence workspace (BAR or CAR)")
-	fmt.Fprintln(w, "  probe    Verify provider connectivity, isolation flags, and structured JSON output")
-	fmt.Fprintln(w, "  version  Print CLI version")
+	fmt.Fprintln(w, "  review    Run the 5-stage Skeptics' Room review pipeline and emit Markdown/JSON report")
+	fmt.Fprintln(w, "  estimate  Preview Estimator mode, access policy, and reviewer panel without LLM calls")
+	fmt.Fprintln(w, "  stage     Stage an isolated, read-only evidence workspace (BAR or CAR)")
+	fmt.Fprintln(w, "  probe     Verify provider connectivity, isolation flags, and structured JSON output")
+	fmt.Fprintln(w, "  version   Print CLI version")
 }
 
 // stringSliceFlag implements flag.Value for repeatable string flags (--target, --rules).

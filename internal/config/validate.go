@@ -20,13 +20,13 @@ func ValidateModel(model string) error {
 	return nil
 }
 
-// ValidateMode verifies that a mode string is empty, "bar", or "car".
+// ValidateMode verifies that a trusted mode string is empty, "auto", "bar", or "car".
 func ValidateMode(mode string) error {
 	switch mode {
-	case "", "bar", "car":
+	case "", "auto", "bar", "car":
 		return nil
 	default:
-		return fmt.Errorf("%w: invalid default_mode %q (must be \"bar\" or \"car\")", secerr.ErrValidation, mode)
+		return fmt.Errorf("%w: invalid default_mode %q (must be \"auto\", \"bar\", or \"car\")", secerr.ErrValidation, mode)
 	}
 }
 
@@ -34,6 +34,9 @@ func ValidateMode(mode string) error {
 func (c *Config) Validate() error {
 	if err := ValidateMode(c.DefaultMode); err != nil {
 		return err
+	}
+	if c.MaxReviewers <= 0 {
+		return fmt.Errorf("%w: max_reviewers must be > 0 (got %d)", secerr.ErrValidation, c.MaxReviewers)
 	}
 
 	if err := c.StagingCaps.Validate(); err != nil {

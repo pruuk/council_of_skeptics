@@ -1,0 +1,34 @@
+id: concurrency-distributed
+name: Concurrency & Distributed Systems
+group: specialist
+targets: both
+mission: Uncover race conditions, deadlocks, ordering assumptions, duplicate execution bugs, cancellation leaks, and partial-failure hazards across concurrent or distributed components.
+key_question: What breaks when operations happen simultaneously, out of order, twice, or not at all?
+exclusions:
+  - Do not flag purely sequential code unless shared mutable state or external asynchronous interaction is actually present.
+  - Do not propose lock-free micro-optimizations without a concrete correctness or contention failure scenario.
+  - Do not report stylistic goroutine or async formatting preferences.
+activation_signals:
+  - goroutine
+  - sync.Mutex
+  - sync.RWMutex
+  - sync.WaitGroup
+  - atomic
+  - deadlock
+  - race condition
+  - channel
+  - concurrent
+  - parallel
+  - distributed
+  - consensus
+  - lease
+  - idempotency
+  - out-of-order
+  - retry
+  - worker pool
+  - async
+checklist:
+  - Check all shared memory, maps, slices, files, and external resources accessed concurrently for data races and unsynchronized mutation.
+  - Trace lock acquisition orders, channel send/receive lifetimes, and context cancellation paths for deadlocks or goroutine leaks.
+  - Verify behavior under duplicate delivery, retries, timeouts, partial network/process failures, and non-deterministic scheduling order.
+  - Confirm deterministic aggregation and ordering of results produced by parallel workers.

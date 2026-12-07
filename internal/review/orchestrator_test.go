@@ -1116,3 +1116,510 @@ func TestRun_FailFastConcurrencyAndSiblingJoin(t *testing.T) {
 		t.Fatalf("expected canceled_by_sibling in stderr diagnostics, got %q", stderr.String())
 	}
 }
+
+func TestParseAccessPolicy(t *testing.T) {
+	valid := []struct {
+		in   string
+		want AccessPolicy
+	}{
+		{"auto", AccessAuto},
+		{"inline", AccessInline},
+		{"read-only", AccessReadOnly},
+	}
+	for _, tc := range valid {
+		got, err := ParseAccessPolicy(tc.in)
+		if err != nil {
+			t.Errorf("ParseAccessPolicy(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Errorf("ParseAccessPolicy(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalid := []string{"", " ", "AUTO", "Inline", "READ-ONLY", " auto", "inline ", "readonly", "tools"}
+	for _, raw := range invalid {
+		if _, err := ParseAccessPolicy(raw); !errors.Is(err, secerr.ErrValidation) {
+			t.Errorf("ParseAccessPolicy(%q) error = %v, want secerr.ErrValidation", raw, err)
+		}
+	}
+}
+
+func TestResolveToolPolicy(t *testing.T) {
+	tests := []struct {
+		name     string
+		mode     evidence.Mode
+		access   AccessPolicy
+		supports bool
+		want     provider.ToolPolicy
+		wantErr  error
+		wantExit int
+	}{
+		{
+			name:     "empty defaults to auto in CAR tool-capable",
+			mode:     evidence.ModeCAR,
+			access:   "",
+			supports: true,
+			want:     provider.ToolPolicyReadOnly,
+		},
+		{
+			name:     "auto in CAR tool-capable",
+			mode:     evidence.ModeCAR,
+			access:   AccessAuto,
+			supports: true,
+			want:     provider.ToolPolicyReadOnly,
+		},
+		{
+			name:     "auto in CAR non-tool",
+			mode:     evidence.ModeCAR,
+			access:   AccessAuto,
+			supports: false,
+			want:     provider.ToolPolicyNone,
+		},
+		{
+			name:     "auto in BAR tool-capable",
+			mode:     evidence.ModeBAR,
+			access:   AccessAuto,
+			supports: true,
+			want:     provider.ToolPolicyNone,
+		},
+		{
+			name:     "inline forces none in CAR tool-capable",
+			mode:     evidence.ModeCAR,
+			access:   AccessInline,
+			supports: true,
+			want:     provider.ToolPolicyNone,
+		},
+		{
+			name:     "inline in BAR",
+			mode:     evidence.ModeBAR,
+			access:   AccessInline,
+			supports: false,
+			want:     provider.ToolPolicyNone,
+		},
+		{
+			name:     "read-only in CAR tool-capable",
+			mode:     evidence.ModeCAR,
+			access:   AccessReadOnly,
+			supports: true,
+			want:     provider.ToolPolicyReadOnly,
+		},
+		{
+			name:     "read-only in BAR forbidden with ErrIsolation",
+			mode:     evidence.ModeBAR,
+			access:   AccessReadOnly,
+			supports: true,
+			wantErr:  secerr.ErrIsolation,
+			wantExit: 3,
+		},
+		{
+			name:     "read-only in BAR non-tool still ErrIsolation",
+			mode:     evidence.ModeBAR,
+			access:   AccessReadOnly,
+			supports: false,
+			wantErr:  secerr.ErrIsolation,
+			wantExit: 3,
+		},
+		{
+			name:     "read-only in CAR non-tool fails ErrValidation",
+			mode:     evidence.ModeCAR,
+			access:   AccessReadOnly,
+			supports: false,
+			wantErr:  secerr.ErrValidation,
+			wantExit: 2,
+		},
+		{
+			name:     "invalid access policy",
+			mode:     evidence.ModeCAR,
+			access:   AccessPolicy("AUTO"),
+			supports: true,
+			wantErr:  secerr.ErrValidation,
+			wantExit: 2,
+		},
+		{
+			name:     "invalid mode",
+			mode:     evidence.Mode("bogus"),
+			access:   AccessAuto,
+			supports: true,
+			wantErr:  secerr.ErrValidation,
+			wantExit: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveToolPolicy(tc.mode, tc.access, tc.supports)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ResolveToolPolicy(%s, %q, %v) err = %v, want %v", tc.mode, tc.access, tc.supports, err, tc.wantErr)
+				}
+				if tc.wantExit != 0 && secerr.ExitCode(err) != tc.wantExit {
+					t.Fatalf("ExitCode(%v) = %d, want %d", err, secerr.ExitCode(err), tc.wantExit)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveToolPolicy(%s, %q, %v) unexpected err: %v", tc.mode, tc.access, tc.supports, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ResolveToolPolicy(%s, %q, %v) = %q, want %q", tc.mode, tc.access, tc.supports, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRun_AccessPolicyMatrix(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+	single := testCharters(t, "intent-requirements")
+
+	t.Run("AccessInline forces ToolPolicyNone and InlinePack in CAR on tool-capable provider", func(t *testing.T) {
+		ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+		var observedPolicies []provider.ToolPolicy
+		var observedPrompts []string
+		var mu sync.Mutex
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: true,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				mu.Lock()
+				observedPolicies = append(observedPolicies, req.ToolPolicy)
+				observedPrompts = append(observedPrompts, req.UserPrompt)
+				mu.Unlock()
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Verified inline code in main.go; no defects.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		_, err := Run(context.Background(), Request{
+			Mode:         evidence.ModeCAR,
+			AccessPolicy: AccessInline,
+			Workspace:    ws,
+			Provider:     prov,
+			Charters:     single,
+		})
+		if err != nil {
+			t.Fatalf("Run(AccessInline) failed: %v", err)
+		}
+		if len(observedPolicies) != 2 {
+			t.Fatalf("expected 2 provider calls, got %d", len(observedPolicies))
+		}
+		for i, pol := range observedPolicies {
+			if pol != provider.ToolPolicyNone {
+				t.Fatalf("call[%d] ToolPolicy = %q, want ToolPolicyNone", i, pol)
+			}
+		}
+		// InlinePack includes actual main.go content, not just manifest summary.
+		if !strings.Contains(observedPrompts[0], "func main()") {
+			t.Fatalf("expected InlinePack file contents in Stage 2 UserPrompt under AccessInline, got:\n%s", observedPrompts[0])
+		}
+	})
+
+	t.Run("AccessReadOnly in BAR fails closed with ErrIsolation and zero provider calls", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		var calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: true,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				calls.Add(1)
+				return "", fmt.Errorf("should not be called")
+			},
+		})
+		_, err := Run(context.Background(), Request{
+			Mode:         evidence.ModeBAR,
+			AccessPolicy: AccessReadOnly,
+			Workspace:    ws,
+			Provider:     prov,
+			Charters:     single,
+		})
+		if !errors.Is(err, secerr.ErrIsolation) {
+			t.Fatalf("expected secerr.ErrIsolation, got %v", err)
+		}
+		if secerr.ExitCode(err) != 3 {
+			t.Fatalf("expected exit code 3, got %d", secerr.ExitCode(err))
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 provider calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("AccessReadOnly on non-tool provider in CAR fails closed with ErrValidation and zero provider calls", func(t *testing.T) {
+		ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+		var calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				calls.Add(1)
+				return "", fmt.Errorf("should not be called")
+			},
+		})
+		_, err := Run(context.Background(), Request{
+			Mode:         evidence.ModeCAR,
+			AccessPolicy: AccessReadOnly,
+			Workspace:    ws,
+			Provider:     prov,
+			Charters:     single,
+		})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation, got %v", err)
+		}
+		if secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected exit code 2, got %d", secerr.ExitCode(err))
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 provider calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("invalid AccessPolicy in Request fails closed with ErrValidation", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		prov := provider.NewMockProvider(provider.MockConfig{})
+		_, err := Run(context.Background(), Request{
+			Mode:         evidence.ModeBAR,
+			AccessPolicy: AccessPolicy("invalid-policy"),
+			Workspace:    ws,
+			Provider:     prov,
+			Charters:     single,
+		})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation, got %v", err)
+		}
+	})
+}
+
+func TestRun_RuntimeCharterPromptBudgetGuard(t *testing.T) {
+	ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+
+	t.Run("rejects oversized synthetic repo charter via Stage 2 Mission overflow", func(t *testing.T) {
+		var calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				calls.Add(1)
+				return "", fmt.Errorf("should not be invoked")
+			},
+		})
+		oversized := charter.Charter{
+			ID:          "custom-huge-mission",
+			Name:        "Custom Huge Mission",
+			Group:       charter.GroupSpecialist,
+			Targets:     charter.TargetBoth,
+			Source:      charter.SourceRepo,
+			Mission:     strings.Repeat("M", provider.MaxClaudeFlagBytes),
+			KeyQuestion: "Does it overflow Stage 2?",
+			Checklist:   []string{"Check overflow"},
+			Exclusions:  []string{"None"},
+		}
+		_, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeCAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  []charter.Charter{oversized},
+		})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation for Stage 2 Mission overflow, got %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 provider calls on budget overflow, got %d", calls.Load())
+		}
+	})
+
+	t.Run("rejects oversized synthetic repo charter via Stage 3 Stage3Guidance overflow", func(t *testing.T) {
+		var calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				calls.Add(1)
+				return "", fmt.Errorf("should not be invoked")
+			},
+		})
+		oversizedS3 := charter.Charter{
+			ID:             "custom-huge-stage3",
+			Name:           "Custom Huge Stage3",
+			Group:          charter.GroupSpecialist,
+			Targets:        charter.TargetBoth,
+			Source:         charter.SourceRepo,
+			Mission:        "Small mission that fits Stage 2 easily.",
+			KeyQuestion:    "Does Stage 3 overflow?",
+			Checklist:      []string{"Check Stage 3"},
+			Exclusions:     []string{"None"},
+			Stage3Guidance: strings.Repeat("G", provider.MaxClaudeFlagBytes),
+		}
+		// Sanity-check that Stage 2 itself fits under the budget so this strictly tests Stage 3!
+		if s2Len := len(BuildStage2SystemPrompt(oversizedS3, evidence.ModeCAR, true)) + len(Stage2Schema()); s2Len > provider.MaxClaudeFlagBytes {
+			t.Fatalf("test setup error: Stage 2 already exceeded budget (%d)", s2Len)
+		}
+		_, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeCAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  []charter.Charter{oversizedS3},
+		})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation for Stage 3 Stage3Guidance overflow, got %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 provider calls on Stage 3 budget overflow, got %d", calls.Load())
+		}
+	})
+}
+
+func TestRun_EstimateSummaryPropagationAndStderrDiag(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	single := testCharters(t, "intent-requirements")
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				return mustJSONString(t, Stage2Output{
+					NoFindings:          true,
+					NoFindingsRationale: "Verified spec.md; no defects found.",
+					Findings:            []Finding{},
+				}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	est := &EstimateSummary{
+		RecommendedMode: "bar",
+		EffectiveMode:   "bar",
+		TargetKind:      "spec",
+		ScopeTier:       "small",
+		MaxReviewers:    6,
+		MatchedSignals:  []string{"auth", "token"},
+		Selected: []EstimateSelection{
+			{
+				CharterID:      "intent-requirements",
+				Group:          "core",
+				Source:         "builtin",
+				Reason:         "core baseline",
+				MatchedSignals: nil, // intentionally nil to verify normalization
+			},
+		},
+	}
+
+	var stderr bytes.Buffer
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  single,
+		Estimate:  est,
+		Stderr:    &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run with Estimate failed: %v", err)
+	}
+	if res.Estimate == nil {
+		t.Fatalf("expected res.Estimate to be populated")
+	}
+	if res.Estimate.Selected[0].MatchedSignals == nil {
+		t.Fatalf("expected Estimate.Selected[0].MatchedSignals to be normalized to non-nil []")
+	}
+	// Verify deep clone: mutating input est must not affect res.Estimate.
+	est.MatchedSignals[0] = "MUTATED"
+	est.Selected[0].Reason = "MUTATED"
+	if res.Estimate.MatchedSignals[0] != "auth" || res.Estimate.Selected[0].Reason != "core baseline" {
+		t.Fatalf("res.Estimate was not deep-cloned from req.Estimate: %+v", res.Estimate)
+	}
+	if !strings.Contains(stderr.String(), "stage=estimate") {
+		t.Fatalf("expected stage=estimate diagnostic line in stderr, got:\n%s", stderr.String())
+	}
+}
+
+func TestNormalizeResult_EstimateDeepCloneAndNonNilSlices(t *testing.T) {
+	// 1. Nil Estimate stays nil.
+	nilRes := NormalizeResult(Result{})
+	if nilRes.Estimate != nil {
+		t.Fatalf("expected nil Estimate to remain nil, got %+v", nilRes.Estimate)
+	}
+
+	// 2. Non-nil Estimate with nil slices normalizes all slices to non-nil [].
+	in := Result{
+		Estimate: &EstimateSummary{
+			RecommendedMode: "car",
+			EffectiveMode:   "car",
+			TargetKind:      "code",
+			ScopeTier:       "standard",
+			MaxReviewers:    6,
+			MatchedSignals:  nil,
+			Selected:        nil,
+		},
+	}
+	out := NormalizeResult(in)
+	if out.Estimate == nil {
+		t.Fatalf("expected non-nil Estimate")
+	}
+	if out.Estimate.MatchedSignals == nil || len(out.Estimate.MatchedSignals) != 0 {
+		t.Fatalf("expected non-nil empty MatchedSignals, got %#v", out.Estimate.MatchedSignals)
+	}
+	if out.Estimate.Selected == nil || len(out.Estimate.Selected) != 0 {
+		t.Fatalf("expected non-nil empty Selected, got %#v", out.Estimate.Selected)
+	}
+
+	// 3. Nested Selected[i].MatchedSignals normalized and deep-cloned.
+	in2 := Result{
+		Estimate: &EstimateSummary{
+			RecommendedMode: "car",
+			EffectiveMode:   "car",
+			TargetKind:      "code",
+			ScopeTier:       "large",
+			MaxReviewers:    6,
+			MatchedSignals:  []string{"sql"},
+			Selected: []EstimateSelection{
+				{
+					CharterID:      "state-data-integrity",
+					Group:          "specialist",
+					Source:         "builtin",
+					Reason:         "matched signals",
+					MatchedSignals: []string{"sql"},
+				},
+				{
+					CharterID:      "intent-requirements",
+					Group:          "core",
+					Source:         "builtin",
+					Reason:         "core baseline",
+					MatchedSignals: nil,
+				},
+			},
+		},
+	}
+	out2 := NormalizeResult(in2)
+	if out2.Estimate.Selected[1].MatchedSignals == nil {
+		t.Fatalf("expected nested Selected[1].MatchedSignals to be non-nil []")
+	}
+	in2.Estimate.MatchedSignals[0] = "MUTATED"
+	in2.Estimate.Selected[0].MatchedSignals[0] = "MUTATED"
+	in2.Estimate.Selected[0].CharterID = "MUTATED"
+	if out2.Estimate.MatchedSignals[0] != "sql" ||
+		out2.Estimate.Selected[0].MatchedSignals[0] != "sql" ||
+		out2.Estimate.Selected[0].CharterID != "state-data-integrity" {
+		t.Fatalf("NormalizeResult did not deep-clone EstimateSummary: %+v", out2.Estimate)
+	}
+}

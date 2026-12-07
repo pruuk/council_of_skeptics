@@ -76,6 +76,7 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 	// probe NEVER loads repo-local skeptics.yaml (policyNever -> AllowRepoConfig: false).
 	loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
 		policy:       policyNever,
+		modeFallback: fallbackBAR,
 		configPath:   configPath,
 		profileName:  pf.profile,
 		providerName: pf.provider,

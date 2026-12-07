@@ -55,8 +55,8 @@ func TestReviewProfileCIEndToEndScaling(t *testing.T) {
 			wantDismissed:    0,
 		},
 		{
-			name:             "N=4 default BAR",
-			args:             []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile},
+			name:             "N=4 explicit BAR",
+			args:             []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--charters", "intent-requirements,ruleset-compliance,architecture-anti-sprawl,hostile-generalist"},
 			wantMode:         "bar",
 			wantCharters:     4,
 			wantFindings:     1,
@@ -65,8 +65,8 @@ func TestReviewProfileCIEndToEndScaling(t *testing.T) {
 			wantDismissed:    1,
 		},
 		{
-			name:             "N=5 default CAR",
-			args:             []string{"review", "--profile", "ci", "--mode", "car", "--repo", dir, "--target", filepath.Join(dir, "main.go")},
+			name:             "N=5 explicit CAR",
+			args:             []string{"review", "--profile", "ci", "--mode", "car", "--repo", dir, "--target", filepath.Join(dir, "main.go"), "--charters", "intent-requirements,ruleset-compliance,architecture-anti-sprawl,hostile-generalist,test-integrity"},
 			wantMode:         "car",
 			wantCharters:     5,
 			wantFindings:     1,
@@ -297,6 +297,22 @@ func TestReviewUpfrontValidationErrors(t *testing.T) {
 			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--max-inline-bytes", "0"},
 		},
 		{
+			name: "max-reviewers 0",
+			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--max-reviewers", "0"},
+		},
+		{
+			name: "max-reviewers negative",
+			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--max-reviewers", "-2"},
+		},
+		{
+			name: "explicit empty access",
+			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--access", ""},
+		},
+		{
+			name: "invalid access uppercase",
+			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--access", "INLINE"},
+		},
+		{
 			name: "unknown charter",
 			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--charters", "does-not-exist"},
 		},
@@ -464,7 +480,7 @@ func TestReviewJSONOutWriteFailureExits1WithZeroStdout(t *testing.T) {
 	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n")
 	jsonOutPath := filepath.Join(t.TempDir(), "blocked.json")
 
-	baseMock := defaultReviewMockConfig([]string{"intent-requirements"})
+	baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
 
 	r := newTestRunner(t)
 	r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
@@ -611,9 +627,10 @@ func TestReviewTrustBoundaryAndCARToBARDowngradeRules(t *testing.T) {
 
 		r := newTestRunner(t)
 		loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
-			policy:     policyCAROnly,
-			configPath: trustedCfgPath,
-			repoRoot:   repoDir,
+			policy:       policyCAROnly,
+			modeFallback: fallbackCAR,
+			configPath:   trustedCfgPath,
+			repoRoot:     repoDir,
 		})
 		if err != nil {
 			t.Fatalf("loadTwoPhaseConfig failed: %v", err)
@@ -680,4 +697,306 @@ func TestReviewSignalInterruptionCleansUpWorkspaceAndMapsExit130(t *testing.T) {
 	if got := secerr.ExitCode(translated); got != 130 {
 		t.Fatalf("expected exit code 130, got %d", got)
 	}
+}
+
+func TestReviewEstimatorAutoRoutingAndMetadata(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nSimple spec for user onboarding.\n")
+	codeFile := writeTestFile(t, filepath.Join(dir, "auth.go"), "package auth\n\nfunc Verify(jwt string) bool {\n\treturn jwt != \"\"\n}\n")
+
+	t.Run("--mode auto on spec routes to BAR with Estimator metadata in stderr, Markdown, and JSON", func(t *testing.T) {
+		r := newTestRunner(t)
+		jsonOut := filepath.Join(t.TempDir(), "spec_review.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--mode", "auto", "--profile", "ci", "--target", specFile, "--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("review --mode auto spec failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "stage=estimate") {
+			t.Errorf("expected stage=estimate in stderr, got:\n%s", stderr.String())
+		}
+		md := stdout.String()
+		for _, want := range []string{"- **Mode:** `bar`", "- **Target Kind:** `spec`", "- **Scope Tier:** `small`", "- **Panel Cap:** 6"} {
+			if !strings.Contains(md, want) {
+				t.Errorf("Markdown missing %q:\n%s", want, md)
+			}
+		}
+		rawJSON, err := os.ReadFile(jsonOut)
+		if err != nil {
+			t.Fatalf("read json-out: %v", err)
+		}
+		var jr report.JSONReport
+		if err := json.Unmarshal(rawJSON, &jr); err != nil {
+			t.Fatalf("unmarshal json-out: %v", err)
+		}
+		if jr.SchemaVersion != 1 || jr.Mode != "bar" {
+			t.Errorf("unexpected schema/mode: v=%d mode=%q", jr.SchemaVersion, jr.Mode)
+		}
+		if jr.Estimate == nil || jr.Estimate.TargetKind != "spec" || jr.Estimate.EffectiveMode != "bar" {
+			t.Fatalf("unexpected JSON estimate: %+v", jr.Estimate)
+		}
+	})
+
+	t.Run("--mode auto on code routes to CAR with Estimator metadata", func(t *testing.T) {
+		r := newTestRunner(t)
+		jsonOut := filepath.Join(t.TempDir(), "code_review.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--mode", "auto", "--profile", "ci", "--repo", dir, "--target", codeFile, "--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("review --mode auto code failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "stage=estimate") {
+			t.Errorf("expected stage=estimate in stderr, got:\n%s", stderr.String())
+		}
+		rawJSON, err := os.ReadFile(jsonOut)
+		if err != nil {
+			t.Fatalf("read json-out: %v", err)
+		}
+		var jr report.JSONReport
+		if err := json.Unmarshal(rawJSON, &jr); err != nil {
+			t.Fatalf("unmarshal json-out: %v", err)
+		}
+		if jr.Mode != "car" || jr.Estimate == nil || jr.Estimate.TargetKind != "code" {
+			t.Fatalf("expected car/code estimate, got mode=%q est=%+v", jr.Mode, jr.Estimate)
+		}
+	})
+}
+
+func TestReviewExplicitModeTargetKindTruthTable(t *testing.T) {
+	dir := t.TempDir()
+	codeFile := writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n\nfunc main() {}\n")
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nSimple spec.\n")
+
+	t.Run("--mode bar --target main.go excludes test-integrity", func(t *testing.T) {
+		r := newTestRunner(t)
+		jsonOut := filepath.Join(t.TempDir(), "bar_code.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--profile", "ci", "--mode", "bar", "--target", codeFile, "--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("review --mode bar --target main.go failed: %v", err)
+		}
+		raw, _ := os.ReadFile(jsonOut)
+		var jr report.JSONReport
+		if err := json.Unmarshal(raw, &jr); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if jr.Estimate == nil || jr.Estimate.TargetKind != "code" || jr.Mode != "bar" {
+			t.Fatalf("expected (bar, code), got mode=%q est=%+v", jr.Mode, jr.Estimate)
+		}
+		for _, cid := range jr.Charters {
+			if cid == "test-integrity" {
+				t.Errorf("(bar, code) must exclude test-integrity, got %v", jr.Charters)
+			}
+		}
+	})
+
+	t.Run("--mode car --target spec.md excludes test-integrity", func(t *testing.T) {
+		r := newTestRunner(t)
+		jsonOut := filepath.Join(t.TempDir(), "car_spec.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--profile", "ci", "--mode", "car", "--repo", dir, "--target", specFile, "--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("review --mode car --target spec.md failed: %v", err)
+		}
+		raw, _ := os.ReadFile(jsonOut)
+		var jr report.JSONReport
+		if err := json.Unmarshal(raw, &jr); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if jr.Estimate == nil || jr.Estimate.TargetKind != "spec" || jr.Mode != "car" {
+			t.Fatalf("expected (car, spec), got mode=%q est=%+v", jr.Mode, jr.Estimate)
+		}
+		for _, cid := range jr.Charters {
+			if cid == "test-integrity" {
+				t.Errorf("(car, spec) must exclude test-integrity, got %v", jr.Charters)
+			}
+		}
+	})
+}
+
+func TestReviewModePrecedenceAndRepoDowngrade(t *testing.T) {
+	t.Run("Layer 4 default_mode: bar + CLI --mode auto --target main.go stays car (Layer 6 wins)", func(t *testing.T) {
+		repo := t.TempDir()
+		codeFile := writeTestFile(t, filepath.Join(repo, "main.go"), "package main\n\nfunc main() {}\n")
+		cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "trusted.yaml"), "default_mode: bar\n")
+
+		r := newTestRunner(t)
+		jsonOut := filepath.Join(t.TempDir(), "layer6.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "ci", "--mode", "auto",
+			"--repo", repo, "--target", codeFile, "--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("review failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		raw, _ := os.ReadFile(jsonOut)
+		var jr report.JSONReport
+		if err := json.Unmarshal(raw, &jr); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if jr.Mode != "car" {
+			t.Fatalf("expected Layer 6 --mode auto to resolve to car over Layer 4 default_mode: bar, got %q", jr.Mode)
+		}
+	})
+
+	t.Run("Layer 3 skeptics.yaml default_mode: bar + --mode auto downgrades to bar and suppresses repo charters and rules", func(t *testing.T) {
+		repo := t.TempDir()
+		codeFile := writeTestFile(t, filepath.Join(repo, "main.go"), "package main\n\n// deterministic replay\nfunc main() {}\n")
+		writeTestFile(t, filepath.Join(repo, "skeptics.yaml"), "default_mode: bar\nrules:\n  - repo-rule.md\n")
+		writeTestFile(t, filepath.Join(repo, "repo-rule.md"), "# Repo Rule\n")
+		// Put an invalid/malicious charter in .skeptics/charters/ that would fail if loaded!
+		writeTestFile(t, filepath.Join(repo, ".skeptics", "charters", "bad.yaml"), "id: intent-requirements\ngroup: core\n")
+
+		for _, modeArgs := range [][]string{{"--mode", "auto"}, nil} {
+			r := newTestRunner(t)
+			jsonOut := filepath.Join(t.TempDir(), "downgrade.json")
+			args := []string{"review", "--profile", "ci", "--repo", repo, "--target", codeFile, "--json-out", jsonOut}
+			args = append(args, modeArgs...)
+
+			var stdout, stderr bytes.Buffer
+			err := r.Run(context.Background(), args, &stdout, &stderr)
+			if err != nil {
+				t.Fatalf("modeArgs=%v: expected CAR->BAR repo downgrade to succeed and suppress .skeptics/charters, got err=%v", modeArgs, err)
+			}
+			raw, _ := os.ReadFile(jsonOut)
+			var jr report.JSONReport
+			if err := json.Unmarshal(raw, &jr); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if jr.Mode != "bar" {
+				t.Fatalf("modeArgs=%v: expected effective mode=bar, got %q", modeArgs, jr.Mode)
+			}
+		}
+	})
+}
+
+func TestReviewMaxReviewersAccessAndChartersConflict(t *testing.T) {
+	dir := t.TempDir()
+	codeFile := writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n\nfunc main() {}\n")
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nSimple spec.\n")
+
+	t.Run("--max-reviewers 2 caps panel at 2", func(t *testing.T) {
+		r := newTestRunner(t)
+		jsonOut := filepath.Join(t.TempDir(), "cap2.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--profile", "ci", "--repo", dir, "--target", codeFile,
+			"--max-reviewers", "2", "--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("review --max-reviewers 2 failed: %v", err)
+		}
+		raw, _ := os.ReadFile(jsonOut)
+		var jr report.JSONReport
+		if err := json.Unmarshal(raw, &jr); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(jr.Charters) != 2 {
+			t.Fatalf("expected 2 charters, got %d (%v)", len(jr.Charters), jr.Charters)
+		}
+	})
+
+	t.Run("--access inline in CAR forces ToolPolicyNone on tool-capable provider", func(t *testing.T) {
+		r := newTestRunner(t)
+		baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
+		var observedPolicies []provider.ToolPolicy
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				SupportsReadOnlyTools: true,
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					observedPolicies = append(observedPolicies, req.ToolPolicy)
+					return baseMock.ResponseFunc(ctx, req)
+				},
+			}), nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--profile", "ci", "--mode", "car", "--repo", dir, "--target", codeFile,
+			"--charters", "intent-requirements", "--access", "inline",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("review --access inline failed: %v", err)
+		}
+		if len(observedPolicies) == 0 {
+			t.Fatalf("expected provider to be invoked")
+		}
+		for i, pol := range observedPolicies {
+			if pol != provider.ToolPolicyNone {
+				t.Errorf("call %d: ToolPolicy = %q, want %q", i, pol, provider.ToolPolicyNone)
+			}
+		}
+	})
+
+	t.Run("--access read-only in BAR rejects upfront exit 3 with zero workspace staged", func(t *testing.T) {
+		r := newTestRunner(t)
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--profile", "daytime", "--target", specFile, "--access", "read-only",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrIsolation) || secerr.ExitCode(err) != 3 {
+			t.Fatalf("expected ErrIsolation (exit 3), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS != "" {
+			t.Fatalf("expected zero workspace staged, got %q", observedWS)
+		}
+	})
+
+	t.Run("--access read-only on non-tool provider rejects upfront exit 2 with zero workspace staged", func(t *testing.T) {
+		r := newTestRunner(t)
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--profile", "ci", "--repo", dir, "--target", codeFile, "--access", "read-only",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected ErrValidation (exit 2), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS != "" {
+			t.Fatalf("expected zero workspace staged, got %q", observedWS)
+		}
+	})
+
+	t.Run("deduplicated --charters a,a --max-reviewers 1 succeeds while a,b exits 2", func(t *testing.T) {
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--profile", "ci", "--target", specFile,
+			"--charters", "intent-requirements,intent-requirements",
+			"--max-reviewers", "1",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("expected deduplicated --charters a,a --max-reviewers 1 to succeed, got: %v", err)
+		}
+
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+		stdout.Reset()
+		stderr.Reset()
+		err = r.Run(context.Background(), []string{
+			"review", "--profile", "ci", "--target", specFile,
+			"--charters", "intent-requirements,hostile-generalist",
+			"--max-reviewers", "1",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected ErrValidation (exit 2), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS != "" {
+			t.Fatalf("expected zero workspace staged, got %q", observedWS)
+		}
+	})
 }

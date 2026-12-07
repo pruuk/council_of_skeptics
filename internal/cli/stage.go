@@ -40,6 +40,7 @@ func (r *Runner) runStage(ctx context.Context, args []string, stdout, stderr io.
 
 	loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
 		policy:         policyCAROnly,
+		modeFallback:   fallbackCAR,
 		configPath:     configPath,
 		repoRoot:       sf.repoRoot,
 		modeFlag:       sf.mode,

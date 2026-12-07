@@ -536,3 +536,122 @@ func TestCheckFailOnMatrixAndTierIsolation(t *testing.T) {
 		t.Errorf("CheckFailOn(invalid threshold) = %v, want ErrValidation", err)
 	}
 }
+
+func TestRenderEstimateSummaryMarkdownAndJSON(t *testing.T) {
+	base := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "diff HEAD~1..HEAD",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"intent-requirements", "security-abuse"},
+		Duration:      100 * time.Millisecond,
+	}
+
+	// 1. Estimate == nil: Markdown has no Estimator metadata lines, JSON omits "estimate".
+	mdNil := RenderMarkdown(base)
+	for _, absent := range []string{"**Target Kind:**", "**Scope Tier:**", "**Panel Cap:**", "**Matched Signals:**"} {
+		if strings.Contains(mdNil, absent) {
+			t.Errorf("expected %q to be omitted when Estimate is nil:\n%s", absent, mdNil)
+		}
+	}
+	rawNil, err := RenderJSON(base)
+	if err != nil {
+		t.Fatalf("RenderJSON(nil estimate): %v", err)
+	}
+	var topNil map[string]json.RawMessage
+	if err := json.Unmarshal(rawNil, &topNil); err != nil {
+		t.Fatalf("unmarshal nil estimate JSON: %v", err)
+	}
+	if _, exists := topNil["estimate"]; exists {
+		t.Fatalf("expected 'estimate' key to be omitted when Estimate is nil")
+	}
+
+	// 2. Estimate != nil: Markdown renders target kind, scope tier, panel cap, matched signals;
+	//    JSON emits additive "estimate" under schema_version: 1 with zero null slices.
+	withEst := base
+	withEst.Estimate = &review.EstimateSummary{
+		RecommendedMode: "car",
+		EffectiveMode:   "car",
+		TargetKind:      "code",
+		ScopeTier:       "standard",
+		MaxReviewers:    6,
+		MatchedSignals:  []string{"auth/", "jwt"},
+		Selected: []review.EstimateSelection{
+			{
+				CharterID:      "intent-requirements",
+				Group:          "core",
+				Source:         "builtin",
+				Reason:         "core baseline",
+				MatchedSignals: nil, // intentionally nil to assert [] serialization
+			},
+			{
+				CharterID:      "security-abuse",
+				Group:          "specialist",
+				Source:         "builtin",
+				Reason:         "matched signals",
+				MatchedSignals: []string{"auth/", "jwt"},
+			},
+		},
+	}
+
+	mdEst := RenderMarkdown(withEst)
+	for _, want := range []string{
+		"- **Target Kind:** `code`",
+		"- **Scope Tier:** `standard`",
+		"- **Panel Cap:** 6",
+		"- **Matched Signals:** auth/, jwt",
+	} {
+		if !strings.Contains(mdEst, want) {
+			t.Errorf("expected Markdown to contain %q\nfull output:\n%s", want, mdEst)
+		}
+	}
+
+	rawEst, err := RenderJSON(withEst)
+	if err != nil {
+		t.Fatalf("RenderJSON(with estimate): %v", err)
+	}
+	var topEst map[string]json.RawMessage
+	if err := json.Unmarshal(rawEst, &topEst); err != nil {
+		t.Fatalf("unmarshal with estimate JSON: %v", err)
+	}
+	var schemaVer int
+	if err := json.Unmarshal(topEst["schema_version"], &schemaVer); err != nil || schemaVer != 1 {
+		t.Fatalf("expected schema_version == 1, got %s", string(topEst["schema_version"]))
+	}
+	estRaw, ok := topEst["estimate"]
+	if !ok {
+		t.Fatalf("expected additive 'estimate' key in JSON")
+	}
+	if strings.Contains(string(estRaw), ": null") || strings.Contains(string(estRaw), ":null") {
+		t.Fatalf("estimate JSON must contain zero null slices, got:\n%s", string(estRaw))
+	}
+
+	// Verify nil EstimateSummary slices serialize as [] (never null).
+	emptyEst := base
+	emptyEst.Estimate = &review.EstimateSummary{
+		RecommendedMode: "bar",
+		EffectiveMode:   "bar",
+		TargetKind:      "spec",
+		ScopeTier:       "small",
+		MaxReviewers:    6,
+		MatchedSignals:  nil,
+		Selected:        nil,
+	}
+	rawEmptyEst, err := RenderJSON(emptyEst)
+	if err != nil {
+		t.Fatalf("RenderJSON(empty estimate slices): %v", err)
+	}
+	var topEmpty map[string]json.RawMessage
+	if err := json.Unmarshal(rawEmptyEst, &topEmpty); err != nil {
+		t.Fatalf("unmarshal empty estimate JSON: %v", err)
+	}
+	var estObj map[string]json.RawMessage
+	if err := json.Unmarshal(topEmpty["estimate"], &estObj); err != nil {
+		t.Fatalf("unmarshal estimate object: %v", err)
+	}
+	for _, k := range []string{"matched_signals", "selected"} {
+		if strings.TrimSpace(string(estObj[k])) != "[]" {
+			t.Errorf("expected estimate.%s to serialize as [], got %s", k, string(estObj[k]))
+		}
+	}
+}
