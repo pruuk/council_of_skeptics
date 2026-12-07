@@ -3,14 +3,21 @@
 package evidence
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/pruuk/council_of_skeptics/internal/procutil"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
 // lockDownWorkspace sets the Windows read-only attribute on all staged files
-// bottom-up after staging completes.
-func lockDownWorkspace(rootDir string) error {
+// bottom-up after staging completes. Fails closed if Unix UID drop is requested.
+func lockDownWorkspace(rootDir string, cred procutil.ReviewerCredential) error {
+	if cred.Enabled {
+		return fmt.Errorf("%w: reviewer UID drop is not supported on Windows", secerr.ErrIsolation)
+	}
 	var files []string
 	err := filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {

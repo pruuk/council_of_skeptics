@@ -3,15 +3,30 @@
 package evidence
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
+
+	"github.com/pruuk/council_of_skeptics/internal/procutil"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
-// lockDownWorkspace applies owner-only read-only permissions bottom-up:
-// files 0400, directories 0500 (including rootDir itself).
-func lockDownWorkspace(rootDir string) error {
+// lockDownWorkspace applies read-only permissions bottom-up:
+//   - Standard mode (!cred.Enabled): owner-only 0400 files, 0500 dirs.
+//   - UID-drop mode (cred.Enabled): verifies parent dir traversability without
+//     mutating /tmp, then sets 0:cred.GID ownership with 0440 files and 0550 dirs
+//     so the dropped reviewer can read via group bits, gets EACCES on write and
+//     EPERM on chmod, while the UID 0 orchestrator retains ownership for cleanup.
+func lockDownWorkspace(rootDir string, cred procutil.ReviewerCredential) error {
+	if cred.Enabled {
+		if err := verifyDirTraversable(filepath.Dir(rootDir), cred); err != nil {
+			return err
+		}
+	}
+
 	var files []string
 	var dirs []string
 
@@ -30,8 +45,20 @@ func lockDownWorkspace(rootDir string) error {
 		return err
 	}
 
+	fileMode := fs.FileMode(0o400)
+	dirMode := fs.FileMode(0o500)
+	if cred.Enabled {
+		fileMode = 0o440
+		dirMode = 0o550
+	}
+
 	for _, f := range files {
-		if err := os.Chmod(f, 0o400); err != nil {
+		if cred.Enabled {
+			if err := os.Lchown(f, 0, int(cred.GID)); err != nil {
+				return fmt.Errorf("%w: lchown file %q to 0:%d: %v", secerr.ErrIsolation, f, cred.GID, err)
+			}
+		}
+		if err := os.Chmod(f, fileMode); err != nil {
 			return err
 		}
 	}
@@ -42,11 +69,39 @@ func lockDownWorkspace(rootDir string) error {
 		return len(dirs[i]) > len(dirs[j])
 	})
 	for _, d := range dirs {
-		if err := os.Chmod(d, 0o500); err != nil {
+		if cred.Enabled {
+			if err := os.Lchown(d, 0, int(cred.GID)); err != nil {
+				return fmt.Errorf("%w: lchown dir %q to 0:%d: %v", secerr.ErrIsolation, d, cred.GID, err)
+			}
+		}
+		if err := os.Chmod(d, dirMode); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func verifyDirTraversable(dir string, cred procutil.ReviewerCredential) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("%w: stat parent directory %q: %v", secerr.ErrIsolation, dir, err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("%w: unable to inspect ownership of parent directory %q", secerr.ErrIsolation, dir)
+	}
+	return checkStatTraversable(st, info.Mode(), dir, cred)
+}
+
+func checkStatTraversable(st *syscall.Stat_t, mode fs.FileMode, dir string, cred procutil.ReviewerCredential) error {
+	perm := mode.Perm()
+	if perm&0o001 != 0 ||
+		(st.Gid == cred.GID && perm&0o010 != 0) ||
+		(st.Uid == cred.UID && perm&0o100 != 0) {
+		return nil
+	}
+	return fmt.Errorf("%w: parent directory %q (mode=%04o uid=%d gid=%d) is not traversable by reviewer %d:%d",
+		secerr.ErrIsolation, dir, perm, st.Uid, st.Gid, cred.UID, cred.GID)
 }
 
 // makeWritableForCleanup restores owner-writable permissions top-down

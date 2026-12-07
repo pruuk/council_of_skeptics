@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/pruuk/council_of_skeptics/internal/procutil"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -37,6 +38,10 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 	diffSpec := strings.TrimSpace(req.DiffSpec)
 	if len(req.Targets) == 0 && diffSpec == "" {
 		return nil, fmt.Errorf("%w: at least one target or diff must be provided", secerr.ErrValidation)
+	}
+	cred, err := procutil.ReviewerCredentialFromEnv()
+	if err != nil {
+		return nil, err
 	}
 
 	wsDir, err := os.MkdirTemp("", "skeptics-stage-*")
@@ -111,7 +116,7 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 	}
 
 	// Lock down staged workspace permissions bottom-up.
-	if err := lockDownWorkspace(wsDir); err != nil {
+	if err := lockDownWorkspace(wsDir, cred); err != nil {
 		return nil, fmt.Errorf("lock down staged workspace: %w", err)
 	}
 
@@ -121,6 +126,29 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 		Mode:                  req.Mode,
 		Manifest:              s.manifest,
 		defaultMaxInlineBytes: caps.MaxInlineBytes,
+	}, nil
+}
+
+// StageEmptyReadOnly creates an empty, read-only staged workspace directory
+// obeying the same UID-drop ownership and cleanup contract as Stage().
+func StageEmptyReadOnly() (*StagedWorkspace, error) {
+	cred, err := procutil.ReviewerCredentialFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	wsDir, err := os.MkdirTemp("", "skeptics-stage-empty-*")
+	if err != nil {
+		return nil, fmt.Errorf("create empty staging directory: %w", err)
+	}
+	if err := lockDownWorkspace(wsDir, cred); err != nil {
+		_ = cleanupWorkspaceDir(wsDir)
+		return nil, fmt.Errorf("lock down empty workspace: %w", err)
+	}
+	return &StagedWorkspace{
+		Dir:                   wsDir,
+		Mode:                  ModeBAR,
+		Manifest:              Manifest{Mode: ModeBAR},
+		defaultMaxInlineBytes: DefaultCaps().MaxInlineBytes,
 	}, nil
 }
 

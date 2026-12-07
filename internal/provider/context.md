@@ -5,7 +5,7 @@ Owns the pluggable LLM provider abstraction (`Provider` interface with `Name()`,
 
 ## Key Files & Entry Points
 - `provider.go`: `Provider` interface, `Capabilities`, `ToolPolicy` enum (`Validate()`), canonical `InvokeRequest`/`InvokeResponse`, typed sentinel errors (`ErrRateLimited`, `ErrAuth`, `ErrUnavailable`, `ErrTimeout`, `ErrSchemaValidation`), permanent non-retryable marker (`markNonRetryable` / `IsRetryable`), `*SchemaValidationError`, and `effectiveDeadline`.
-- `cli_runner.go`: Shared headless CLI subprocess engine (`baseCLIEnvAllowlist`, `filterCLIEnv`, `runCLISubprocess`, `boundedWriter`, and `buildStdinPrompt`) reused by `ClaudeProvider`, `GeminiProvider`, and `CustomCLIProvider`.
+- `cli_runner.go`: Shared headless CLI subprocess engine (`baseCLIEnvAllowlist`, `filterCLIEnv`, `applyCredentialEnv`, `runCLISubprocess`, `boundedWriter`, and `buildStdinPrompt`) reused by `ClaudeProvider`, `GeminiProvider`, and `CustomCLIProvider`. Validates optional UID-drop credentials upfront via `procutil.ReviewerCredentialFromEnv` (injectable via `cliRunRequest.lookupCred`), scrubs `XDG_*` and `SKEPTICS_REVIEWER_*` while setting a single `HOME=<cred.Home>` without mutating caller slices, and propagates `secerr.ErrIsolation` from `reaper.Kill()` / `reaper.Close()`.
 - `factory.go`: `ProviderConfig` and `New(ProviderConfig) (Provider, error)` dispatcher supporting `claude`, `gemini`, `ollama`, `cli`, and `mock`.
 - `schema.go`: Shared `ExtractJSONPayload(text string) []byte` (safe fence extraction preserving valid JSON with inner fences) and `ValidateJSON(schemaBytes, payload []byte) error` backed by `github.com/santhosh-tekuri/jsonschema/v6`.
 - `retry.go`: `RetryProvider` (`NewRetryProvider`, `RetryConfig`, `RetryObserver`) wrapping any `Provider` with overflow-safe iterative exponential backoff and `math/rand/v2` equal jitter for transient `ErrRateLimited` and retryable `ErrUnavailable`.
@@ -15,18 +15,18 @@ Owns the pluggable LLM provider abstraction (`Provider` interface with `Name()`,
 - `ollama.go`: `OllamaProvider` (`SupportsReadOnlyTools: false`), `NormalizeOllamaHost`, hardened `http.Client` (no redirects, 8 MiB response cap), `POST /api/chat` (`stream: false`, `think: false` when `JSONSchema` is set), and timeout/404 (non-retryable)/schema error mapping.
 - `mock.go`: `MockProvider` with configurable `SupportsReadOnlyTools`, deterministic JSON/custom responses, and injectable sentinel errors.
 - `shim.go`, `shim_windows.go`, `shim_other.go`: Pure OS-independent `.cmd` shim parser (`parseCmdShim`) and generalized `resolveCLIBinary(binary, defaultBinary)` (never invokes `cmd /c` or `powershell`; marks missing binary / bad shim non-retryable).
-- `proc_windows.go`, `proc_unix.go`: Process-tree isolation and reaping (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Windows Job Object / Unix `Setpgid` + idempotent `syscall.Kill(-pid, SIGKILL)` on both `Kill()` and `Close()`).
+- `proc_windows.go`, `proc_unix.go`: Process-tree isolation and reaping (`prepareProcessGroup(cmd, cred)`). Windows uses `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Objects and fails closed (`secerr.ErrIsolation`) if `cred.Enabled`. Unix sets `Setpgid: true`, optional `syscall.Credential{Uid, Gid, Groups: []uint32{Gid}}` when `cred.Enabled`, `WaitDelay = 2s`, `Cancel = reaper.Kill`, and idempotent `syscall.Kill(-pid, SIGKILL)` surfacing `EPERM`/`EACCES` (e.g. missing `CAP_KILL`) as `secerr.ErrIsolation`.
 
 ## Invariants & Guards
 - Compile-time interface assertions: `var _ Provider = (*MockProvider)(nil)`, `(*OllamaProvider)(nil)`, `(*ClaudeProvider)(nil)`, `(*GeminiProvider)(nil)`, `(*CustomCLIProvider)(nil)`, `(*RetryProvider)(nil)`.
-- All CLI providers (`claude`, `gemini`, `cli`) fail closed (`secerr.ErrIsolation`) if `req.WorkspaceDir == ""` (never inherit host CWD) and always reap child process trees before returning.
+- All CLI providers (`claude`, `gemini`, `cli`) fail closed (`secerr.ErrIsolation`) if `req.WorkspaceDir == ""` (never inherit host CWD) or if `procutil.ReviewerCredentialFromEnv()` / `prepareProcessGroup` / `CAP_KILL` reaping fails, and always reap child process trees before returning.
 - `IsRetryable(err)` returns `true` ONLY for transient `ErrRateLimited` or retryable `ErrUnavailable`, never for permanent local setup errors (`markNonRetryable`), `ErrAuth`, `ErrTimeout`, `ErrValidation`, `ErrIsolation`, `ErrSchemaValidation`, `ErrTrustBoundary`, `ErrInterrupted`, or context cancellation/deadline.
 - `GeminiProvider` sets `NO_BROWSER=1` and explicitly denies `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_PROJECT_ID`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_GENAI_USE_VERTEXAI`, and `GEMINI_MODEL`.
 - `CustomCLIProvider` validates `Binary` (no NUL/CR/LF; allows Windows paths with spaces/parens), `ModelFlag` (`^--?[A-Za-z0-9][A-Za-z0-9_-]*$`), `EnvAllowlist` (`^[A-Za-z_][A-Za-z0-9_]*$`), rejects `model` without `ModelFlag` and leading-`-` models, forbids `EnvelopeField` on `raw_json`, and rejects `ToolPolicyReadOnly` when `SupportsReadOnlyTools == false`.
 - `RetryProvider` preserves explicit `MaxRetries: 0`, uses overflow-safe iterative backoff (`if delay >= maxBackoff/2 { delay = maxBackoff } else { delay *= 2 }`) with bounded `[delay/2, delay]` jitter, and aborts sleep immediately on `ctx.Done()`.
 
 ## Dependencies & Shared Helpers
-- Reuses `internal/secerr` (`ErrValidation`, `ErrIsolation`, `ErrTrustBoundary`, `ErrInterrupted`) only — zero imports of `internal/config` or `internal/evidence`.
+- Reuses `internal/procutil` (`ReviewerCredential`, `ReviewerCredentialFromEnv`) and `internal/secerr` (`ErrValidation`, `ErrIsolation`, `ErrTrustBoundary`, `ErrInterrupted`) — zero imports of `internal/config` or `internal/evidence`.
 - `runCLISubprocess`, `filterCLIEnv`, `buildStdinPrompt`, `ExtractJSONPayload`, `ValidateJSON`, and `effectiveDeadline` are shared across providers.
 - External dependencies: `github.com/santhosh-tekuri/jsonschema/v6` (JSON Schema validation), `golang.org/x/sys/windows` (Windows Job Objects).
 

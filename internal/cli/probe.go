@@ -117,19 +117,18 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 }
 
 func (r *Runner) runProbeBAR(ctx context.Context, prov provider.Provider, provCfg provider.ProviderConfig, stdout, stderr io.Writer) error {
-	// Stage an empty read-only temp dir so claude never inherits the host repo CWD.
-	wsDir, err := os.MkdirTemp("", "skeptics-probe-bar-*")
+	// Stage an empty read-only temp dir so claude never inherits the host repo CWD
+	// and inherits identical UID-drop ownership/cleanup semantics as Stage().
+	ws, err := evidence.StageEmptyReadOnly()
 	if err != nil {
 		return fmt.Errorf("create empty BAR probe workspace: %w", err)
 	}
-	_ = os.Chmod(wsDir, 0o500)
 	if r.OnWorkspace != nil {
-		r.OnWorkspace(wsDir)
+		r.OnWorkspace(ws.Dir)
 	}
 	defer func() {
-		_ = os.Chmod(wsDir, 0o700)
-		if rmErr := os.RemoveAll(wsDir); rmErr != nil {
-			fmt.Fprintf(stderr, "skeptics: warning: failed to clean up BAR probe workspace %q: %v\n", wsDir, rmErr)
+		if closeErr := ws.Close(); closeErr != nil {
+			fmt.Fprintf(stderr, "skeptics: warning: failed to clean up BAR probe workspace %q: %v\n", ws.Dir, closeErr)
 		}
 	}()
 
@@ -141,7 +140,7 @@ func (r *Runner) runProbeBAR(ctx context.Context, prov provider.Provider, provCf
 		UserPrompt:   "Respond with the required probe JSON.",
 		JSONSchema:   probeBARSchema,
 		ToolPolicy:   provider.ToolPolicyNone,
-		WorkspaceDir: wsDir,
+		WorkspaceDir: ws.Dir,
 		Model:        provCfg.Model,
 		Timeout:      provCfg.Timeout,
 	}

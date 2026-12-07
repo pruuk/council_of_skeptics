@@ -4,11 +4,14 @@ package provider
 
 import (
 	"errors"
+	"fmt"
 	"os/exec"
 	"sync"
 	"time"
 	"unsafe"
 
+	"github.com/pruuk/council_of_skeptics/internal/procutil"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
 	"golang.org/x/sys/windows"
 )
 
@@ -18,13 +21,16 @@ type processReaper struct {
 	job windows.Handle
 }
 
-func prepareProcessGroup(cmd *exec.Cmd) *processReaper {
+func prepareProcessGroup(cmd *exec.Cmd, cred procutil.ReviewerCredential) (*processReaper, error) {
+	if cred.Enabled {
+		return nil, fmt.Errorf("%w: reviewer UID drop is not supported on Windows", secerr.ErrIsolation)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	r := &processReaper{cmd: cmd}
 	cmd.Cancel = func() error {
 		return r.Kill()
 	}
-	return r
+	return r, nil
 }
 
 // Attach binds the started child process to an anonymous Windows Job Object

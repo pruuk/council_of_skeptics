@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pruuk/council_of_skeptics/internal/procutil"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -93,6 +94,42 @@ func filterCLIEnv(baseEnv, extraAllow, denylist, extraSet []string) []string {
 	return out
 }
 
+// applyCredentialEnv clones and augments denyEnv and extraSetEnv when Unix
+// UID-drop credentials are enabled so reviewer subprocesses receive a single
+// HOME=<cred.Home>, cannot inherit /root XDG_* paths, and do not see
+// SKEPTICS_REVIEWER_* control variables. Caller slices are never mutated.
+func applyCredentialEnv(denyEnv, extraSetEnv []string, cred procutil.ReviewerCredential) ([]string, []string) {
+	if !cred.Enabled {
+		return denyEnv, extraSetEnv
+	}
+
+	nextDeny := make([]string, len(denyEnv), len(denyEnv)+6)
+	copy(nextDeny, denyEnv)
+	nextDeny = append(nextDeny,
+		"XDG_CONFIG_HOME",
+		"XDG_DATA_HOME",
+		"XDG_CACHE_HOME",
+		"SKEPTICS_REVIEWER_UID",
+		"SKEPTICS_REVIEWER_GID",
+		"SKEPTICS_REVIEWER_HOME",
+	)
+
+	nextSet := make([]string, 0, len(extraSetEnv)+1)
+	for _, kv := range extraSetEnv {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if upper == "HOME" || strings.HasPrefix(upper, "XDG_") || strings.HasPrefix(upper, "SKEPTICS_REVIEWER_") {
+			continue
+		}
+		nextSet = append(nextSet, kv)
+	}
+	nextSet = append(nextSet, "HOME="+cred.Home)
+	return nextDeny, nextSet
+}
+
 // cliRunRequest describes a single headless CLI subprocess invocation.
 type cliRunRequest struct {
 	ProviderName   string
@@ -109,6 +146,7 @@ type cliRunRequest struct {
 	DenyEnv        []string
 	ExtraSetEnv    []string
 	ResolveCmd     func(binary, defaultBinary string) (ResolvedCommand, error)
+	lookupCred     func() (procutil.ReviewerCredential, error)
 }
 
 // cliRunResult holds captured subprocess outputs and exit status.
@@ -129,6 +167,15 @@ func runCLISubprocess(ctx context.Context, req cliRunRequest) (cliRunResult, err
 	}
 	if strings.TrimSpace(req.WorkspaceDir) == "" {
 		return cliRunResult{}, fmt.Errorf("%w: %s provider requires a non-empty WorkspaceDir (never inherits host CWD)", secerr.ErrIsolation, name)
+	}
+
+	lookupCredFn := req.lookupCred
+	if lookupCredFn == nil {
+		lookupCredFn = procutil.ReviewerCredentialFromEnv
+	}
+	cred, err := lookupCredFn()
+	if err != nil {
+		return cliRunResult{}, err
 	}
 
 	resolveFn := req.ResolveCmd
@@ -156,12 +203,17 @@ func runCLISubprocess(ctx context.Context, req cliRunRequest) (cliRunResult, err
 	fullArgs = append(fullArgs, resolved.PrefixArgs...)
 	fullArgs = append(fullArgs, req.Args...)
 
+	denyEnv, extraSetEnv := applyCredentialEnv(req.DenyEnv, req.ExtraSetEnv, cred)
+
 	cmd := exec.CommandContext(ctx, resolved.Path, fullArgs...)
 	cmd.Dir = req.WorkspaceDir
-	cmd.Env = filterCLIEnv(baseEnvFn(), req.ExtraAllowEnv, req.DenyEnv, req.ExtraSetEnv)
+	cmd.Env = filterCLIEnv(baseEnvFn(), req.ExtraAllowEnv, denyEnv, extraSetEnv)
 	cmd.Stdin = strings.NewReader(req.Stdin)
 
-	reaper := prepareProcessGroup(cmd)
+	reaper, err := prepareProcessGroup(cmd, cred)
+	if err != nil {
+		return cliRunResult{}, err
+	}
 	stdoutBuf := newBoundedWriter(maxBytes, func() { _ = reaper.Kill() })
 	stderrBuf := newBoundedWriter(maxBytes, func() { _ = reaper.Kill() })
 	cmd.Stdout = stdoutBuf
@@ -176,16 +228,29 @@ func runCLISubprocess(ctx context.Context, req cliRunRequest) (cliRunResult, err
 
 	// Attach Job Object immediately on Windows; on failure kill & reap cleanly.
 	if err := reaper.Attach(); err != nil {
-		_ = reaper.Kill()
+		killErr := reaper.Kill()
 		_ = cmd.Wait()
-		_ = reaper.Close()
+		closeErr := reaper.Close()
+		if errors.Is(killErr, secerr.ErrIsolation) {
+			return cliRunResult{}, killErr
+		}
+		if errors.Is(closeErr, secerr.ErrIsolation) {
+			return cliRunResult{}, closeErr
+		}
 		return cliRunResult{}, fmt.Errorf("%s: process-tree isolation attach failed: %w", name, err)
 	}
 
 	// Always reap child AND close Job Object / process group BEFORE returning
 	// so immediate os.RemoveAll(wsDir) succeeds on Windows and no grandchildren leak.
 	waitErr := cmd.Wait()
-	_ = reaper.Close()
+	closeErr := reaper.Close()
+
+	if errors.Is(waitErr, secerr.ErrIsolation) {
+		return cliRunResult{}, waitErr
+	}
+	if errors.Is(closeErr, secerr.ErrIsolation) {
+		return cliRunResult{}, closeErr
+	}
 
 	if stdoutBuf.Overflowed() {
 		return cliRunResult{}, fmt.Errorf("%s: stdout exceeded %d byte limit", name, maxBytes)

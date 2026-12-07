@@ -705,6 +705,91 @@ func TestStageConcurrentReads(t *testing.T) {
 	}
 }
 
+func TestStageEmptyReadOnly(t *testing.T) {
+	ws, err := StageEmptyReadOnly()
+	if err != nil {
+		t.Fatalf("StageEmptyReadOnly failed: %v", err)
+	}
+
+	info, err := os.Stat(ws.Dir)
+	if err != nil {
+		t.Fatalf("stat ws.Dir: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("expected ws.Dir to be a directory")
+	}
+
+	entries, err := os.ReadDir(ws.Dir)
+	if err != nil {
+		t.Fatalf("ReadDir ws.Dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected empty workspace dir, got %d entries", len(entries))
+	}
+
+	if runtime.GOOS != "windows" {
+		if info.Mode().Perm() != 0o500 {
+			t.Fatalf("expected Unix empty ws.Dir perm 0500, got %o", info.Mode().Perm())
+		}
+	}
+
+	wsDir := ws.Dir
+	if err := ws.Close(); err != nil {
+		t.Fatalf("first Close() failed: %v", err)
+	}
+	if _, err := os.Stat(wsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ws.Dir removed after Close(), got err=%v", err)
+	}
+	if err := ws.Close(); err != nil {
+		t.Fatalf("second Close() must be idempotent, got: %v", err)
+	}
+}
+
+func TestStageAndStageEmptyReadOnlyFailClosedOnReviewerCred(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "doc.md")
+	mustWriteFile(t, f, "# Hello\n")
+
+	t.Run("invalid_uid", func(t *testing.T) {
+		t.Setenv("SKEPTICS_REVIEWER_UID", "not-a-uid")
+		t.Setenv("SKEPTICS_REVIEWER_GID", "10001")
+
+		if ws, err := StageEmptyReadOnly(); !errors.Is(err, secerr.ErrIsolation) {
+			if ws != nil {
+				_ = ws.Close()
+			}
+			t.Fatalf("StageEmptyReadOnly: got %v, want ErrIsolation", err)
+		}
+		if ws, err := Stage(context.Background(), StageRequest{Mode: ModeBAR, Targets: []string{f}}); !errors.Is(err, secerr.ErrIsolation) {
+			if ws != nil {
+				_ = ws.Close()
+			}
+			t.Fatalf("Stage: got %v, want ErrIsolation", err)
+		}
+	})
+
+	t.Run("non_root_or_windows_with_valid_uid_gid", func(t *testing.T) {
+		if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+			t.Skip("running as root; non-root guard not triggered")
+		}
+		t.Setenv("SKEPTICS_REVIEWER_UID", "10001")
+		t.Setenv("SKEPTICS_REVIEWER_GID", "10001")
+
+		if ws, err := StageEmptyReadOnly(); !errors.Is(err, secerr.ErrIsolation) {
+			if ws != nil {
+				_ = ws.Close()
+			}
+			t.Fatalf("StageEmptyReadOnly: got %v, want ErrIsolation", err)
+		}
+		if ws, err := Stage(context.Background(), StageRequest{Mode: ModeBAR, Targets: []string{f}}); !errors.Is(err, secerr.ErrIsolation) {
+			if ws != nil {
+				_ = ws.Close()
+			}
+			t.Fatalf("Stage: got %v, want ErrIsolation", err)
+		}
+	})
+}
+
 // --- Test Helpers ---
 
 func mustWriteFile(t *testing.T, path, content string) {

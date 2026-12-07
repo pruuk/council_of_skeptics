@@ -7,16 +7,16 @@ Deliberately does **not** own YAML config loading (`internal/config`), provider 
 
 ## Key Files & Entry Points
 - `types.go`: Public types (`Mode`, `Caps`, `DefaultCaps`, `StageRequest`, `Manifest`, `StagedFile`, `ExcludedItem`, `InlinePackResult`, `StagedWorkspace`) and idempotent `StagedWorkspace.Close()`.
-- `stage.go`: `Stage(ctx, req)` orchestrator enforcing BAR vs. CAR isolation, priority ordering (`Task → Rules → Diff → Targets → context.md → Surrounding Repo Files`), primary fail-closed vs. surrounding deterministic truncation, and cleanup on mid-stage error.
+- `stage.go`: `Stage(ctx, req)` orchestrator enforcing BAR vs. CAR isolation, upfront `procutil.ReviewerCredentialFromEnv()` validation, priority ordering (`Task → Rules → Diff → Targets → context.md → Surrounding Repo Files`), primary fail-closed vs. surrounding deterministic truncation, and cleanup on mid-stage error; plus `StageEmptyReadOnly()` for empty read-only BAR probe workspaces obeying identical UID-drop ownership and cleanup.
 - `inline.go`: `StagedWorkspace.InlinePack(maxBytes)` lazy inline bundler with per-call 128-bit `crypto/rand` hex nonce delimiters (`<<<UNTRUSTED_EVIDENCE_<nonce>>>`) and untrusted-data framing instructions.
 - `gitignore.go`: `doublestar/v4`-backed `.gitignore` matcher (supporting `#`, `**`, `!` negation, trailing `/`, leading `/`, and built-in non-git ignores `.git`/`node_modules`/`vendor`/`dist`/`build`) plus `ExtraExcludeGlobs` matching.
-- `perms_unix.go` / `perms_windows.go`: Bottom-up read-only lockdown (Unix `0400` files / `0500` dirs including `ws.Dir`; Windows read-only file attribute) and top-down writable restore for `Close()`.
+- `perms_unix.go` / `perms_windows.go`: Bottom-up read-only lockdown (Unix standard `0400`/`0500`; Unix UID-drop parent traversability check + `0:cred.GID` `os.Lchown` + `0440`/`0550`; Windows read-only file attribute with fail-closed `ErrIsolation` if UID drop is requested) and top-down writable restore for `Close()`.
 - `secrets.go`: `IsSecretPath` (case-insensitive denylist), `IsBinary` (8 KiB NUL-byte check), and `RedactSecrets` (line-preserving regex redactor).
-- `git.go`: Unified `safeGitRunner` with `.git/config` + worktree `commondir` pre-scan, stripped `GIT_*` env, `GIT_ALLOW_PROTOCOL=""`, `GIT_CEILING_DIRECTORIES`, bounded non-deadlocking `Diff`, and NUL-delimited `ListFiles`.
+- `git.go`: Unified `safeGitRunner` with `.git/config` + worktree `commondir` pre-scan, scoped `-c safe.directory=<filepath.ToSlash(canonRoot)>` (strictly after config scan, never `*`), stripped `GIT_*` env, `GIT_ALLOW_PROTOCOL=""`, `GIT_CEILING_DIRECTORIES`, bounded non-deadlocking `Diff`, and NUL-delimited `ListFiles`.
 - `containment.go` / `open_unix.go` / `open_windows.go`: `CheckContainedPath`, `ReadContainedFile` (`os.Root` + pre-`Stat` + `O_NONBLOCK` on Unix + post-open `f.Stat`), and `ReadStandaloneFile`.
 
 ## Invariants & Guards
-- **Acyclic dependency graph:** `internal/evidence` must NEVER import `internal/config` or `internal/provider` (depends only on `internal/secerr`, stdlib, and `github.com/bmatcuk/doublestar/v4`).
+- **Acyclic dependency graph:** `internal/evidence` must NEVER import `internal/config` or `internal/provider` (depends only on `internal/procutil`, `internal/secerr`, stdlib, and `github.com/bmatcuk/doublestar/v4`).
 - **BAR isolation:** In `ModeBAR`, never touch `--repo`, never auto-discover `context.md` or sibling files, and never mirror host path prefixes outside explicit targets.
 - **Symlinks & Windows NTFS junctions:** In `--target <dir>` walks, inspect every entry where `ModeSymlink|ModeIrregular` is set and verify containment via `os.Readlink` + `CheckContainedPath`; any escape fails closed with `secerr.ErrIsolation`. In CAR `--repo` walks, escaping symlinks/junctions are skipped and recorded in `Manifest.Excluded`.
 - **Secret hygiene:** Explicit `--target`/`--rules`/`--task-file` matching `IsSecretPath` fail closed (`secerr.ErrIsolation`). `RedactSecrets` always runs **before** writing staged files to disk so CAR read-only tools never see unredacted secrets.
@@ -24,6 +24,7 @@ Deliberately does **not** own YAML config loading (`internal/config`), provider 
 - **Immutability & cleanup:** `StagedWorkspace` is immutable after `Stage()` returns (safe for concurrent reads and concurrent `InlinePack` calls). Partial temp dirs are always cleaned up on mid-stage error; `Close()` is idempotent.
 
 ## Dependencies & Shared Helpers
+- `internal/procutil`: Shared fail-closed `ReviewerCredentialFromEnv()` UID-drop credential parser.
 - `internal/secerr`: Shared sentinel errors (`ErrValidation`, `ErrTrustBoundary`, `ErrIsolation`).
 - `github.com/bmatcuk/doublestar/v4`: Deterministic `**` glob matching for `.gitignore` and `ExtraExcludeGlobs`.
 

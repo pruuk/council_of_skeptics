@@ -116,6 +116,7 @@ func (p *ClaudeProvider) Invoke(ctx context.Context, req InvokeRequest) (InvokeR
 		DefaultTimeout: p.defaultTimeout,
 		MaxOutputBytes: p.maxOutputBytes,
 		BaseEnv:        p.baseEnv,
+		ExtraAllowEnv:  []string{"CLAUDE_CODE_OAUTH_TOKEN"},
 		DenyEnv:        claudeEnvExplicitDeny,
 		ResolveCmd:     resolveFn,
 	})

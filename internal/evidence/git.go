@@ -397,6 +397,7 @@ func (r *safeGitRunner) newCmd(ctx context.Context, repoRoot string, args ...str
 
 	baseArgs := []string{
 		"--no-pager",
+		"-c", "safe.directory=" + filepath.ToSlash(canonRoot),
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull,
 		"-c", "diff.external=",

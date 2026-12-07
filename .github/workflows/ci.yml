@@ -54,8 +54,73 @@ jobs:
             throw "Expected 64-bit MinGW gcc (x86_64), got: $machine"
           }
 
+      - name: Check PowerShell wrapper syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'scripts/skeptics-docker.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host "scripts/skeptics-docker.ps1 AST syntax check passed."
+
       - name: Vet
         run: go vet ./...
 
       - name: Test (race)
         run: go test -race ./...
+
+  docker:
+    name: Docker Isolation (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: skeptics:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run Docker isolation test suite
+        env:
+          SKEPTICS_DOCKER_IMAGE: skeptics:ci
+        run: go test -tags=docker -count=1 -v ./test/docker/...
+
+      - name: Verify bash wrapper syntax & smoke tests
+        env:
+          SKEPTICS_DOCKER_IMAGE: skeptics:ci
+        run: |
+          bash -n scripts/skeptics-docker.sh
+          bash scripts/skeptics-docker.sh review --profile ci --mode bar --target docs/prd.md
+
+          if bash scripts/skeptics-docker.sh review --mode bar --repo . --target docs/prd.md; then
+            echo "ERROR: expected --mode bar --repo . to be rejected" >&2
+            exit 1
+          fi
+
+          if bash scripts/skeptics-docker.sh review --mode bar --target docs/prd.md --out docs/report.md; then
+            echo "ERROR: expected --out docs/report.md inside repo to be rejected" >&2
+            exit 1
+          fi

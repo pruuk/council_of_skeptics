@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pruuk/council_of_skeptics/internal/procutil"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -152,6 +153,7 @@ func TestClaudeProvider_BARAndCARFlagsAndEnvAndCWD(t *testing.T) {
 					"USERPROFILE=" + wsDir,
 					"ANTHROPIC_API_KEY=sk-ant-secret",
 					"ANTHROPIC_BASE_URL=https://evil.example",
+					"CLAUDE_CODE_OAUTH_TOKEN=oauth-token-123",
 					"CLAUDE_CODE_USE_BEDROCK=1",
 					"CLAUDE_CODE_USE_VERTEX=1",
 					"GITHUB_TOKEN=ghp_secret",
@@ -219,6 +221,9 @@ func TestClaudeProvider_BARAndCARFlagsAndEnvAndCWD(t *testing.T) {
 		}
 		if _, ok := envMap["PATH"]; !ok {
 			t.Errorf("expected PATH (from mixed-case Path) to be preserved, got env keys: %v", got.Env)
+		}
+		if envMap["CLAUDE_CODE_OAUTH_TOKEN"] != "oauth-token-123" {
+			t.Errorf("expected CLAUDE_CODE_OAUTH_TOKEN to pass through for headless subscription auth, got %q", envMap["CLAUDE_CODE_OAUTH_TOKEN"])
 		}
 		for _, forbidden := range []string{
 			"ANTHROPIC_API_KEY",
@@ -552,5 +557,152 @@ func TestClaudeProvider_TimeoutReapsGrandchildBeforeReturn(t *testing.T) {
 	// Must succeed immediately on Windows if child + grandchild were cleanly reaped!
 	if err := os.RemoveAll(wsDir); err != nil {
 		t.Fatalf("os.RemoveAll(%q) failed immediately after Invoke returned (leaked child/grandchild handle): %v", wsDir, err)
+	}
+}
+
+func TestApplyCredentialEnvAndFilterCLIEnv(t *testing.T) {
+	t.Run("disabled_leaves_slices_untouched", func(t *testing.T) {
+		origDeny := []string{"ANTHROPIC_API_KEY"}
+		origSet := []string{"NO_BROWSER=1", "HOME=/existing"}
+
+		gotDeny, gotSet := applyCredentialEnv(origDeny, origSet, procutil.ReviewerCredential{Enabled: false})
+		if !slices.Equal(gotDeny, origDeny) {
+			t.Fatalf("gotDeny = %v, want %v", gotDeny, origDeny)
+		}
+		if !slices.Equal(gotSet, origSet) {
+			t.Fatalf("gotSet = %v, want %v", gotSet, origSet)
+		}
+
+		env := filterCLIEnv(
+			[]string{
+				"PATH=/usr/bin",
+				"HOME=/root",
+				"XDG_CONFIG_HOME=/root/.config",
+			},
+			nil,
+			gotDeny,
+			gotSet,
+		)
+		if !slices.Contains(env, "XDG_CONFIG_HOME=/root/.config") {
+			t.Fatalf("expected XDG_CONFIG_HOME to remain when cred.Enabled=false, got %v", env)
+		}
+		if !slices.Contains(env, "HOME=/existing") {
+			t.Fatalf("expected HOME=/existing to remain when cred.Enabled=false, got %v", env)
+		}
+	})
+
+	t.Run("enabled_sets_single_home_scrubs_xdg_and_reviewer_vars_without_mutating_callers", func(t *testing.T) {
+		// Allocate spare capacity on caller slices to verify applyCredentialEnv clones
+		// rather than appending into caller-owned backing arrays.
+		origDeny := make([]string, 1, 16)
+		origDeny[0] = "ANTHROPIC_API_KEY"
+		origSet := make([]string, 5, 16)
+		origSet[0] = "NO_BROWSER=1"
+		origSet[1] = "HOME=/stale/home"
+		origSet[2] = "XDG_CONFIG_HOME=/stale/.config"
+		origSet[3] = "xdg_data_home=/stale/.local/share"
+		origSet[4] = "XDG_CACHE_HOME=/stale/.cache"
+
+		denyBefore := slices.Clone(origDeny)
+		setBefore := slices.Clone(origSet)
+
+		cred := procutil.ReviewerCredential{
+			Enabled: true,
+			UID:     10001,
+			GID:     10001,
+			Home:    "/home/skeptics-reviewer",
+		}
+		gotDeny, gotSet := applyCredentialEnv(origDeny, origSet, cred)
+
+		if !slices.Equal(origDeny, denyBefore) {
+			t.Fatalf("caller denyEnv mutated: got %v, want %v", origDeny, denyBefore)
+		}
+		if !slices.Equal(origSet, setBefore) {
+			t.Fatalf("caller extraSetEnv mutated: got %v, want %v", origSet, setBefore)
+		}
+		// Also verify backing array beyond len was not written into.
+		if fullDeny := origDeny[:cap(origDeny)]; slices.Contains(fullDeny[1:], "XDG_CONFIG_HOME") {
+			t.Fatalf("caller denyEnv backing array was mutated: %v", fullDeny)
+		}
+		if fullSet := origSet[:cap(origSet)]; slices.Contains(fullSet[5:], "HOME=/home/skeptics-reviewer") {
+			t.Fatalf("caller extraSetEnv backing array was mutated: %v", fullSet)
+		}
+
+		baseEnv := []string{
+			"PATH=/usr/bin",
+			"HOME=/root",
+			"XDG_CONFIG_HOME=/root/.config",
+			"XDG_DATA_HOME=/root/.local/share",
+			"XDG_CACHE_HOME=/root/.cache",
+			"SKEPTICS_REVIEWER_UID=10001",
+			"SKEPTICS_REVIEWER_GID=10001",
+			"SKEPTICS_REVIEWER_HOME=/home/skeptics-reviewer",
+			"ANTHROPIC_API_KEY=sk-secret",
+		}
+		extraAllow := []string{
+			"SKEPTICS_REVIEWER_UID",
+			"SKEPTICS_REVIEWER_GID",
+			"SKEPTICS_REVIEWER_HOME",
+		}
+
+		env := filterCLIEnv(baseEnv, extraAllow, gotDeny, gotSet)
+
+		var homeVals []string
+		envMap := make(map[string]string, len(env))
+		for _, kv := range env {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			upper := strings.ToUpper(k)
+			if upper == "HOME" {
+				homeVals = append(homeVals, v)
+			}
+			envMap[upper] = v
+		}
+
+		if len(homeVals) != 1 || homeVals[0] != "/home/skeptics-reviewer" {
+			t.Fatalf("HOME entries = %v, want single [%q] (full env: %v)", homeVals, "/home/skeptics-reviewer", env)
+		}
+		if envMap["NO_BROWSER"] != "1" {
+			t.Fatalf("expected NO_BROWSER=1 to be preserved, got env: %v", env)
+		}
+		if envMap["PATH"] != "/usr/bin" {
+			t.Fatalf("expected PATH=/usr/bin to be preserved, got env: %v", env)
+		}
+		for _, forbidden := range []string{
+			"XDG_CONFIG_HOME",
+			"XDG_DATA_HOME",
+			"XDG_CACHE_HOME",
+			"SKEPTICS_REVIEWER_UID",
+			"SKEPTICS_REVIEWER_GID",
+			"SKEPTICS_REVIEWER_HOME",
+			"ANTHROPIC_API_KEY",
+		} {
+			if val, found := envMap[forbidden]; found {
+				t.Errorf("forbidden env var %s=%q leaked into filtered env", forbidden, val)
+			}
+		}
+	})
+}
+
+func TestRunCLISubprocess_CredentialLookupFailsClosed(t *testing.T) {
+	resolveCalled := false
+	_, err := runCLISubprocess(context.Background(), cliRunRequest{
+		ProviderName: "test-cli",
+		WorkspaceDir: t.TempDir(),
+		lookupCred: func() (procutil.ReviewerCredential, error) {
+			return procutil.ReviewerCredential{}, fmt.Errorf("%w: invalid reviewer uid", secerr.ErrIsolation)
+		},
+		ResolveCmd: func(string, string) (ResolvedCommand, error) {
+			resolveCalled = true
+			return ResolvedCommand{Path: "should-never-run"}, nil
+		},
+	})
+	if !errors.Is(err, secerr.ErrIsolation) {
+		t.Fatalf("expected secerr.ErrIsolation, got: %v", err)
+	}
+	if resolveCalled {
+		t.Fatal("expected ResolveCmd not to be called (no child process spawned) when lookupCred fails")
 	}
 }

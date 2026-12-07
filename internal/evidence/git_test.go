@@ -344,3 +344,47 @@ func TestGitWorktreeGitfileContainment(t *testing.T) {
 		t.Fatalf("expected ErrTrustBoundary for dangerous directive in commondir/config (os=%s), got: %v", runtime.GOOS, err)
 	}
 }
+
+func TestGitNewCmdIncludesScopedSafeDirectory(t *testing.T) {
+	repo := initTestRepo(t)
+	canonRoot, err := canonicalRepoRoot(repo)
+	if err != nil {
+		t.Fatalf("canonicalRepoRoot failed: %v", err)
+	}
+
+	runner := newSafeGitRunner()
+	cmd, err := runner.newCmd(context.Background(), repo, "status")
+	if err != nil {
+		t.Fatalf("newCmd failed: %v", err)
+	}
+
+	wantSafeDir := "safe.directory=" + filepath.ToSlash(canonRoot)
+	found := false
+	for i := 0; i < len(cmd.Args)-1; i++ {
+		if cmd.Args[i] == "-c" && cmd.Args[i+1] == wantSafeDir {
+			found = true
+		}
+		if cmd.Args[i+1] == "safe.directory=*" {
+			t.Fatalf("newCmd must never pass wildcard safe.directory=*, got args: %v", cmd.Args)
+		}
+	}
+	if !found {
+		t.Fatalf("newCmd args missing -c %q; got: %v", wantSafeDir, cmd.Args)
+	}
+
+	// Verify scanGitConfig still blocks dangerous .git/config before returning a cmd.
+	cfgPath := filepath.Join(repo, ".git", "config")
+	f, err := os.OpenFile(cfgPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\n[core]\n\tfsmonitor = echo pwned\n"); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if cmd2, err := runner.newCmd(context.Background(), repo, "status"); !errors.Is(err, secerr.ErrTrustBoundary) || cmd2 != nil {
+		t.Fatalf("expected (nil, ErrTrustBoundary) for dangerous .git/config, got (%v, %v)", cmd2, err)
+	}
+}

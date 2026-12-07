@@ -1,0 +1,9 @@
+.git
+Status.md
+Previous_chats.txt
+*.exe
+*.out
+*.prof
+coverage.*
+.env*
+test/docker
