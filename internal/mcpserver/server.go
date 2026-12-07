@@ -50,9 +50,12 @@ type Config struct {
 	// all tool-supplied host paths (and implicit CWD repo) must resolve inside
 	// at least one configured root.
 	Roots []string
-	// MaxConcurrentReviews caps simultaneous skeptics_review tool calls.
-	// 0 means unlimited (default); negative values are rejected at startup.
+	// MaxConcurrentReviews caps simultaneous skeptics_review and async review
+	// executions. 0 means unlimited (default); negative values are rejected at startup.
 	MaxConcurrentReviews int
+	// SaveReports enables server-side auto-saving of completed Markdown review
+	// reports into a confined skeptics-reviews/ subfolder.
+	SaveReports bool
 	// Version is reported in MCP Implementation metadata (defaults to "dev").
 	Version string
 }
@@ -66,6 +69,7 @@ type Server struct {
 	stderr         io.Writer
 	reviewSem      chan struct{}
 	mcpServer      *mcp.Server
+	jobs           *jobStore
 	activeHandlers sync.WaitGroup
 
 	baseCtxMu sync.RWMutex
@@ -73,7 +77,7 @@ type Server struct {
 }
 
 // NewServer validates startup configuration and returns a ready MCP Server
-// with all 4 Council of Skeptics tools registered.
+// with all 7 Council of Skeptics tools registered.
 func NewServer(cfg Config, backend Backend, stderr io.Writer) (*Server, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("%w: backend must not be nil", secerr.ErrValidation)
@@ -101,6 +105,8 @@ func NewServer(cfg Config, backend Backend, stderr io.Writer) (*Server, error) {
 		backend:   backend,
 		allowlist: allowlist,
 		stderr:    service.NewSyncWriter(stderr),
+		jobs:      newJobStore(),
+		baseCtx:   context.Background(),
 	}
 	if cfg.MaxConcurrentReviews > 0 {
 		s.reviewSem = make(chan struct{}, cfg.MaxConcurrentReviews)
@@ -205,11 +211,33 @@ type probeInput struct {
 func (s *Server) registerTools() {
 	mcp.AddTool[reviewInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_review",
-		Description: "Run a multi-stage Skeptics' Council adversarial review (BAR for blind spec/plan review or CAR for context-aware code review) " +
+		Description: "Run a synchronous multi-stage Skeptics' Council adversarial review (BAR for blind spec/plan review or CAR for context-aware code review) " +
 			"and return a deduplicated 3-tier Markdown report (plus optional schema_version: 1 JSON report when include_json is true). " +
+			"For thorough multi-reviewer reviews that may exceed MCP host tool timeouts, prefer skeptics_start_review + skeptics_get_review instead. " +
 			"Emits monotonic progress notifications per stage when the client supplies a progressToken.",
 		InputSchema: reviewInputSchema(),
 	}, s.handleReview)
+
+	mcp.AddTool[reviewInput, any](s.mcpServer, &mcp.Tool{
+		Name: "skeptics_start_review",
+		Description: "Start an asynchronous multi-stage Skeptics' Council adversarial review (BAR or CAR) in the background and return a job_id immediately (<1s). " +
+			"Recommended for thorough multi-reviewer reviews to avoid MCP host tool-call timeouts; poll skeptics_get_review with the returned job_id.",
+		InputSchema: reviewInputSchema(),
+	}, s.handleStartReview)
+
+	mcp.AddTool[getReviewInput, any](s.mcpServer, &mcp.Tool{
+		Name: "skeptics_get_review",
+		Description: "Long-poll an asynchronous review started by skeptics_start_review until completion, wait_seconds elapses (default 30, range 0..60), or caller cancels. " +
+			"Returns live stage progress JSON while running, the full Markdown (+ optional schema_version: 1 JSON) report once completed, or a categorized error if failed/canceled.",
+		InputSchema: getReviewInputSchema(),
+	}, s.handleGetReview)
+
+	mcp.AddTool[cancelReviewInput, any](s.mcpServer, &mcp.Tool{
+		Name: "skeptics_cancel_review",
+		Description: "Cancel a running asynchronous review job started by skeptics_start_review, cleanly terminating provider subprocesses and staging cleanup, " +
+			"and return its status JSON (idempotent for already-finished jobs).",
+		InputSchema: cancelReviewInputSchema(),
+	}, s.handleCancelReview)
 
 	mcp.AddTool[estimateInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_estimate",
@@ -233,6 +261,85 @@ func (s *Server) registerTools() {
 	}, s.handleProbe)
 }
 
+type preparedReview struct {
+	req         service.ReviewRequest
+	includeJSON bool
+}
+
+func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
+	timeout, err := validateCallerBounds(in.MaxReviewers, in.MaxConcurrency, in.MaxRetries, in.Timeout, in.Provider)
+	if err != nil {
+		return preparedReview{}, err
+	}
+	if err := validateCommonInputs(in.Repo, in.Targets, in.Rules, in.Charters); err != nil {
+		return preparedReview{}, err
+	}
+
+	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode)
+	if err != nil {
+		return preparedReview{}, err
+	}
+
+	return preparedReview{
+		req: service.ReviewRequest{
+			ConfigPath:     s.cfg.ConfigPath,
+			Mode:           resolvedMode,
+			RepoRoot:       resolvedRepo,
+			Targets:        resolvedTargets,
+			DiffSpec:       in.Diff,
+			Rules:          resolvedRules,
+			Task:           in.Task,
+			Profile:        in.Profile,
+			Provider:       in.Provider,
+			Model:          in.Model,
+			Timeout:        timeout,
+			MaxRetries:     in.MaxRetries,
+			Charters:       in.Charters,
+			MaxReviewers:   in.MaxReviewers,
+			MaxConcurrency: in.MaxConcurrency,
+			AccessPolicy:   review.AccessPolicy(in.Access),
+		},
+		includeJSON: in.IncludeJSON,
+	}, nil
+}
+
+func (s *Server) renderReviewContent(result review.Result, includeJSON bool, resolvedRepo string, resolvedTargets []string) (string, string, error) {
+	md := report.RenderMarkdown(result)
+	var jsonStr string
+	if includeJSON {
+		renderJSONFn := report.RenderJSON
+		if s.jobs != nil && s.jobs.renderJSON != nil {
+			renderJSONFn = s.jobs.renderJSON
+		}
+		jsonBytes, err := renderJSONFn(result)
+		if err != nil {
+			return "", "", err
+		}
+		jsonStr = string(jsonBytes)
+	}
+	if s.cfg.SaveReports {
+		savedPath, saveErr := saveReviewReport(resolvedRepo, resolvedTargets, md)
+		if saveErr != nil {
+			if s.stderr != nil {
+				fmt.Fprintf(s.stderr, "warning: failed to auto-save review report: %v\n", saveErr)
+			}
+		} else if savedPath != "" {
+			md = fmt.Sprintf("> Saved report: `%s`\n\n%s", savedPath, md)
+		}
+	}
+	return md, jsonStr, nil
+}
+
+func reviewResultContent(md, jsonStr string, includeJSON bool) []mcp.Content {
+	content := []mcp.Content{
+		&mcp.TextContent{Text: md},
+	}
+	if includeJSON {
+		content = append(content, &mcp.TextContent{Text: jsonStr})
+	}
+	return content
+}
+
 func (s *Server) handleReview(ctx context.Context, req *mcp.CallToolRequest, in reviewInput) (*mcp.CallToolResult, any, error) {
 	s.activeHandlers.Add(1)
 	defer s.activeHandlers.Done()
@@ -240,15 +347,7 @@ func (s *Server) handleReview(ctx context.Context, req *mcp.CallToolRequest, in 
 	callCtx, cancel := mergeContext(ctx, s.getBaseCtx())
 	defer cancel()
 
-	timeout, err := validateCallerBounds(in.MaxReviewers, in.MaxConcurrency, in.MaxRetries, in.Timeout, in.Provider)
-	if err != nil {
-		return toolErrorResult(err)
-	}
-	if err := validateCommonInputs(in.Repo, in.Targets, in.Rules, in.Charters); err != nil {
-		return toolErrorResult(err)
-	}
-
-	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode)
+	prep, err := s.prepareReviewCall(in)
 	if err != nil {
 		return toolErrorResult(err)
 	}
@@ -263,44 +362,18 @@ func (s *Server) handleReview(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 
 	emitter := newProgressEmitter(callCtx, req, s.stderr)
-	var onProgress func(stage, message string)
 	if emitter != nil {
-		onProgress = emitter.Emit
+		prep.req.OnProgress = emitter.Emit
 	}
 
-	out, err := s.backend.Review(callCtx, service.ReviewRequest{
-		ConfigPath:     s.cfg.ConfigPath,
-		Mode:           resolvedMode,
-		RepoRoot:       resolvedRepo,
-		Targets:        resolvedTargets,
-		DiffSpec:       in.Diff,
-		Rules:          resolvedRules,
-		Task:           in.Task,
-		Profile:        in.Profile,
-		Provider:       in.Provider,
-		Model:          in.Model,
-		Timeout:        timeout,
-		MaxRetries:     in.MaxRetries,
-		Charters:       in.Charters,
-		MaxReviewers:   in.MaxReviewers,
-		MaxConcurrency: in.MaxConcurrency,
-		AccessPolicy:   review.AccessPolicy(in.Access),
-		OnProgress:     onProgress,
-	}, s.stderr)
+	out, err := s.backend.Review(callCtx, prep.req, s.stderr)
 	if err != nil {
 		return toolErrorResult(err)
 	}
 
-	md := report.RenderMarkdown(out.Result)
-	content := []mcp.Content{
-		&mcp.TextContent{Text: md},
-	}
-	if in.IncludeJSON {
-		jsonBytes, err := report.RenderJSON(out.Result)
-		if err != nil {
-			return toolErrorResult(err)
-		}
-		content = append(content, &mcp.TextContent{Text: string(jsonBytes)})
+	md, jsonStr, err := s.renderReviewContent(out.Result, prep.includeJSON, prep.req.RepoRoot, prep.req.Targets)
+	if err != nil {
+		return toolErrorResult(err)
 	}
 
 	if emitter != nil {
@@ -308,7 +381,7 @@ func (s *Server) handleReview(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 
 	return &mcp.CallToolResult{
-		Content: content,
+		Content: reviewResultContent(md, jsonStr, prep.includeJSON),
 	}, nil, nil
 }
 
@@ -764,6 +837,38 @@ func probeInputSchema() map[string]any {
 			"max_retries": map[string]any{
 				"type":        "integer",
 				"description": "Maximum transient retry attempts (0..5).",
+			},
+		},
+	}
+}
+
+func getReviewInputSchema() map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"job_id"},
+		"properties": map[string]any{
+			"job_id": map[string]any{
+				"type":        "string",
+				"description": "Job ID returned by skeptics_start_review.",
+			},
+			"wait_seconds": map[string]any{
+				"type":        "integer",
+				"description": "Seconds to long-poll for completion before returning current status (default 30, range 0..60).",
+			},
+		},
+	}
+}
+
+func cancelReviewInputSchema() map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"job_id"},
+		"properties": map[string]any{
+			"job_id": map[string]any{
+				"type":        "string",
+				"description": "Job ID returned by skeptics_start_review to cancel.",
 			},
 		},
 	}

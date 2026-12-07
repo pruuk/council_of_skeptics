@@ -1,0 +1,1038 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/report"
+	"github.com/pruuk/council_of_skeptics/internal/review"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
+)
+
+func mustStartAsyncReview(t *testing.T, cs *mcp.ClientSession, args map[string]any) startReviewResponse {
+	t.Helper()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "skeptics_start_review",
+		Arguments: args,
+	})
+	if err != nil {
+		t.Fatalf("skeptics_start_review protocol error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("skeptics_start_review tool error: %s", firstText(t, res))
+	}
+	var out startReviewResponse
+	if err := json.Unmarshal([]byte(firstText(t, res)), &out); err != nil {
+		t.Fatalf("unmarshal startReviewResponse: %v", err)
+	}
+	if !strings.HasPrefix(out.JobID, "rev_") {
+		t.Fatalf("expected job_id prefixed with rev_, got %q", out.JobID)
+	}
+	if out.Status != "running" {
+		t.Fatalf("expected status running, got %q", out.Status)
+	}
+	return out
+}
+
+func TestAsyncReviewLifecycleAndIncludeJSON(t *testing.T) {
+	stage2Reached := make(chan struct{})
+	release := make(chan struct{})
+
+	fb := &fakeBackend{
+		reviewFn: func(ctx context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			if req.OnProgress != nil {
+				req.OnProgress("stage1", "Staged evidence")
+				req.OnProgress("stage2", "Running reviewers")
+				req.OnProgress("", "ignored empty stage")
+			}
+			close(stage2Reached)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return service.ReviewOutput{}, ctx.Err()
+			}
+			if req.OnProgress != nil {
+				req.OnProgress("stage4", "Adjudicating")
+			}
+			return service.ReviewOutput{
+				Result: review.Result{
+					Mode:     evidence.ModeBAR,
+					Provider: "mock",
+				},
+			}, nil
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+
+	started := mustStartAsyncReview(t, env.clientSession, map[string]any{
+		"mode":         "bar",
+		"include_json": true,
+	})
+
+	select {
+	case <-stage2Reached:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("backend did not reach stage2")
+	}
+
+	// Poll with wait_seconds: 0 -> running + live stage from OnProgress.
+	getRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "skeptics_get_review",
+		Arguments: map[string]any{
+			"job_id":       started.JobID,
+			"wait_seconds": 0,
+		},
+	})
+	if err != nil || getRes.IsError {
+		close(release)
+		t.Fatalf("get(wait_seconds=0) failed: err=%v res=%+v", err, getRes)
+	}
+	var status getReviewStatusResponse
+	if err := json.Unmarshal([]byte(firstText(t, getRes)), &status); err != nil {
+		close(release)
+		t.Fatalf("unmarshal getReviewStatusResponse: %v", err)
+	}
+	if status.Status != "running" || status.Stage != "stage2" || status.Message != "Running reviewers" {
+		close(release)
+		t.Fatalf("unexpected running status: %+v", status)
+	}
+	if status.ElapsedMS < 0 {
+		close(release)
+		t.Fatalf("expected non-negative elapsed_ms, got %d", status.ElapsedMS)
+	}
+
+	// Release backend and long-poll with wait_seconds: 5 -> Markdown + JSON.
+	close(release)
+	finalRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "skeptics_get_review",
+		Arguments: map[string]any{
+			"job_id":       started.JobID,
+			"wait_seconds": 5,
+		},
+	})
+	if err != nil || finalRes.IsError {
+		t.Fatalf("get(wait_seconds=5) failed: err=%v res=%+v", err, finalRes)
+	}
+	if len(finalRes.Content) != 2 {
+		t.Fatalf("expected 2 content blocks (Markdown + JSON), got %d", len(finalRes.Content))
+	}
+	if !strings.Contains(firstText(t, finalRes), "# Skeptics' Council Review Report") {
+		t.Fatalf("expected Markdown header, got: %s", firstText(t, finalRes))
+	}
+	jsonBlock, ok := finalRes.Content[1].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected 2nd block *mcp.TextContent, got %T", finalRes.Content[1])
+	}
+	var parsed report.JSONReport
+	if err := json.Unmarshal([]byte(jsonBlock.Text), &parsed); err != nil {
+		t.Fatalf("unmarshal JSON report: %v", err)
+	}
+	if parsed.SchemaVersion != report.SchemaVersion {
+		t.Fatalf("schema_version = %d, want %d", parsed.SchemaVersion, report.SchemaVersion)
+	}
+}
+
+func TestAsyncGetReviewLongPollTimeoutAndCallerCancel(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var jobCtxCanceled atomic.Bool
+
+	fb := &fakeBackend{
+		reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			close(entered)
+			select {
+			case <-release:
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+			case <-ctx.Done():
+				jobCtxCanceled.Store(true)
+				return service.ReviewOutput{}, ctx.Err()
+			}
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	started := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("backend did not start")
+	}
+
+	// 1. wait_seconds: 1 returns "running" without canceling the background job.
+	res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "skeptics_get_review",
+		Arguments: map[string]any{
+			"job_id":       started.JobID,
+			"wait_seconds": 1,
+		},
+	})
+	if err != nil || res.IsError {
+		close(release)
+		t.Fatalf("get(wait_seconds=1) failed: err=%v res=%+v", err, res)
+	}
+	var st getReviewStatusResponse
+	if err := json.Unmarshal([]byte(firstText(t, res)), &st); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	if st.Status != "running" {
+		close(release)
+		t.Fatalf("expected status running after 1s timeout, got %+v", st)
+	}
+
+	// 2. Canceling get's callCtx returns [canceled] WITHOUT canceling jobCtx.
+	pollCtx, cancelPoll := context.WithCancel(context.Background())
+	waitSec := 30
+	pollDone := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		r, _, _ := env.srv.handleGetReview(pollCtx, nil, getReviewInput{
+			JobID:       started.JobID,
+			WaitSeconds: &waitSec,
+		})
+		pollDone <- r
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancelPoll()
+
+	select {
+	case r := <-pollDone:
+		if r == nil || !r.IsError || !strings.HasPrefix(firstText(t, r), "[canceled]") {
+			close(release)
+			t.Fatalf("expected [canceled] on poll callCtx cancel, got: %+v", r)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("handleGetReview did not unblock on callCtx cancel")
+	}
+
+	if jobCtxCanceled.Load() {
+		close(release)
+		t.Fatal("canceling get_review callCtx must NOT cancel background jobCtx")
+	}
+
+	// Background job still completes cleanly.
+	close(release)
+	finalRes, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "skeptics_get_review",
+		Arguments: map[string]any{
+			"job_id":       started.JobID,
+			"wait_seconds": 5,
+		},
+	})
+	if err != nil || finalRes.IsError {
+		t.Fatalf("expected background job to complete after poll cancel: err=%v res=%+v", err, finalRes)
+	}
+	if !strings.Contains(firstText(t, finalRes), "# Skeptics' Council Review Report") {
+		t.Fatalf("expected Markdown report, got: %s", firstText(t, finalRes))
+	}
+}
+
+func TestAsyncCancelReviewAndImmediateSemReuse(t *testing.T) {
+	t.Run("cancel_releases_sem_before_done_and_idempotent", func(t *testing.T) {
+		entered := make(chan struct{}, 2)
+		var callNum atomic.Int32
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				n := callNum.Add(1)
+				entered <- struct{}{}
+				if n == 1 {
+					<-ctx.Done()
+					// Simulate backend returning a wrapped provider error on kill;
+					// finishJob must still normalize to [canceled].
+					return service.ReviewOutput{}, fmt.Errorf("subprocess killed: %w", provider.ErrUnavailable)
+				}
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+			},
+		}
+
+		env := startInMemoryTestServer(t, Config{MaxConcurrentReviews: 1}, fb)
+		ctx := context.Background()
+
+		job1 := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("job1 did not start")
+		}
+
+		cancelRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_cancel_review",
+			Arguments: map[string]any{"job_id": job1.JobID},
+		})
+		if err != nil || cancelRes.IsError {
+			t.Fatalf("cancel failed: err=%v res=%+v", err, cancelRes)
+		}
+		var cResp cancelReviewResponse
+		if err := json.Unmarshal([]byte(firstText(t, cancelRes)), &cResp); err != nil {
+			t.Fatal(err)
+		}
+		if cResp.Status != "canceled" {
+			t.Fatalf("expected canceled, got %+v", cResp)
+		}
+
+		// Immediate start under MaxConcurrentReviews: 1 MUST succeed because reviewSem
+		// is released strictly BEFORE job.done closes.
+		job2 := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+		res2, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job2.JobID, "wait_seconds": 5},
+		})
+		if err != nil || res2.IsError {
+			t.Fatalf("job2 failed: err=%v res=%+v", err, res2)
+		}
+
+		// get on canceled job1 must return [canceled] (even though backend returned ErrUnavailable).
+		getCanceled, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job1.JobID, "wait_seconds": 0},
+		})
+		if err != nil {
+			t.Fatalf("unexpected protocol error: %v", err)
+		}
+		if !getCanceled.IsError || !strings.HasPrefix(firstText(t, getCanceled), "[canceled]") {
+			t.Fatalf("expected [canceled] for canceled job1, got: %s", firstText(t, getCanceled))
+		}
+
+		// Second cancel on already-canceled job is idempotent JSON.
+		cancelAgain, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_cancel_review",
+			Arguments: map[string]any{"job_id": job1.JobID},
+		})
+		if err != nil || cancelAgain.IsError {
+			t.Fatalf("idempotent cancel failed: err=%v res=%+v", err, cancelAgain)
+		}
+		var cResp2 cancelReviewResponse
+		if err := json.Unmarshal([]byte(firstText(t, cancelAgain)), &cResp2); err != nil {
+			t.Fatal(err)
+		}
+		if cResp2.Status != "canceled" {
+			t.Fatalf("expected idempotent status canceled, got %+v", cResp2)
+		}
+	})
+
+	t.Run("cancel_timeout_canceling_and_nil_return_normalization_and_callctx_cancel", func(t *testing.T) {
+		entered := make(chan struct{})
+		allowFinish := make(chan struct{})
+
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				close(entered)
+				<-ctx.Done()
+				<-allowFinish
+				// Even if backend returns nil error after cancel, finishJob must normalize to [canceled].
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+			},
+		}
+
+		env := startInMemoryTestServer(t, Config{}, fb)
+		env.srv.jobs.mu.Lock()
+		env.srv.jobs.cancelWaitTimeout = 60 * time.Millisecond
+		env.srv.jobs.mu.Unlock()
+
+		ctx := context.Background()
+		job := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(allowFinish)
+			t.Fatal("job did not start")
+		}
+
+		// First cancel hits cancelWaitTimeout -> returns status "canceling".
+		res1, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_cancel_review",
+			Arguments: map[string]any{"job_id": job.JobID},
+		})
+		if err != nil || res1.IsError {
+			close(allowFinish)
+			t.Fatalf("cancel1 failed: err=%v res=%+v", err, res1)
+		}
+		var c1 cancelReviewResponse
+		if err := json.Unmarshal([]byte(firstText(t, res1)), &c1); err != nil {
+			close(allowFinish)
+			t.Fatal(err)
+		}
+		if c1.Status != "canceling" {
+			close(allowFinish)
+			t.Fatalf("expected canceling on timeout, got %+v", c1)
+		}
+
+		// Second cancel while "canceling" waits without duplicate cancel and returns "canceling" on timeout.
+		res2, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_cancel_review",
+			Arguments: map[string]any{"job_id": job.JobID},
+		})
+		if err != nil || res2.IsError {
+			close(allowFinish)
+			t.Fatalf("cancel2 failed: err=%v res=%+v", err, res2)
+		}
+		var c2 cancelReviewResponse
+		if err := json.Unmarshal([]byte(firstText(t, res2)), &c2); err != nil {
+			close(allowFinish)
+			t.Fatal(err)
+		}
+		if c2.Status != "canceling" {
+			close(allowFinish)
+			t.Fatalf("expected canceling on second cancel, got %+v", c2)
+		}
+
+		// callCtx cancellation during cancel returns [canceled].
+		env.srv.jobs.mu.Lock()
+		env.srv.jobs.cancelWaitTimeout = 5 * time.Second
+		env.srv.jobs.mu.Unlock()
+		cCtx, cancelCall := context.WithCancel(context.Background())
+		cancelDone := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			r, _, _ := env.srv.handleCancelReview(cCtx, nil, cancelReviewInput{JobID: job.JobID})
+			cancelDone <- r
+		}()
+		time.Sleep(40 * time.Millisecond)
+		cancelCall()
+		select {
+		case r := <-cancelDone:
+			if r == nil || !r.IsError || !strings.HasPrefix(firstText(t, r), "[canceled]") {
+				close(allowFinish)
+				t.Fatalf("expected [canceled] on cancel callCtx cancel, got: %+v", r)
+			}
+		case <-time.After(3 * time.Second):
+			close(allowFinish)
+			t.Fatal("handleCancelReview did not unblock on callCtx cancel")
+		}
+
+		// Release backend (returns nil error); get must still report [canceled].
+		close(allowFinish)
+		finalRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job.JobID, "wait_seconds": 5},
+		})
+		if err != nil {
+			t.Fatalf("unexpected protocol error: %v", err)
+		}
+		if !finalRes.IsError || !strings.HasPrefix(firstText(t, finalRes), "[canceled]") {
+			t.Fatalf("expected [canceled] when backend returned nil during cancel, got: %s", firstText(t, finalRes))
+		}
+	})
+}
+
+func TestAsyncCleanEOFShutdownCancelsRunningJobs(t *testing.T) {
+	entered := make(chan struct{})
+	jobCanceled := make(chan struct{})
+	allowCleanupFinish := make(chan struct{})
+	var cleanupFinished atomic.Bool
+
+	fb := &fakeBackend{
+		reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			close(entered)
+			<-ctx.Done()
+			close(jobCanceled)
+			<-allowCleanupFinish
+			cleanupFinished.Store(true)
+			return service.ReviewOutput{}, ctx.Err()
+		},
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- Serve(context.Background(), Config{}, fb, c2sR, s2cW, io.Discard)
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "eof-client", Version: "1.0.0"}, nil)
+	clientTransport := &mcp.IOTransport{
+		Reader: s2cR,
+		Writer: c2sW,
+	}
+	cs, err := client.Connect(context.Background(), clientTransport, nil)
+	if err != nil {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		close(allowCleanupFinish)
+		t.Fatalf("client.Connect failed: %v", err)
+	}
+
+	_ = mustStartAsyncReview(t, cs, map[string]any{"mode": "bar"})
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		_ = cs.Close()
+		close(allowCleanupFinish)
+		t.Fatal("async job did not start")
+	}
+
+	// Trigger clean client EOF by closing client session / pipe.
+	_ = cs.Close()
+	_ = c2sW.Close()
+
+	// Running async job's jobCtx MUST be canceled on clean EOF.
+	select {
+	case <-jobCanceled:
+	case <-time.After(3 * time.Second):
+		close(allowCleanupFinish)
+		t.Fatal("clean EOF shutdown did not cancel running async job")
+	}
+
+	// Serve MUST wait for cleanup barrier before returning.
+	select {
+	case err := <-serveDone:
+		close(allowCleanupFinish)
+		t.Fatalf("Serve returned before async cleanup barrier finished (cleanupFinished=%v, err=%v)", cleanupFinished.Load(), err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Release cleanup barrier; Serve must return nil (clean EOF, NOT context.Canceled).
+	close(allowCleanupFinish)
+	select {
+	case err := <-serveDone:
+		if !cleanupFinished.Load() {
+			t.Fatal("cleanupFinished is false after Serve returned")
+		}
+		if err != nil {
+			t.Fatalf("expected nil from Serve on clean EOF, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not return after cleanup barrier released")
+	}
+}
+
+func TestAsyncSharedReviewSemAndSafetyCap(t *testing.T) {
+	t.Run("shared_reviewSem_blocks_both_start_and_sync_review", func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+					return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+				case <-ctx.Done():
+					return service.ReviewOutput{}, ctx.Err()
+				}
+			},
+		}
+
+		env := startInMemoryTestServer(t, Config{MaxConcurrentReviews: 1}, fb)
+		ctx := context.Background()
+
+		job := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Fatal("async job did not enter backend")
+		}
+
+		// Second async start fails fast with [busy].
+		resStart, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_start_review",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+		if err != nil || !resStart.IsError || !strings.HasPrefix(firstText(t, resStart), "[busy]") {
+			close(release)
+			t.Fatalf("expected [busy] for second skeptics_start_review, got err=%v res=%+v", err, resStart)
+		}
+
+		// Sync skeptics_review also fails fast with [busy].
+		resSync, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+		if err != nil || !resSync.IsError || !strings.HasPrefix(firstText(t, resSync), "[busy]") {
+			close(release)
+			t.Fatalf("expected [busy] for skeptics_review while async job runs, got err=%v res=%+v", err, resSync)
+		}
+
+		close(release)
+		_, _ = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job.JobID, "wait_seconds": 5},
+		})
+	})
+
+	t.Run("safety_cap_16_under_unlimited_concurrency", func(t *testing.T) {
+		release := make(chan struct{})
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				select {
+				case <-release:
+					return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+				case <-ctx.Done():
+					return service.ReviewOutput{}, ctx.Err()
+				}
+			},
+		}
+
+		env := startInMemoryTestServer(t, Config{MaxConcurrentReviews: 0}, fb)
+		ctx := context.Background()
+
+		for i := 0; i < maxActiveAsyncJobs; i++ {
+			_ = mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+		}
+
+		// 17th concurrent async job must fail fast with [busy].
+		res17, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_start_review",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+		if err != nil || !res17.IsError || !strings.HasPrefix(firstText(t, res17), "[busy]") {
+			close(release)
+			t.Fatalf("expected [busy] on 17th concurrent async job, got err=%v res=%+v", err, res17)
+		}
+
+		close(release)
+	})
+}
+
+func TestAsyncRetentionEvictionByFinishSeqAndTTL(t *testing.T) {
+	t.Run("evicts_oldest_finished_never_running_or_canceling", func(t *testing.T) {
+		blockLong := make(chan struct{})
+		blockRunning := make(chan struct{})
+		blockCanceling := make(chan struct{})
+		cancelingEntered := make(chan struct{})
+
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				switch req.Task {
+				case "long":
+					<-blockLong
+				case "running":
+					<-blockRunning
+				case "canceling":
+					close(cancelingEntered)
+					<-ctx.Done()
+					<-blockCanceling
+					return service.ReviewOutput{}, ctx.Err()
+				}
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+			},
+		}
+
+		env := startInMemoryTestServer(t, Config{}, fb)
+		env.srv.jobs.mu.Lock()
+		env.srv.jobs.cancelWaitTimeout = 20 * time.Millisecond
+		env.srv.jobs.mu.Unlock()
+		ctx := context.Background()
+
+		// Start long-running job first (will finish 33rd).
+		longJob := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar", "task": "long"})
+		// Start a running job and a canceling job that stay active throughout.
+		runningJob := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar", "task": "running"})
+		cancelingJob := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar", "task": "canceling"})
+		<-cancelingEntered
+
+		// Put cancelingJob into "canceling" state.
+		cancelRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_cancel_review",
+			Arguments: map[string]any{"job_id": cancelingJob.JobID},
+		})
+		if err != nil || cancelRes.IsError {
+			close(blockLong)
+			close(blockRunning)
+			close(blockCanceling)
+			t.Fatalf("cancel failed: err=%v res=%+v", err, cancelRes)
+		}
+
+		// Run 32 quick jobs to completion.
+		quickIDs := make([]string, 0, maxFinishedJobs)
+		for i := 0; i < maxFinishedJobs; i++ {
+			q := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar", "task": "quick"})
+			r, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "skeptics_get_review",
+				Arguments: map[string]any{"job_id": q.JobID, "wait_seconds": 5},
+			})
+			if err != nil || r.IsError {
+				close(blockLong)
+				close(blockRunning)
+				close(blockCanceling)
+				t.Fatalf("quick job %d failed: err=%v res=%+v", i, err, r)
+			}
+			quickIDs = append(quickIDs, q.JobID)
+		}
+
+		// Now let longJob finish 33rd -> quickIDs[0] must be evicted, while longJob,
+		// runningJob, and cancelingJob must all still exist!
+		close(blockLong)
+		longRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": longJob.JobID, "wait_seconds": 5},
+		})
+		if err != nil || longRes.IsError {
+			close(blockRunning)
+			close(blockCanceling)
+			t.Fatalf("longJob should NOT be evicted: err=%v res=%+v", err, longRes)
+		}
+
+		// quickIDs[0] (oldest finished) must be evicted.
+		evictedRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": quickIDs[0], "wait_seconds": 0},
+		})
+		if err != nil || !evictedRes.IsError || !strings.Contains(firstText(t, evictedRes), "unknown or expired job_id") {
+			close(blockRunning)
+			close(blockCanceling)
+			t.Fatalf("expected quickIDs[0] to be evicted, got err=%v res=%+v", err, evictedRes)
+		}
+
+		// runningJob and cancelingJob MUST NOT be evicted!
+		for _, activeID := range []string{runningJob.JobID, cancelingJob.JobID} {
+			res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "skeptics_get_review",
+				Arguments: map[string]any{"job_id": activeID, "wait_seconds": 0},
+			})
+			if err != nil || res.IsError {
+				close(blockRunning)
+				close(blockCanceling)
+				t.Fatalf("active job %s was unexpectedly evicted: err=%v res=%+v", activeID, err, res)
+			}
+		}
+
+		close(blockRunning)
+		close(blockCanceling)
+	})
+
+	t.Run("ttl_1h_expiration", func(t *testing.T) {
+		env := startInMemoryTestServer(t, Config{}, &fakeBackend{})
+		ctx := context.Background()
+
+		job := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job.JobID, "wait_seconds": 5},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("job failed: err=%v res=%+v", err, res)
+		}
+
+		// Backdate finishedAt past 1h TTL.
+		env.srv.jobs.mu.Lock()
+		env.srv.jobs.jobs[job.JobID].finishedAt = time.Now().Add(-finishedJobTTL - time.Minute)
+		env.srv.jobs.mu.Unlock()
+
+		expiredRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job.JobID, "wait_seconds": 0},
+		})
+		if err != nil || !expiredRes.IsError || !strings.HasPrefix(firstText(t, expiredRes), "[validation]") {
+			t.Fatalf("expected [validation] for TTL-expired job, got err=%v res=%+v", err, expiredRes)
+		}
+	})
+}
+
+func TestAsyncPanicRecoveryAndRenderFailure(t *testing.T) {
+	var mode atomic.Int32 // 0=panic, 1=provider err, 2=validation err, 3=ok (for renderJSON failure)
+	fb := &fakeBackend{
+		reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+			switch mode.Load() {
+			case 0:
+				panic("boom in review")
+			case 1:
+				return service.ReviewOutput{}, fmt.Errorf("429: %w", provider.ErrRateLimited)
+			case 2:
+				return service.ReviewOutput{}, fmt.Errorf("bad args: %w", secerr.ErrValidation)
+			default:
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+			}
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+
+	// 1. Panic recovery -> [internal] error, server stays alive.
+	mode.Store(0)
+	jPanic := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+	resPanic, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_get_review",
+		Arguments: map[string]any{"job_id": jPanic.JobID, "wait_seconds": 5},
+	})
+	if err != nil {
+		t.Fatalf("server crashed on panic: %v", err)
+	}
+	if !resPanic.IsError || !strings.HasPrefix(firstText(t, resPanic), "[internal]") {
+		t.Fatalf("expected [internal] from panicked job, got: %s", firstText(t, resPanic))
+	}
+
+	// 2. Categorized [provider] error.
+	mode.Store(1)
+	jProv := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+	resProv, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_get_review",
+		Arguments: map[string]any{"job_id": jProv.JobID, "wait_seconds": 5},
+	})
+	if err != nil || !resProv.IsError || !strings.HasPrefix(firstText(t, resProv), "[provider]") {
+		t.Fatalf("expected [provider], got err=%v res=%+v", err, resProv)
+	}
+
+	// 3. Categorized [validation] error.
+	mode.Store(2)
+	jVal := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+	resVal, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_get_review",
+		Arguments: map[string]any{"job_id": jVal.JobID, "wait_seconds": 5},
+	})
+	if err != nil || !resVal.IsError || !strings.HasPrefix(firstText(t, resVal), "[validation]") {
+		t.Fatalf("expected [validation], got err=%v res=%+v", err, resVal)
+	}
+
+	// 4. Injected renderJSON failure -> job marked "failed" (never "completed" with empty JSON).
+	mode.Store(3)
+	env.srv.jobs.renderJSON = func(review.Result) ([]byte, error) {
+		return nil, errors.New("injected json marshal failure")
+	}
+	jJSON := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar", "include_json": true})
+	resJSON, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_get_review",
+		Arguments: map[string]any{"job_id": jJSON.JobID, "wait_seconds": 5},
+	})
+	if err != nil || !resJSON.IsError || !strings.Contains(firstText(t, resJSON), "injected json marshal failure") {
+		t.Fatalf("expected [internal] renderJSON failure, got err=%v res=%+v", err, resJSON)
+	}
+}
+
+func TestAsyncValidationGuards(t *testing.T) {
+	env := startInMemoryTestServer(t, Config{}, &fakeBackend{})
+	ctx := context.Background()
+
+	// Blank/whitespace/unknown job_id and out-of-range wait_seconds return [validation].
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"get_empty_id", "skeptics_get_review", map[string]any{"job_id": ""}},
+		{"get_ws_id", "skeptics_get_review", map[string]any{"job_id": "   "}},
+		{"get_unknown_id", "skeptics_get_review", map[string]any{"job_id": "rev_does_not_exist"}},
+		{"get_wait_neg", "skeptics_get_review", map[string]any{"job_id": "rev_x", "wait_seconds": -1}},
+		{"get_wait_61", "skeptics_get_review", map[string]any{"job_id": "rev_x", "wait_seconds": 61}},
+		{"cancel_empty_id", "skeptics_cancel_review", map[string]any{"job_id": ""}},
+		{"cancel_ws_id", "skeptics_cancel_review", map[string]any{"job_id": " \t "}},
+		{"cancel_unknown_id", "skeptics_cancel_review", map[string]any{"job_id": "rev_missing"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+				Name:      tc.tool,
+				Arguments: tc.args,
+			})
+			if err != nil {
+				t.Fatalf("unexpected protocol error: %v", err)
+			}
+			if !res.IsError || !strings.HasPrefix(firstText(t, res), "[validation]") {
+				t.Fatalf("expected [validation], got: %s", firstText(t, res))
+			}
+		})
+	}
+
+	// Direct NewServer without Server.Run works cleanly without nil-baseCtx panic.
+	t.Run("direct_new_server_without_run", func(t *testing.T) {
+		srv, err := NewServer(Config{}, &fakeBackend{}, io.Discard)
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
+		res, _, err := srv.handleStartReview(context.Background(), nil, reviewInput{Mode: "bar"})
+		if err != nil || res.IsError {
+			t.Fatalf("direct handleStartReview failed: err=%v res=%+v", err, res)
+		}
+		var started startReviewResponse
+		if err := json.Unmarshal([]byte(firstText(t, res)), &started); err != nil {
+			t.Fatal(err)
+		}
+		waitSec := 5
+		getRes, _, err := srv.handleGetReview(context.Background(), nil, getReviewInput{
+			JobID:       started.JobID,
+			WaitSeconds: &waitSec,
+		})
+		if err != nil || getRes.IsError {
+			t.Fatalf("direct handleGetReview failed: err=%v res=%+v", err, getRes)
+		}
+		srv.Wait()
+	})
+}
+
+func TestSaveReviewReport(t *testing.T) {
+	fixedTime := time.Date(2026, 12, 7, 14, 30, 5, 0, time.Local)
+	expectedTS := fixedTime.Local().Format(reportTimestampPattern)
+
+	t.Run("single_file_target_and_collision", func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "my plan (v2).md")
+		if err := os.WriteFile(file, []byte("# Plan\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		p1, err := saveReviewReportAt("", []string{file}, "# Report 1\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt #1 failed: %v", err)
+		}
+		wantDir := filepath.Join(dir, reviewReportsSubdir)
+		if filepath.Dir(p1) != wantDir {
+			t.Fatalf("saved dir = %q, want %q", filepath.Dir(p1), wantDir)
+		}
+		if !strings.HasSuffix(filepath.Base(p1), "-"+expectedTS+".md") {
+			t.Fatalf("unexpected filename %q", filepath.Base(p1))
+		}
+		data1, err := os.ReadFile(p1)
+		if err != nil || string(data1) != "# Report 1\n" {
+			t.Fatalf("unexpected file content: %q, err=%v", string(data1), err)
+		}
+
+		// Same-second collision appends -2 via O_EXCL without overwriting #1.
+		p2, err := saveReviewReportAt("", []string{file}, "# Report 2\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt #2 failed: %v", err)
+		}
+		if !strings.HasSuffix(filepath.Base(p2), "-"+expectedTS+"-2.md") {
+			t.Fatalf("expected -2 collision suffix, got %q", filepath.Base(p2))
+		}
+		data1After, _ := os.ReadFile(p1)
+		if string(data1After) != "# Report 1\n" {
+			t.Fatalf("first report was overwritten!")
+		}
+	})
+
+	t.Run("single_dir_target", func(t *testing.T) {
+		parent := t.TempDir()
+		targetDir := filepath.Join(parent, "mcpserver")
+		if err := os.Mkdir(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p, err := saveReviewReportAt("", []string{targetDir}, "# Dir Report\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt dir failed: %v", err)
+		}
+		want := filepath.Join(targetDir, reviewReportsSubdir, "mcpserver-"+expectedTS+".md")
+		if p != want {
+			t.Fatalf("got %q, want %q", p, want)
+		}
+	})
+
+	t.Run("diff_only_target", func(t *testing.T) {
+		repo := t.TempDir()
+		p, err := saveReviewReportAt(repo, nil, "# Diff Report\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt diff failed: %v", err)
+		}
+		want := filepath.Join(repo, reviewReportsSubdir, "diff-"+expectedTS+".md")
+		if p != want {
+			t.Fatalf("got %q, want %q", p, want)
+		}
+	})
+
+	t.Run("symlinked_subdir_rejected_and_review_still_succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		outside := t.TempDir()
+		target := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(target, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		linkPath := filepath.Join(dir, reviewReportsSubdir)
+		makeDirLink(t, outside, linkPath)
+
+		var stderr bytes.Buffer
+		srv, err := NewServer(Config{SaveReports: true}, &fakeBackend{}, &stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, _, err := srv.handleReview(context.Background(), nil, reviewInput{
+			Targets: []string{target},
+			Mode:    "bar",
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("review should still succeed when auto-save fails: err=%v res=%+v", err, res)
+		}
+		md := firstText(t, res)
+		if !strings.Contains(md, "# Skeptics' Council Review Report") {
+			t.Fatalf("expected Markdown report, got: %s", md)
+		}
+		if strings.Contains(md, "> Saved report:") {
+			t.Fatalf("should not prepend Saved report banner when save failed: %s", md)
+		}
+		if !strings.Contains(stderr.String(), "warning: failed to auto-save review report") {
+			t.Fatalf("expected warning on stderr, got: %q", stderr.String())
+		}
+		// Verify nothing was written into outside directory!
+		entries, err := os.ReadDir(outside)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("symlink escape wrote %d files into outside dir!", len(entries))
+		}
+	})
+
+	t.Run("sync_and_async_save_reports_toggle", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "plan.md")
+		if err := os.WriteFile(target, []byte("# Plan\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// SaveReports: false writes nothing.
+		envOff := startInMemoryTestServer(t, Config{SaveReports: false}, &fakeBackend{})
+		resOff, err := envOff.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"targets": []string{target}, "mode": "bar"},
+		})
+		if err != nil || resOff.IsError {
+			t.Fatalf("SaveReports=false review failed: err=%v res=%+v", err, resOff)
+		}
+		if _, err := os.Stat(filepath.Join(dir, reviewReportsSubdir)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no skeptics-reviews dir when SaveReports=false, stat err=%v", err)
+		}
+
+		// SaveReports: true saves on async review and prepends Saved report line while on-disk file is pure Markdown.
+		envOn := startInMemoryTestServer(t, Config{SaveReports: true}, &fakeBackend{})
+		job := mustStartAsyncReview(t, envOn.clientSession, map[string]any{"targets": []string{target}, "mode": "bar"})
+		resOn, err := envOn.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job.JobID, "wait_seconds": 5},
+		})
+		if err != nil || resOn.IsError {
+			t.Fatalf("SaveReports=true async review failed: err=%v res=%+v", err, resOn)
+		}
+		returnedMD := firstText(t, resOn)
+		if !strings.HasPrefix(returnedMD, "> Saved report: `") {
+			t.Fatalf("expected Saved report banner in returned Markdown, got: %s", returnedMD)
+		}
+		entries, err := os.ReadDir(filepath.Join(dir, reviewReportsSubdir))
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("expected 1 saved report file, got %d (err=%v)", len(entries), err)
+		}
+		diskContent, err := os.ReadFile(filepath.Join(dir, reviewReportsSubdir, entries[0].Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(string(diskContent), "> Saved report:") {
+			t.Fatal("on-disk report file must be pure rendered Markdown without Saved report banner")
+		}
+		if !strings.Contains(string(diskContent), "# Skeptics' Council Review Report") {
+			t.Fatalf("unexpected on-disk content: %s", string(diskContent))
+		}
+	})
+}

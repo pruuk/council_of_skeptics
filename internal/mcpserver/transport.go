@@ -150,11 +150,18 @@ func Serve(ctx context.Context, cfg Config, backend Backend, stdin io.Reader, st
 	return srv.Run(ctx, transport)
 }
 
-// Run executes the MCP server over transport, waits for all active tool
-// handlers to finish cleanup before returning, and normalizes clean EOF to nil.
+// Run executes the MCP server over transport, cancels any running async jobs
+// and waits for all active tool handlers to finish cleanup before returning,
+// and normalizes clean EOF to nil.
 func (s *Server) Run(ctx context.Context, transport mcp.Transport) error {
-	s.setBaseCtx(ctx)
-	runErr := s.mcpServer.Run(ctx, transport)
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	s.setBaseCtx(runCtx)
+	runErr := s.mcpServer.Run(runCtx, transport)
+
+	s.jobs.beginShutdown()
+	runCancel()
 	s.activeHandlers.Wait()
 
 	if ctx.Err() != nil {

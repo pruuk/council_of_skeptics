@@ -30,8 +30,8 @@ func TestMCPFlagValidation(t *testing.T) {
 		if stdout.Len() != 0 {
 			t.Fatalf("expected empty stdout on --help, got %q", stdout.String())
 		}
-		if !strings.Contains(stderr.String(), "max-concurrent-reviews") {
-			t.Fatalf("expected usage on stderr, got %q", stderr.String())
+		if !strings.Contains(stderr.String(), "max-concurrent-reviews") || !strings.Contains(stderr.String(), "save-reports") {
+			t.Fatalf("expected usage on stderr with max-concurrent-reviews and save-reports, got %q", stderr.String())
 		}
 	})
 
@@ -113,6 +113,21 @@ func isolatedSubprocessEnv(t *testing.T) []string {
 	return env
 }
 
+func buildSkepticsTestBinary(ctx context.Context, t *testing.T) string {
+	t.Helper()
+	binName := "skeptics"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "../../cmd/skeptics")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+	return binPath
+}
+
 func TestMCPSubprocessStdioSmoke(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -126,18 +141,9 @@ func TestMCPSubprocessStdioSmoke(t *testing.T) {
 		t.Fatalf("expected target %q to exist: %v", targetPRD, err)
 	}
 
-	binName := "skeptics"
-	if runtime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	binPath := filepath.Join(t.TempDir(), binName)
+	binPath := buildSkepticsTestBinary(ctx, t)
 
-	buildCmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, "../../cmd/skeptics")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build failed: %v\n%s", err, string(out))
-	}
-
-	cmd := exec.Command(binPath, "mcp", "--root", repoRoot)
+	cmd := exec.Command(binPath, "mcp", "--root", repoRoot, "--save-reports=false")
 	cmd.Env = isolatedSubprocessEnv(t)
 
 	client := mcp.NewClient(&mcp.Implementation{
@@ -166,7 +172,19 @@ func TestMCPSubprocessStdioSmoke(t *testing.T) {
 	for _, tool := range listRes.Tools {
 		gotTools[tool.Name] = true
 	}
-	for _, want := range []string{"skeptics_review", "skeptics_estimate", "skeptics_list_charters", "skeptics_probe"} {
+	wantTools := []string{
+		"skeptics_review",
+		"skeptics_start_review",
+		"skeptics_get_review",
+		"skeptics_cancel_review",
+		"skeptics_estimate",
+		"skeptics_list_charters",
+		"skeptics_probe",
+	}
+	if len(listRes.Tools) != len(wantTools) {
+		t.Fatalf("expected %d tools in tools/list, got %d (%v)", len(wantTools), len(listRes.Tools), gotTools)
+	}
+	for _, want := range wantTools {
 		if !gotTools[want] {
 			t.Fatalf("tools/list missing %q (got: %v)", want, gotTools)
 		}
@@ -237,6 +255,9 @@ func TestMCPSubprocessStdioSmoke(t *testing.T) {
 	if !ok || strings.TrimSpace(mdBlock.Text) == "" {
 		t.Fatalf("expected non-empty Markdown TextContent block 0, got %#v", revRes.Content[0])
 	}
+	if strings.HasPrefix(mdBlock.Text, "> Saved report: ") {
+		t.Fatalf("expected no auto-save prefix when --save-reports=false, got %q", mdBlock.Text[:min(80, len(mdBlock.Text))])
+	}
 	jsonBlock, ok := revRes.Content[1].(*mcp.TextContent)
 	if !ok {
 		t.Fatalf("expected TextContent block 1, got %#v", revRes.Content[1])
@@ -249,7 +270,69 @@ func TestMCPSubprocessStdioSmoke(t *testing.T) {
 		t.Fatalf("expected schema_version 1, got %d", jsonReport.SchemaVersion)
 	}
 
-	// 5. skeptics_probe
+	// 5. Async flow: skeptics_start_review -> skeptics_get_review (include_json: true)
+	startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "skeptics_start_review",
+		Arguments: map[string]any{
+			"profile":      "ci",
+			"mode":         "bar",
+			"targets":      []string{targetPRD},
+			"include_json": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("skeptics_start_review RPC failed: %v", err)
+	}
+	if startRes.IsError {
+		t.Fatalf("skeptics_start_review returned tool error: %v", firstTextContent(t, startRes))
+	}
+	var startOut struct {
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(firstTextContent(t, startRes)), &startOut); err != nil {
+		t.Fatalf("unmarshal skeptics_start_review: %v", err)
+	}
+	if startOut.JobID == "" || startOut.Status != "running" {
+		t.Fatalf("unexpected skeptics_start_review output: %+v", startOut)
+	}
+
+	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "skeptics_get_review",
+		Arguments: map[string]any{
+			"job_id":       startOut.JobID,
+			"wait_seconds": 10,
+		},
+	})
+	if err != nil {
+		t.Fatalf("skeptics_get_review RPC failed: %v", err)
+	}
+	if getRes.IsError {
+		t.Fatalf("skeptics_get_review returned tool error: %v", firstTextContent(t, getRes))
+	}
+	if len(getRes.Content) != 2 {
+		t.Fatalf("expected 2 content blocks from skeptics_get_review when include_json=true, got %d", len(getRes.Content))
+	}
+	asyncMDBlock, ok := getRes.Content[0].(*mcp.TextContent)
+	if !ok || strings.TrimSpace(asyncMDBlock.Text) == "" {
+		t.Fatalf("expected non-empty Markdown TextContent block 0 from skeptics_get_review, got %#v", getRes.Content[0])
+	}
+	if strings.HasPrefix(asyncMDBlock.Text, "> Saved report: ") {
+		t.Fatalf("expected no auto-save prefix from skeptics_get_review when --save-reports=false")
+	}
+	asyncJSONBlock, ok := getRes.Content[1].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected TextContent block 1 from skeptics_get_review, got %#v", getRes.Content[1])
+	}
+	var asyncJSONReport report.JSONReport
+	if err := json.Unmarshal([]byte(asyncJSONBlock.Text), &asyncJSONReport); err != nil {
+		t.Fatalf("unmarshal skeptics_get_review JSON block: %v", err)
+	}
+	if asyncJSONReport.SchemaVersion != 1 {
+		t.Fatalf("expected schema_version 1 from skeptics_get_review, got %d", asyncJSONReport.SchemaVersion)
+	}
+
+	// 6. skeptics_probe
 	probeRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "skeptics_probe",
 		Arguments: map[string]any{
@@ -270,7 +353,122 @@ func TestMCPSubprocessStdioSmoke(t *testing.T) {
 		t.Fatalf("unexpected probe output: %+v", probeOut)
 	}
 
-	// 6. Close session cleanly and ensure child exits with code 0 before t.TempDir() cleanup.
+	// 7. Close session cleanly and ensure child exits with code 0 before t.TempDir() cleanup.
+	closed = true
+	if err := session.Close(); err != nil {
+		t.Fatalf("session.Close returned error: %v", err)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatalf("expected child process to have exited on session.Close")
+	}
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("expected child exit code 0, got %d", code)
+	}
+}
+
+func TestMCPSubprocessAutoSaveDefault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	targetFile := filepath.Join(tmpDir, "sample-spec.md")
+	if err := os.WriteFile(targetFile, []byte("# Sample Spec\n\nThis is a sample specification for auto-save testing.\n"), 0o644); err != nil {
+		t.Fatalf("write target file: %v", err)
+	}
+
+	binPath := buildSkepticsTestBinary(ctx, t)
+
+	// Omit --save-reports so the CLI default (true) is exercised.
+	cmd := exec.Command(binPath, "mcp", "--root", tmpDir)
+	cmd.Env = isolatedSubprocessEnv(t)
+
+	client := mcp.NewClient(&mcp.Implementation{
+		Name:    "skeptics-autosave-test",
+		Version: "1.0.0",
+	}, nil)
+
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatalf("connect to skeptics mcp subprocess: %v", err)
+	}
+
+	closed := false
+	defer func() {
+		if !closed {
+			_ = session.Close()
+		}
+	}()
+
+	startRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "skeptics_start_review",
+		Arguments: map[string]any{
+			"profile": "ci",
+			"mode":    "bar",
+			"targets": []string{targetFile},
+		},
+	})
+	if err != nil {
+		t.Fatalf("skeptics_start_review RPC failed: %v", err)
+	}
+	if startRes.IsError {
+		t.Fatalf("skeptics_start_review returned tool error: %v", firstTextContent(t, startRes))
+	}
+	var startOut struct {
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(firstTextContent(t, startRes)), &startOut); err != nil {
+		t.Fatalf("unmarshal skeptics_start_review: %v", err)
+	}
+	if startOut.JobID == "" || startOut.Status != "running" {
+		t.Fatalf("unexpected skeptics_start_review output: %+v", startOut)
+	}
+
+	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "skeptics_get_review",
+		Arguments: map[string]any{
+			"job_id":       startOut.JobID,
+			"wait_seconds": 10,
+		},
+	})
+	if err != nil {
+		t.Fatalf("skeptics_get_review RPC failed: %v", err)
+	}
+	if getRes.IsError {
+		t.Fatalf("skeptics_get_review returned tool error: %v", firstTextContent(t, getRes))
+	}
+	if len(getRes.Content) != 1 {
+		t.Fatalf("expected 1 content block when include_json is false, got %d", len(getRes.Content))
+	}
+
+	returnedMD := firstTextContent(t, getRes)
+	if !strings.HasPrefix(returnedMD, "> Saved report: ") {
+		t.Fatalf("expected returned Markdown to start with '> Saved report: ', got %q", returnedMD[:min(120, len(returnedMD))])
+	}
+
+	matches, err := filepath.Glob(filepath.Join(tmpDir, "skeptics-reviews", "sample-spec-*.md"))
+	if err != nil {
+		t.Fatalf("glob saved reports: %v", err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 auto-saved report under %s/skeptics-reviews/sample-spec-*.md, got %d (%v)", tmpDir, len(matches), matches)
+	}
+
+	diskBytes, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatalf("read saved report %q: %v", matches[0], err)
+	}
+	diskMD := string(diskBytes)
+	if strings.TrimSpace(diskMD) == "" {
+		t.Fatalf("expected non-empty saved report on disk at %q", matches[0])
+	}
+	if strings.HasPrefix(diskMD, "> Saved report:") || strings.Contains(diskMD, "> Saved report:") {
+		t.Fatalf("expected on-disk report to be pure Markdown without '> Saved report:' prefix, got %q", diskMD[:min(120, len(diskMD))])
+	}
+	if !strings.Contains(returnedMD, diskMD) {
+		t.Fatalf("expected returned Markdown to contain the pure on-disk Markdown body")
+	}
+
 	closed = true
 	if err := session.Close(); err != nil {
 		t.Fatalf("session.Close returned error: %v", err)

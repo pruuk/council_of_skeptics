@@ -190,6 +190,9 @@ func TestToolsListSchemaAndForbiddenFields(t *testing.T) {
 
 		expectedTools := map[string]bool{
 			"skeptics_review":        false,
+			"skeptics_start_review":  false,
+			"skeptics_get_review":    false,
+			"skeptics_cancel_review": false,
 			"skeptics_estimate":      false,
 			"skeptics_list_charters": false,
 			"skeptics_probe":         false,
@@ -232,15 +235,29 @@ func TestToolsListSchemaAndForbiddenFields(t *testing.T) {
 
 	// Runtime tools/call passing forbidden unknown fields MUST be rejected.
 	t.Run("runtime_forbidden_fields", func(t *testing.T) {
-		for _, forbidden := range []string{"config", "out", "task_file", "keep_stage"} {
+		for _, toolName := range []string{"skeptics_review", "skeptics_start_review"} {
+			for _, forbidden := range []string{"config", "out", "task_file", "keep_stage"} {
+				res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+					Name: toolName,
+					Arguments: map[string]any{
+						forbidden: "injected",
+					},
+				})
+				if err == nil && (res == nil || !res.IsError) {
+					t.Fatalf("%s: expected runtime rejection for forbidden field %q, got success: %+v", toolName, forbidden, res)
+				}
+			}
+		}
+		for _, toolName := range []string{"skeptics_get_review", "skeptics_cancel_review"} {
 			res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
-				Name: "skeptics_review",
+				Name: toolName,
 				Arguments: map[string]any{
-					forbidden: "injected",
+					"job_id":        "rev_abc",
+					"unknown_field": "injected",
 				},
 			})
 			if err == nil && (res == nil || !res.IsError) {
-				t.Fatalf("expected runtime rejection for forbidden field %q, got success: %+v", forbidden, res)
+				t.Fatalf("%s: expected runtime rejection for unknown field, got success: %+v", toolName, res)
 			}
 		}
 	})
