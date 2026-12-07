@@ -15,8 +15,9 @@ coverage.out
 cover.html
 *.prof
 
-# Local status handoff
+# Local status handoff & scratch smoke logs
 Status.md
+docs/smoke_tests/
 
 # Local environment and secret files
 .env
