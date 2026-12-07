@@ -1,4 +1,4 @@
-package cli
+package service
 
 import (
 	"bytes"
@@ -10,13 +10,13 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/review"
 )
 
-// defaultReviewMockConfig returns a stateless, concurrency-safe MockConfig for
+// DefaultReviewMockConfig returns a stateless, concurrency-safe MockConfig for
 // `--profile ci` / `--provider mock` review runs. It scales cleanly for any
 // N = len(selectedCharters()) >= 1 by matching req.JSONSchema bytes against
 // Stage2Schema, Stage3Schema, and Stage4Schema. selectedCharters is invoked
 // strictly at response time so callers can construct the provider upfront
 // before dynamic Estimator panel selection completes.
-func defaultReviewMockConfig(selectedCharters func() []string) *provider.MockConfig {
+func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockConfig {
 	stage2Schema := review.Stage2Schema()
 	stage3Schema := review.Stage3Schema()
 	stage4Schema := review.Stage4Schema()

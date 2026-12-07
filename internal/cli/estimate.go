@@ -9,49 +9,18 @@ import (
 	"io"
 	"strings"
 
-	"github.com/pruuk/council_of_skeptics/internal/estimator"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
 )
 
 // EstimateMetricsJSON is the JSON representation of Estimator scope metrics.
-type EstimateMetricsJSON struct {
-	TargetFiles int   `json:"target_files"`
-	DiffFiles   int   `json:"diff_files"`
-	TotalFiles  int   `json:"total_files"`
-	TotalBytes  int64 `json:"total_bytes"`
-	HasRules    bool  `json:"has_rules"`
-	HasDiff     bool  `json:"has_diff"`
-	ScanBytes   int64 `json:"scan_bytes"`
-}
+type EstimateMetricsJSON = service.EstimateMetricsJSON
 
 // EstimateSelectionJSON is the JSON representation of a selected or skipped charter.
-type EstimateSelectionJSON struct {
-	CharterID      string   `json:"charter_id"`
-	Group          string   `json:"group"`
-	Source         string   `json:"source"`
-	Reason         string   `json:"reason"`
-	MatchedSignals []string `json:"matched_signals"`
-	Provider       string   `json:"provider,omitempty"`
-	Model          string   `json:"model,omitempty"`
-	Access         string   `json:"access,omitempty"`
-}
+type EstimateSelectionJSON = service.EstimateSelectionJSON
 
 // EstimateJSON is the structured JSON output contract for `skeptics estimate --json`.
-type EstimateJSON struct {
-	Mode               string                  `json:"mode"`
-	RecommendedMode    string                  `json:"recommended_mode"`
-	TargetKind         string                  `json:"target_kind"`
-	ResolvedAccess     string                  `json:"resolved_access"`
-	Provider           string                  `json:"provider"`
-	ScopeTier          string                  `json:"scope_tier"`
-	MaxReviewers       int                     `json:"max_reviewers"`
-	Metrics            EstimateMetricsJSON     `json:"metrics"`
-	MatchedSignals     []string                `json:"matched_signals"`
-	LoadedRepoCharters []string                `json:"loaded_repo_charters"`
-	Selected           []EstimateSelectionJSON `json:"selected"`
-	Skipped            []EstimateSelectionJSON `json:"skipped"`
-	Adjudicator        *EstimateSelectionJSON  `json:"adjudicator,omitempty"`
-}
+type EstimateJSON = service.EstimateJSON
 
 func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("estimate", flag.ContinueOnError)
@@ -87,32 +56,35 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 	if err := pf.validate(fs); err != nil {
 		return err
 	}
-	maxReviewersSet, accessPolicy, err := plf.validate(fs)
+	accessPolicy, err := plf.validate(fs)
 	if err != nil {
 		return err
 	}
 
-	panel, err := prepareReviewPanel(ctx, r, reviewPanelOptions{
-		configPath:      configPath,
-		sf:              sf,
-		pf:              pf,
-		charters:        []string(plf.charters),
-		maxReviewers:    plf.maxReviewers,
-		maxReviewersSet: maxReviewersSet,
-		accessPolicy:    accessPolicy,
-	})
+	payload, err := r.service().Estimate(ctx, service.EstimateRequest{
+		ConfigPath:     configPath,
+		Mode:           sf.mode,
+		RepoRoot:       sf.repoRoot,
+		Targets:        []string(sf.targets),
+		DiffSpec:       sf.diffSpec,
+		Rules:          []string(sf.rules),
+		Task:           sf.task,
+		TaskFile:       sf.taskFile,
+		MaxInlineBytes: sf.maxInlineBytes,
+		KeepStage:      sf.keepStage,
+		Profile:        pf.profile,
+		Provider:       pf.provider,
+		Model:          pf.model,
+		Timeout:        pf.timeout,
+		MaxRetries:     pf.maxRetriesOverride(),
+		Charters:       []string(plf.charters),
+		MaxReviewers:   plf.maxReviewersOverride(),
+		AccessPolicy:   accessPolicy,
+	}, stderr)
 	if err != nil {
 		return err
 	}
-	defer panel.cleanup(stderr)
 
-	if sf.keepStage {
-		fmt.Fprintf(stderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
-	}
-
-	resolvedAccess := panel.resolvedAccessSummary()
-
-	payload := buildEstimateJSON(panel, resolvedAccess)
 	if jsonOut {
 		b, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
@@ -127,75 +99,6 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 
 	writeEstimateText(stdout, payload)
 	return nil
-}
-
-func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) EstimateJSON {
-	est := panel.estimate
-	toSelections := func(in []estimator.Selection, withRoleMeta bool) []EstimateSelectionJSON {
-		out := make([]EstimateSelectionJSON, len(in))
-		for i, s := range in {
-			sigs := append([]string(nil), s.MatchedSignals...)
-			if sigs == nil {
-				sigs = []string{}
-			}
-			item := EstimateSelectionJSON{
-				CharterID:      s.CharterID,
-				Group:          string(s.Group),
-				Source:         string(s.Source),
-				Reason:         s.Reason,
-				MatchedSignals: sigs,
-			}
-			if withRoleMeta {
-				item.Provider, item.Model, item.Access = panel.resolveRoleInfo(s.CharterID)
-			}
-			out[i] = item
-		}
-		return out
-	}
-
-	matched := append([]string(nil), est.MatchedSignals...)
-	if matched == nil {
-		matched = []string{}
-	}
-	repoCharters := append([]string(nil), panel.repoCharterIDs...)
-	if repoCharters == nil {
-		repoCharters = []string{}
-	}
-	adjProv, adjModel, adjAccess := panel.resolveRoleInfo(adjudicatorRoleID)
-	adjudicator := &EstimateSelectionJSON{
-		CharterID:      adjudicatorRoleID,
-		Group:          adjudicatorRoleID,
-		Source:         "builtin",
-		Reason:         "Stage 4 adjudication and coverage audit",
-		MatchedSignals: []string{},
-		Provider:       adjProv,
-		Model:          adjModel,
-		Access:         adjAccess,
-	}
-
-	return EstimateJSON{
-		Mode:            string(est.EffectiveMode),
-		RecommendedMode: string(est.RecommendedMode),
-		TargetKind:      string(est.TargetKind),
-		ResolvedAccess:  resolvedAccess,
-		Provider:        panel.aggregateProviderSummary(),
-		ScopeTier:       string(est.ScopeTier),
-		MaxReviewers:    est.MaxReviewers,
-		Metrics: EstimateMetricsJSON{
-			TargetFiles: est.Metrics.TargetFiles,
-			DiffFiles:   est.Metrics.DiffFiles,
-			TotalFiles:  est.Metrics.TotalFiles,
-			TotalBytes:  est.Metrics.TotalBytes,
-			HasRules:    est.Metrics.HasRules,
-			HasDiff:     est.Metrics.HasDiff,
-			ScanBytes:   est.Metrics.ScanBytes,
-		},
-		MatchedSignals:     matched,
-		LoadedRepoCharters: repoCharters,
-		Selected:           toSelections(est.Selected, true),
-		Skipped:            toSelections(est.Skipped, false),
-		Adjudicator:        adjudicator,
-	}
 }
 
 func formatRoleMeta(prov, model, access string) string {

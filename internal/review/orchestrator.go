@@ -229,6 +229,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Stage 2: Parallel Independent Investigation.
+	emitProgress(req.OnProgress, "stage2", fmt.Sprintf("Running Stage 2 independent investigation (%d reviewers)", len(req.Charters)))
 	stage2Results, stage2Flagged, observedModels, err := runStage2(ctx, req, diag, roleConfigs, maxRepairRetries)
 	if err != nil {
 		return Result{}, err
@@ -284,6 +285,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			Note:   reason,
 		})
 	} else {
+		emitProgress(req.OnProgress, "stage3", fmt.Sprintf("Running Stage 3 anonymized challenge round (%d findings, %d reviewers)", len(indexedFindings), len(validStage2Charters)))
 		challenges, stage3Flagged, stage3Models, err := runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		if err != nil {
 			return Result{}, err
@@ -298,6 +300,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Stage 4: Single-Pass Adjudication & Coverage Audit.
+	emitProgress(req.OnProgress, "stage4", "Running Stage 4 adjudication and coverage audit")
 	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, validFindingIDs, stage3Challenges, flagged, warnings, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 	if err != nil {
 		return Result{}, err
@@ -327,6 +330,12 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		Flagged:       flagged,
 	}
 	return NormalizeResult(res), nil
+}
+
+func emitProgress(fn func(stage, message string), stage, message string) {
+	if fn != nil {
+		fn(stage, message)
+	}
 }
 
 func validateRequest(req Request) error {

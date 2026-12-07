@@ -14,6 +14,7 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/report"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
 )
 
 func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -56,7 +57,7 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 	if err := pf.validate(fs); err != nil {
 		return err
 	}
-	maxReviewersSet, accessPolicy, err := plf.validate(fs)
+	accessPolicy, err := plf.validate(fs)
 	if err != nil {
 		return err
 	}
@@ -115,47 +116,38 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		return fmt.Errorf("%w: --out and --json-out must not resolve to the same path (%q)", secerr.ErrValidation, outPath)
 	}
 
-	syncStderr := newSyncWriter(stderr)
+	var maxConcOverride *int
+	if maxConcurrencySet {
+		v := maxConcurrency
+		maxConcOverride = &v
+	}
 
-	panel, err := prepareReviewPanel(ctx, r, reviewPanelOptions{
-		configPath:      configPath,
-		sf:              sf,
-		pf:              pf,
-		charters:        []string(plf.charters),
-		maxReviewers:    plf.maxReviewers,
-		maxReviewersSet: maxReviewersSet,
-		maxConcurrency:  maxConcurrency,
-		accessPolicy:    accessPolicy,
-		stderr:          syncStderr,
-	})
+	out, err := r.service().Review(ctx, service.ReviewRequest{
+		ConfigPath:     configPath,
+		Mode:           sf.mode,
+		RepoRoot:       sf.repoRoot,
+		Targets:        []string(sf.targets),
+		DiffSpec:       sf.diffSpec,
+		Rules:          []string(sf.rules),
+		Task:           sf.task,
+		TaskFile:       sf.taskFile,
+		MaxInlineBytes: sf.maxInlineBytes,
+		KeepStage:      sf.keepStage,
+		Profile:        pf.profile,
+		Provider:       pf.provider,
+		Model:          pf.model,
+		Timeout:        pf.timeout,
+		MaxRetries:     pf.maxRetriesOverride(),
+		Charters:       []string(plf.charters),
+		MaxReviewers:   plf.maxReviewersOverride(),
+		MaxConcurrency: maxConcOverride,
+		AccessPolicy:   accessPolicy,
+	}, stderr)
 	if err != nil {
 		return err
 	}
-	defer panel.cleanup(syncStderr)
 
-	if sf.keepStage {
-		fmt.Fprintf(syncStderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
-	}
-
-	maxRepairRetries := panel.loaded.cfg.MaxRepairRetries
-	res, err := review.Run(ctx, review.Request{
-		Mode:             panel.loaded.effectiveMode,
-		AccessPolicy:     panel.accessPolicy,
-		TargetSummary:    buildTargetSummary(sf.targets, sf.diffSpec),
-		Workspace:        panel.ws,
-		Provider:         panel.prov,
-		Model:            panel.provCfg.Model,
-		Timeout:          panel.provCfg.Timeout,
-		RoleProviders:    panel.roleProviders,
-		Charters:         panel.selectedCharters,
-		Estimate:         toEstimateSummary(panel),
-		MaxConcurrency:   panel.maxConcurrency,
-		MaxRepairRetries: &maxRepairRetries,
-		Stderr:           syncStderr,
-	})
-	if err != nil {
-		return err
-	}
+	res := out.Result
 
 	// Write --json-out BEFORE --out / stdout so a JSON I/O failure leaves zero
 	// partial output on stdout and exits 1 (never 4).
@@ -236,15 +228,4 @@ func validateOutputPath(flagName, rawPath string) (string, error) {
 		canonical = strings.ToLower(canonical)
 	}
 	return canonical, nil
-}
-
-func buildTargetSummary(targets []string, diffSpec string) string {
-	var parts []string
-	if strings.TrimSpace(diffSpec) != "" {
-		parts = append(parts, "diff:"+strings.TrimSpace(diffSpec))
-	}
-	for _, t := range targets {
-		parts = append(parts, t)
-	}
-	return strings.Join(parts, ", ")
 }

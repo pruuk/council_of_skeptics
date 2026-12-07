@@ -1,5 +1,5 @@
 // Package cli implements the Council of Skeptics command-line subcommands
-// (review, estimate, stage, probe, version), flag parsing, and output formatting.
+// (review, estimate, stage, probe, mcp, version), flag parsing, and output formatting.
 package cli
 
 import (
@@ -13,6 +13,7 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/config"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
 )
 
 // Version is the CLI version string, overridable at build time via -ldflags.
@@ -20,11 +21,14 @@ var Version = "0.1.0-dev"
 
 // Runner executes CLI subcommands with injectable dependencies for testing.
 type Runner struct {
+	// Stdin is the input stream for stdio subcommands. Defaults to os.Stdin when nil.
+	Stdin io.Reader
 	// ProviderFactory constructs a Provider from ProviderConfig. Defaults to provider.New.
 	ProviderFactory func(cfg provider.ProviderConfig) (provider.Provider, error)
 	// LoadOptionsHook allows tests to customize config.LoadOptions (e.g. DisableUserConfig, Getenv).
 	LoadOptionsHook func(opts *config.LoadOptions)
 	// OnWorkspace is an optional observer invoked with a staged workspace directory before Close().
+	// Implementations MUST be concurrency-safe when used under concurrent MCP calls.
 	OnWorkspace func(dir string)
 }
 
@@ -40,7 +44,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	return DefaultRunner().Run(ctx, args, stdout, stderr)
 }
 
-// Run dispatches the top-level subcommand (review, estimate, stage, probe, version).
+// Run dispatches the top-level subcommand (review, estimate, stage, probe, mcp, version).
 func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if r == nil {
 		r = DefaultRunner()
@@ -57,7 +61,7 @@ func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Write
 
 	if len(args) == 0 {
 		printRootUsage(stderr)
-		return fmt.Errorf("%w: missing subcommand (expected: review, estimate, stage, probe, version)", secerr.ErrValidation)
+		return fmt.Errorf("%w: missing subcommand (expected: review, estimate, stage, probe, mcp, version)", secerr.ErrValidation)
 	}
 
 	switch args[0] {
@@ -72,11 +76,13 @@ func (r *Runner) Run(ctx context.Context, args []string, stdout, stderr io.Write
 		return r.runStage(ctx, args[1:], stdout, stderr)
 	case "probe":
 		return r.runProbe(ctx, args[1:], stdout, stderr)
+	case "mcp":
+		return r.runMCP(ctx, args[1:], stdout, stderr)
 	case "version":
 		return r.runVersion(args[1:], stdout, stderr)
 	default:
 		printRootUsage(stderr)
-		return fmt.Errorf("%w: unknown subcommand %q (expected: review, estimate, stage, probe, version)", secerr.ErrValidation, args[0])
+		return fmt.Errorf("%w: unknown subcommand %q (expected: review, estimate, stage, probe, mcp, version)", secerr.ErrValidation, args[0])
 	}
 }
 
@@ -116,6 +122,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  estimate  Preview Estimator mode, access policy, and reviewer panel without LLM calls")
 	fmt.Fprintln(w, "  stage     Stage an isolated, read-only evidence workspace (BAR or CAR)")
 	fmt.Fprintln(w, "  probe     Verify provider connectivity, isolation flags, and structured JSON output")
+	fmt.Fprintln(w, "  mcp       Run a local Model Context Protocol (MCP) server over stdio")
 	fmt.Fprintln(w, "  version   Print CLI version")
 }
 
@@ -134,9 +141,10 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func (r *Runner) buildLoadOptions(opts config.LoadOptions) config.LoadOptions {
-	if r.LoadOptionsHook != nil {
-		r.LoadOptionsHook(&opts)
+func (r *Runner) service() *service.Service {
+	return &service.Service{
+		ProviderFactory: r.ProviderFactory,
+		LoadOptionsHook: r.LoadOptionsHook,
+		OnWorkspace:     r.OnWorkspace,
 	}
-	return opts
 }

@@ -71,11 +71,8 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 	}
 	var canonRepoRoot string
 	if req.Mode == ModeCAR {
-		absRepo, err := filepath.Abs(repoRoot)
-		if err != nil {
-			return nil, fmt.Errorf("%w: resolve repo root %q: %v", secerr.ErrValidation, repoRoot, err)
-		}
-		canonRepoRoot, err = filepath.EvalSymlinks(absRepo)
+		var err error
+		canonRepoRoot, err = CanonicalizePath(repoRoot)
 		if err != nil {
 			return nil, fmt.Errorf("%w: canonicalize repo root %q: %v", secerr.ErrValidation, repoRoot, err)
 		}
@@ -258,11 +255,7 @@ func (s *stager) stageTargets(ctx context.Context, targets []string) error {
 }
 
 func (s *stager) stageTargetDir(ctx context.Context, index int, targetPath string) error {
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return fmt.Errorf("%w: resolve target dir %q: %v", secerr.ErrValidation, targetPath, err)
-	}
-	canonTarget, err := filepath.EvalSymlinks(absTarget)
+	canonTarget, err := CanonicalizePath(targetPath)
 	if err != nil {
 		return fmt.Errorf("%w: canonicalize target dir %q: %v", secerr.ErrValidation, targetPath, err)
 	}
@@ -737,18 +730,9 @@ func isSymlinkOrReparse(m fs.FileMode) bool {
 }
 
 // checkSymlinkOrJunctionContained verifies that a symlink or Windows NTFS
-// junction resolves inside canonRoot. Checking os.Readlink explicitly is
-// required on Go 1.23+ Windows because filepath.EvalSymlinks does not always
-// dereference a trailing NTFS mount point/junction without os.Readlink.
+// junction resolves inside canonRoot via CheckContainedPath (which delegates
+// to platform-aware CanonicalizePath).
 func checkSymlinkOrJunctionContained(canonRoot, entryPath string) (string, error) {
-	if linkTarget, err := os.Readlink(entryPath); err == nil {
-		if !filepath.IsAbs(linkTarget) {
-			linkTarget = filepath.Join(filepath.Dir(entryPath), linkTarget)
-		}
-		if _, err := CheckContainedPath(canonRoot, linkTarget); err != nil {
-			return "", err
-		}
-	}
 	return CheckContainedPath(canonRoot, entryPath)
 }
 

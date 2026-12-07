@@ -8,8 +8,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
 )
 
 func (r *Runner) runStage(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -38,34 +38,31 @@ func (r *Runner) runStage(ctx context.Context, args []string, stdout, stderr io.
 		return err
 	}
 
-	loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
-		policy:         policyCAROnly,
-		modeFallback:   fallbackCAR,
-		configPath:     configPath,
-		repoRoot:       sf.repoRoot,
-		modeFlag:       sf.mode,
-		maxInlineBytes: sf.maxInlineBytes,
-		rules:          []string(sf.rules),
-	})
+	out, err := r.service().Stage(ctx, service.StageRequest{
+		ConfigPath:     configPath,
+		Mode:           sf.mode,
+		RepoRoot:       sf.repoRoot,
+		Targets:        []string(sf.targets),
+		DiffSpec:       sf.diffSpec,
+		Rules:          []string(sf.rules),
+		Task:           sf.task,
+		TaskFile:       sf.taskFile,
+		MaxInlineBytes: sf.maxInlineBytes,
+		KeepStage:      sf.keepStage,
+	}, stderr)
 	if err != nil {
 		return err
 	}
 
-	ws, cleanup, err := sf.stageWorkspace(ctx, r, loaded)
-	if err != nil {
-		return err
-	}
-	defer cleanup(stderr)
-
-	writeStageManifest(stdout, ws, sf.keepStage)
+	writeStageManifest(stdout, out, sf.keepStage)
 	return nil
 }
 
-func writeStageManifest(w io.Writer, ws *evidence.StagedWorkspace, keepStage bool) {
-	m := ws.Manifest
+func writeStageManifest(w io.Writer, out service.StageOutput, keepStage bool) {
+	m := out.Manifest
 	fmt.Fprintf(w, "Mode: %s\n", m.Mode)
 	if keepStage {
-		fmt.Fprintf(w, "Workspace: %s\n", ws.Dir)
+		fmt.Fprintf(w, "Workspace: %s\n", out.WorkspaceDir)
 	}
 	fmt.Fprintf(w, "Total bytes: %d\n", m.TotalBytes)
 	fmt.Fprintf(w, "Staged files (%d):\n", len(m.StagedFiles))

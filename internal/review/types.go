@@ -342,6 +342,10 @@ type Request struct {
 	MaxConcurrency   int  // 0 = all selected charters
 	MaxRepairRetries *int // nil defaults to 1; valid range [0, 3]
 	Stderr           io.Writer
+	// OnProgress is an optional callback invoked synchronously from Run's
+	// orchestrator goroutine at stage transitions ("stage2", "stage3" when not
+	// skipped, and "stage4").
+	OnProgress func(stage, message string)
 }
 
 // Result is the canonical normalized output of a completed review run.

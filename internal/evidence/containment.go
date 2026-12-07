@@ -6,38 +6,52 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
-// CheckContainedPath canonicalizes canonicalRoot and candidatePath via
-// filepath.EvalSymlinks and verifies via filepath.Rel (never strings.HasPrefix)
-// that candidatePath stays inside canonicalRoot.
-func CheckContainedPath(canonicalRoot, candidatePath string) (string, error) {
-	absRoot, err := filepath.Abs(canonicalRoot)
-	if err != nil {
-		return "", fmt.Errorf("%w: resolve root %q: %v", secerr.ErrIsolation, canonicalRoot, err)
+// IsLexicallyContained checks whether candAbs is equal to or nested beneath
+// baseAbs using pure lexical filepath.Rel without touching the filesystem.
+// Both paths must be absolute. On Windows, both cleaned paths are case-folded
+// before comparison so differing drive/directory casing does not false-reject.
+func IsLexicallyContained(baseAbs, candAbs string) bool {
+	if baseAbs == "" || candAbs == "" {
+		return false
 	}
-	canonRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		return "", fmt.Errorf("%w: canonicalize root %q: %v", secerr.ErrIsolation, canonicalRoot, err)
+	base := filepath.Clean(baseAbs)
+	cand := filepath.Clean(candAbs)
+	if !filepath.IsAbs(base) || !filepath.IsAbs(cand) {
+		return false
 	}
-
-	absCand, err := filepath.Abs(candidatePath)
-	if err != nil {
-		return "", fmt.Errorf("%w: resolve path %q: %v", secerr.ErrIsolation, candidatePath, err)
+	if runtime.GOOS == "windows" {
+		base = strings.ToLower(base)
+		cand = strings.ToLower(cand)
 	}
-	canonCand, err := filepath.EvalSymlinks(absCand)
+	rel, err := filepath.Rel(base, cand)
 	if err != nil {
-		return "", fmt.Errorf("%w: canonicalize path %q: %v", secerr.ErrIsolation, candidatePath, err)
-	}
-
-	rel, err := filepath.Rel(canonRoot, canonCand)
-	if err != nil {
-		return "", fmt.Errorf("%w: path %q is outside root %q: %v", secerr.ErrIsolation, candidatePath, canonicalRoot, err)
+		return false
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+// CheckContainedPath canonicalizes canonicalRoot and candidatePath via
+// CanonicalizePath and verifies via IsLexicallyContained (never
+// strings.HasPrefix) that candidatePath stays inside canonicalRoot.
+func CheckContainedPath(canonicalRoot, candidatePath string) (string, error) {
+	canonRoot, err := CanonicalizePath(canonicalRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve root %q: %w", canonicalRoot, err)
+	}
+	canonCand, err := CanonicalizePath(candidatePath)
+	if err != nil {
+		return "", fmt.Errorf("resolve path %q: %w", candidatePath, err)
+	}
+	if !IsLexicallyContained(canonRoot, canonCand) {
 		return "", fmt.Errorf("%w: path %q escapes root %q", secerr.ErrIsolation, candidatePath, canonicalRoot)
 	}
 	return canonCand, nil

@@ -15,6 +15,7 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/config"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
 )
 
 func newTestRunner(t *testing.T) *Runner {
@@ -316,7 +317,7 @@ func TestProbeMockBARAndCAR(t *testing.T) {
 				SupportsReadOnlyTools: false,
 				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
 					gotReq = req
-					tok, ok := extractProbeToken(req.UserPrompt)
+					tok, ok := service.ExtractProbeToken(req.UserPrompt)
 					if !ok {
 						return "", fmt.Errorf("expected PROBE_TOKEN in inline user prompt")
 					}
@@ -362,7 +363,7 @@ func TestProbeMockBARAndCAR(t *testing.T) {
 					if err != nil {
 						return "", fmt.Errorf("read staged probe_token.txt: %w", err)
 					}
-					tok, ok := extractProbeToken(string(data))
+					tok, ok := service.ExtractProbeToken(string(data))
 					if !ok {
 						return "", fmt.Errorf("PROBE_TOKEN not found in %q", string(data))
 					}

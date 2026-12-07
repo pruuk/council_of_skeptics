@@ -1,0 +1,1006 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/pruuk/council_of_skeptics/internal/config"
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/report"
+	"github.com/pruuk/council_of_skeptics/internal/review"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
+)
+
+func isolatedService() *service.Service {
+	return &service.Service{
+		LoadOptionsHook: func(opts *config.LoadOptions) {
+			opts.DisableUserConfig = true
+			opts.Getenv = func(string) string { return "" }
+		},
+	}
+}
+
+type testClientEnv struct {
+	srv           *Server
+	clientSession *mcp.ClientSession
+	serverErrCh   chan error
+	progressMu    sync.Mutex
+	progressEvs   []*mcp.ProgressNotificationParams
+}
+
+func startInMemoryTestServer(t *testing.T, cfg Config, backend Backend) *testClientEnv {
+	t.Helper()
+	srv, err := NewServer(cfg, backend, io.Discard)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	env := &testClientEnv{
+		srv:         srv,
+		serverErrCh: make(chan error, 1),
+	}
+
+	go func() {
+		env.serverErrCh <- srv.Run(ctx, serverTransport)
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			env.progressMu.Lock()
+			env.progressEvs = append(env.progressEvs, req.Params)
+			env.progressMu.Unlock()
+		},
+	})
+
+	cs, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		cancel()
+		t.Fatalf("client.Connect failed: %v", err)
+	}
+	env.clientSession = cs
+
+	t.Cleanup(func() {
+		_ = cs.Close()
+		cancel()
+		select {
+		case <-env.serverErrCh:
+		case <-time.After(5 * time.Second):
+			t.Errorf("server did not shut down within 5s")
+		}
+	})
+	return env
+}
+
+func (e *testClientEnv) getProgress() []*mcp.ProgressNotificationParams {
+	e.progressMu.Lock()
+	defer e.progressMu.Unlock()
+	out := make([]*mcp.ProgressNotificationParams, len(e.progressEvs))
+	copy(out, e.progressEvs)
+	return out
+}
+
+func firstText(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) == 0 {
+		t.Fatal("expected at least 1 content block, got 0")
+	}
+	tc, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected *mcp.TextContent, got %T", res.Content[0])
+	}
+	return tc.Text
+}
+
+type fakeBackend struct {
+	validateErr  error
+	modeFn       func(service.ModeCheckRequest) (evidence.Mode, error)
+	reviewFn     func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error)
+	estimateFn   func(context.Context, service.EstimateRequest, io.Writer) (service.EstimateJSON, error)
+	probeFn      func(context.Context, service.ProbeRequest, io.Writer) (service.ProbeResult, error)
+	listFn       func(service.ListChartersRequest) (service.ListChartersResult, error)
+	reviewCalls  atomic.Int32
+	estimateCalls atomic.Int32
+}
+
+func (f *fakeBackend) ValidateTrustedConfig(string) error { return f.validateErr }
+func (f *fakeBackend) ResolveEffectiveMode(req service.ModeCheckRequest) (evidence.Mode, error) {
+	if f.modeFn != nil {
+		return f.modeFn(req)
+	}
+	return evidence.ModeBAR, nil
+}
+func (f *fakeBackend) Review(ctx context.Context, req service.ReviewRequest, stderr io.Writer) (service.ReviewOutput, error) {
+	f.reviewCalls.Add(1)
+	if f.reviewFn != nil {
+		return f.reviewFn(ctx, req, stderr)
+	}
+	return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+}
+func (f *fakeBackend) Estimate(ctx context.Context, req service.EstimateRequest, stderr io.Writer) (service.EstimateJSON, error) {
+	f.estimateCalls.Add(1)
+	if f.estimateFn != nil {
+		return f.estimateFn(ctx, req, stderr)
+	}
+	return service.EstimateJSON{Mode: "bar", Provider: "mock"}, nil
+}
+func (f *fakeBackend) Probe(ctx context.Context, req service.ProbeRequest, stderr io.Writer) (service.ProbeResult, error) {
+	if f.probeFn != nil {
+		return f.probeFn(ctx, req, stderr)
+	}
+	return service.ProbeResult{Status: "ok", Mode: "bar", Provider: "mock", Delivery: "none"}, nil
+}
+func (f *fakeBackend) ListCharters(req service.ListChartersRequest) (service.ListChartersResult, error) {
+	if f.listFn != nil {
+		return f.listFn(req)
+	}
+	return service.ListChartersResult{Charters: []service.CharterSummary{}}, nil
+}
+
+func TestStartupValidation(t *testing.T) {
+	svc := isolatedService()
+
+	// Invalid --config (missing file).
+	missingCfg := filepath.Join(t.TempDir(), "missing.yaml")
+	if _, err := NewServer(Config{ConfigPath: missingCfg}, svc, io.Discard); err == nil {
+		t.Fatal("expected error for missing --config")
+	}
+
+	// Bad --root (non-existent dir).
+	if _, err := NewServer(Config{Roots: []string{filepath.Join(t.TempDir(), "nope")}}, svc, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("expected ErrValidation for missing --root, got: %v", err)
+	}
+
+	// Negative --max-concurrent-reviews.
+	if _, err := NewServer(Config{MaxConcurrentReviews: -1}, svc, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("expected ErrValidation for negative MaxConcurrentReviews, got: %v", err)
+	}
+
+	// Nil backend.
+	if _, err := NewServer(Config{}, nil, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("expected ErrValidation for nil backend, got: %v", err)
+	}
+}
+
+func TestToolsListSchemaAndForbiddenFields(t *testing.T) {
+	env := startInMemoryTestServer(t, Config{}, &fakeBackend{})
+	ctx := context.Background()
+
+	t.Run("schema_inspection", func(t *testing.T) {
+		listRes, err := env.clientSession.ListTools(ctx, nil)
+		if err != nil {
+			t.Fatalf("ListTools failed: %v", err)
+		}
+
+		expectedTools := map[string]bool{
+			"skeptics_review":        false,
+			"skeptics_estimate":      false,
+			"skeptics_list_charters": false,
+			"skeptics_probe":         false,
+		}
+		forbiddenProps := []string{"config", "task_file", "max_inline_bytes", "out", "json_out", "keep_stage", "fail_on"}
+
+		for _, tool := range listRes.Tools {
+			if _, ok := expectedTools[tool.Name]; !ok {
+				t.Fatalf("unexpected tool %q", tool.Name)
+			}
+			expectedTools[tool.Name] = true
+
+			schemaMap, ok := tool.InputSchema.(map[string]any)
+			if !ok {
+				t.Fatalf("tool %q InputSchema is %T, want map[string]any", tool.Name, tool.InputSchema)
+			}
+			if addProps, ok := schemaMap["additionalProperties"].(bool); !ok || addProps {
+				t.Fatalf("tool %q InputSchema missing additionalProperties: false (got %#v)", tool.Name, schemaMap["additionalProperties"])
+			}
+			props, _ := schemaMap["properties"].(map[string]any)
+			for _, forbidden := range forbiddenProps {
+				if _, exists := props[forbidden]; exists {
+					t.Fatalf("tool %q exposes forbidden property %q", tool.Name, forbidden)
+				}
+			}
+			if tool.Name == "skeptics_list_charters" {
+				modeProp, _ := props["mode"].(map[string]any)
+				desc, _ := modeProp["description"].(string)
+				if !strings.Contains(desc, "bar") || !strings.Contains(desc, "car") {
+					t.Fatalf("skeptics_list_charters mode description should explicitly state bar/car, got: %q", desc)
+				}
+			}
+		}
+		for name, seen := range expectedTools {
+			if !seen {
+				t.Fatalf("expected tool %q in tools/list", name)
+			}
+		}
+	})
+
+	// Runtime tools/call passing forbidden unknown fields MUST be rejected.
+	t.Run("runtime_forbidden_fields", func(t *testing.T) {
+		for _, forbidden := range []string{"config", "out", "task_file", "keep_stage"} {
+			res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+				Name: "skeptics_review",
+				Arguments: map[string]any{
+					forbidden: "injected",
+				},
+			})
+			if err == nil && (res == nil || !res.IsError) {
+				t.Fatalf("expected runtime rejection for forbidden field %q, got success: %+v", forbidden, res)
+			}
+		}
+	})
+}
+
+func TestSkepticsReviewBARCARIncludeJSONAndProgress(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "spec.md")
+	if err := os.WriteFile(specPath, []byte("# Design Spec\n\nAuth uses JWT with HS256.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	codePath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(codePath, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := startInMemoryTestServer(t, Config{Roots: []string{dir}}, isolatedService())
+	ctx := context.Background()
+
+	// 1. BAR review with include_json: false -> 1 TextContent block + monotonic progress notifications.
+	barParams := &mcp.CallToolParams{
+		Name: "skeptics_review",
+		Arguments: map[string]any{
+			"targets":      []string{specPath},
+			"mode":         "bar",
+			"profile":      "ci",
+			"include_json": false,
+		},
+	}
+	barParams.SetProgressToken("tok-bar-1")
+
+	res, err := env.clientSession.CallTool(ctx, barParams)
+	if err != nil {
+		t.Fatalf("BAR skeptics_review failed: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("BAR skeptics_review returned tool error: %s", firstText(t, res))
+	}
+	if len(res.Content) != 1 {
+		t.Fatalf("include_json=false expected 1 content block, got %d", len(res.Content))
+	}
+	if !strings.Contains(firstText(t, res), "# Skeptics' Council Review Report") {
+		t.Fatalf("expected Markdown report header, got: %s", firstText(t, res))
+	}
+
+	evs := env.getProgress()
+	if len(evs) < 4 {
+		t.Fatalf("expected at least 4 progress notifications (stages 1,2,[3],4,5), got %d: %+v", len(evs), evs)
+	}
+	var prev float64
+	for _, ev := range evs {
+		if ev.ProgressToken != "tok-bar-1" {
+			t.Fatalf("unexpected progress token: %v", ev.ProgressToken)
+		}
+		if ev.Total != 5 {
+			t.Fatalf("expected total=5, got %v", ev.Total)
+		}
+		if ev.Progress <= prev {
+			t.Fatalf("non-monotonic progress: %v <= %v", ev.Progress, prev)
+		}
+		prev = ev.Progress
+	}
+	if prev != 5 {
+		t.Fatalf("expected final progress 5, got %v", prev)
+	}
+
+	// 2. CAR review with include_json: true -> 2 TextContent blocks (Markdown + schema_version: 1 JSON).
+	carRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "skeptics_review",
+		Arguments: map[string]any{
+			"repo":         dir,
+			"targets":      []string{codePath},
+			"mode":         "car",
+			"profile":      "ci",
+			"include_json": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CAR skeptics_review failed: %v", err)
+	}
+	if carRes.IsError {
+		t.Fatalf("CAR skeptics_review returned tool error: %s", firstText(t, carRes))
+	}
+	if len(carRes.Content) != 2 {
+		t.Fatalf("include_json=true expected 2 content blocks, got %d", len(carRes.Content))
+	}
+	jsonBlock, ok := carRes.Content[1].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected second block *mcp.TextContent, got %T", carRes.Content[1])
+	}
+	var parsed report.JSONReport
+	if err := json.Unmarshal([]byte(jsonBlock.Text), &parsed); err != nil {
+		t.Fatalf("failed to parse JSON report block: %v", err)
+	}
+	if parsed.SchemaVersion != report.SchemaVersion {
+		t.Fatalf("schema_version = %d, want %d", parsed.SchemaVersion, report.SchemaVersion)
+	}
+	if parsed.Mode != "car" {
+		t.Fatalf("mode = %q, want %q", parsed.Mode, "car")
+	}
+}
+
+func TestSkepticsReviewProgressMonotonicStage3Skip(t *testing.T) {
+	fb := &fakeBackend{
+		reviewFn: func(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			if req.OnProgress != nil {
+				req.OnProgress("stage1", "staged")
+				req.OnProgress("stage2", "stage 2")
+				// Simulate duplicate/out-of-order emission (must be ignored by monotonic guard)
+				req.OnProgress("stage2", "duplicate")
+				req.OnProgress("stage1", "out of order")
+				// Skip stage3 intentionally (0 findings / 1 charter)
+				req.OnProgress("stage4", "adjudication")
+			}
+			return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+		},
+	}
+	env := startInMemoryTestServer(t, Config{}, fb)
+
+	params := &mcp.CallToolParams{
+		Name:      "skeptics_review",
+		Arguments: map[string]any{"mode": "bar"},
+	}
+	params.SetProgressToken("tok-skip3")
+
+	res, err := env.clientSession.CallTool(context.Background(), params)
+	if err != nil || res.IsError {
+		t.Fatalf("CallTool failed: err=%v res=%+v", err, res)
+	}
+
+	evs := env.getProgress()
+	want := []float64{1, 2, 4, 5}
+	if len(evs) != len(want) {
+		t.Fatalf("got %d progress events, want %d (%v)", len(evs), len(want), want)
+	}
+	for i, w := range want {
+		if evs[i].Progress != w {
+			t.Fatalf("event[%d].Progress = %v, want %v", i, evs[i].Progress, w)
+		}
+	}
+}
+
+func TestSkepticsEstimateZeroLLMCalls(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "plan.md")
+	if err := os.WriteFile(specPath, []byte("# Implementation Plan\n\nAuth & database migration.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var llmCalls atomic.Int32
+	svc := isolatedService()
+	svc.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+		llmCalls.Add(1)
+		return provider.New(cfg)
+	}
+
+	env := startInMemoryTestServer(t, Config{Roots: []string{dir}}, svc)
+	res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "skeptics_estimate",
+		Arguments: map[string]any{
+			"targets": []string{specPath},
+			"mode":    "bar",
+			"profile": "ci",
+		},
+	})
+	if err != nil {
+		t.Fatalf("skeptics_estimate failed: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("skeptics_estimate tool error: %s", firstText(t, res))
+	}
+
+	var est service.EstimateJSON
+	if err := json.Unmarshal([]byte(firstText(t, res)), &est); err != nil {
+		t.Fatalf("unmarshal EstimateJSON failed: %v", err)
+	}
+	if est.Mode != "bar" {
+		t.Fatalf("est.Mode = %q, want bar", est.Mode)
+	}
+	if len(est.Selected) == 0 {
+		t.Fatal("expected non-empty selected reviewers")
+	}
+	// Note: prepareReviewPanel constructs provider handle without invoking Invoke().
+	// Verify zero Invoke() calls by using a panicking mock ResponseFunc.
+	svc2 := isolatedService()
+	svc2.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+		cfg.Provider = "mock"
+		cfg.Mock = &provider.MockConfig{
+			ResponseFunc: func(context.Context, provider.InvokeRequest) (string, error) {
+				t.Error("LLM Invoke MUST NOT be called by skeptics_estimate")
+				return "", errors.New("unexpected LLM call")
+			},
+		}
+		return provider.New(cfg)
+	}
+	env2 := startInMemoryTestServer(t, Config{Roots: []string{dir}}, svc2)
+	res2, err := env2.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "skeptics_estimate",
+		Arguments: map[string]any{
+			"targets": []string{specPath},
+			"mode":    "bar",
+			"profile": "ci",
+		},
+	})
+	if err != nil || res2.IsError {
+		t.Fatalf("skeptics_estimate zero-LLM check failed: err=%v res=%+v", err, res2)
+	}
+}
+
+func TestSkepticsListChartersFilteringSuppressionAndRootGuard(t *testing.T) {
+	allowedRoot := t.TempDir()
+	outsideRepo := t.TempDir()
+
+	// Create a valid CAR repo-local charter in allowedRoot/.skeptics/charters/custom.yaml.
+	charterDir := filepath.Join(allowedRoot, ".skeptics", "charters")
+	if err := os.MkdirAll(charterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoCharterYAML := `id: repo-custom-audit
+name: Repo Custom Audit
+group: specialist
+targets: code
+mission: Verify repository custom invariants across code changes.
+key_question: Does this code follow repo custom invariants?
+exclusions:
+  - Style preferences
+activation_signals: []
+checklist:
+  - Check custom invariants
+`
+	if err := os.WriteFile(filepath.Join(charterDir, "custom.yaml"), []byte(repoCharterYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := startInMemoryTestServer(t, Config{Roots: []string{allowedRoot}}, isolatedService())
+	ctx := context.Background()
+
+	// 1. Built-ins only (12 charters).
+	res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_list_charters",
+		Arguments: map[string]any{},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("list built-ins failed: err=%v res=%+v", err, res)
+	}
+	var listRes service.ListChartersResult
+	if err := json.Unmarshal([]byte(firstText(t, res)), &listRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(listRes.Charters) != 12 {
+		t.Fatalf("expected 12 built-in charters, got %d", len(listRes.Charters))
+	}
+
+	// 2. CAR repo charters loaded when repo is inside --root and mode is car.
+	res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_list_charters",
+		Arguments: map[string]any{"repo": allowedRoot, "mode": "car"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("list CAR repo charters failed: err=%v res=%+v", err, res)
+	}
+	rawJSON := firstText(t, res)
+	if strings.Contains(rawJSON, `"activation_signals": null`) {
+		t.Fatalf("activation_signals serialized as null instead of []: %s", rawJSON)
+	}
+	var carList service.ListChartersResult
+	if err := json.Unmarshal([]byte(rawJSON), &carList); err != nil {
+		t.Fatal(err)
+	}
+	foundCustom := false
+	for _, c := range carList.Charters {
+		if c.ID == "repo-custom-audit" {
+			foundCustom = true
+			if c.ActivationSignals == nil {
+				t.Fatal("expected non-nil ActivationSignals slice")
+			}
+		}
+	}
+	if !foundCustom {
+		t.Fatal("expected repo-custom-audit charter in CAR list")
+	}
+
+	// 3. mode: "bar" suppresses repo charters.
+	res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_list_charters",
+		Arguments: map[string]any{"repo": allowedRoot, "mode": "bar"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("list BAR failed: err=%v res=%+v", err, res)
+	}
+	if strings.Contains(firstText(t, res), "repo-custom-audit") {
+		t.Fatal("repo charter leaked when mode == bar")
+	}
+
+	// 4. Out-of-root repo rejected with [trust_boundary] EVEN WHEN mode == "bar".
+	res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_list_charters",
+		Arguments: map[string]any{"repo": outsideRepo, "mode": "bar"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected protocol error: %v", err)
+	}
+	if !res.IsError || !strings.HasPrefix(firstText(t, res), "[trust_boundary]") {
+		t.Fatalf("expected [trust_boundary] for out-of-root repo even in bar mode, got: %s", firstText(t, res))
+	}
+
+	// 5. Filtering by target_kind: "spec".
+	res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_list_charters",
+		Arguments: map[string]any{"target_kind": "spec"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("list target_kind=spec failed: err=%v res=%+v", err, res)
+	}
+	var specList service.ListChartersResult
+	if err := json.Unmarshal([]byte(firstText(t, res)), &specList); err != nil {
+		t.Fatal(err)
+	}
+	if len(specList.Charters) == 0 {
+		t.Fatal("expected spec-compatible charters")
+	}
+	for _, c := range specList.Charters {
+		if c.Targets == "code" {
+			t.Fatalf("code-only charter %q returned for target_kind=spec", c.ID)
+		}
+	}
+
+	// 6. Trusted config default_mode: bar suppresses repo charters when mode == "".
+	cfgPath := filepath.Join(t.TempDir(), "trusted.yaml")
+	if err := os.WriteFile(cfgPath, []byte("default_mode: bar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envBarCfg := startInMemoryTestServer(t, Config{ConfigPath: cfgPath, Roots: []string{allowedRoot}}, isolatedService())
+	res, err = envBarCfg.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_list_charters",
+		Arguments: map[string]any{"repo": allowedRoot},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("list with default_mode: bar failed: err=%v res=%+v", err, res)
+	}
+	if strings.Contains(firstText(t, res), "repo-custom-audit") {
+		t.Fatal("repo charter leaked when trusted config has default_mode: bar and mode == \"\"")
+	}
+}
+
+func TestSkepticsProbeBARCARAndAutoRejection(t *testing.T) {
+	env := startInMemoryTestServer(t, Config{}, isolatedService())
+	ctx := context.Background()
+
+	// BAR (default when mode omitted).
+	res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_probe",
+		Arguments: map[string]any{"profile": "ci"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("probe BAR failed: err=%v res=%+v", err, res)
+	}
+	var barProbe service.ProbeResult
+	if err := json.Unmarshal([]byte(firstText(t, res)), &barProbe); err != nil {
+		t.Fatal(err)
+	}
+	if barProbe.Status != "ok" || barProbe.Mode != "bar" || barProbe.Delivery != "none" || barProbe.NonceVerified {
+		t.Fatalf("unexpected BAR probe result: %+v", barProbe)
+	}
+
+	// CAR probe.
+	res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_probe",
+		Arguments: map[string]any{"mode": "car", "profile": "ci"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("probe CAR failed: err=%v res=%+v", err, res)
+	}
+	var carProbe service.ProbeResult
+	if err := json.Unmarshal([]byte(firstText(t, res)), &carProbe); err != nil {
+		t.Fatal(err)
+	}
+	if carProbe.Status != "ok" || carProbe.Mode != "car" || carProbe.Delivery != "inline" || !carProbe.NonceVerified {
+		t.Fatalf("unexpected CAR probe result: %+v", carProbe)
+	}
+
+	// "auto" rejected with [validation].
+	res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_probe",
+		Arguments: map[string]any{"mode": "auto", "profile": "ci"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected protocol error: %v", err)
+	}
+	if !res.IsError || !strings.HasPrefix(firstText(t, res), "[validation]") {
+		t.Fatalf("expected [validation] for probe mode=auto, got: %s", firstText(t, res))
+	}
+}
+
+func TestOverrideBoundsAndSharedValidation(t *testing.T) {
+	env := startInMemoryTestServer(t, Config{}, isolatedService())
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"timeout_zero", map[string]any{"timeout": "0s"}},
+		{"timeout_neg", map[string]any{"timeout": "-5s"}},
+		{"timeout_ws", map[string]any{"timeout": "   "}},
+		{"timeout_over_30m", map[string]any{"timeout": "31m"}},
+		{"max_concurrency_0", map[string]any{"max_concurrency": 0}},
+		{"max_concurrency_neg", map[string]any{"max_concurrency": -1}},
+		{"max_concurrency_17", map[string]any{"max_concurrency": 17}},
+		{"max_reviewers_0", map[string]any{"max_reviewers": 0}},
+		{"max_reviewers_neg", map[string]any{"max_reviewers": -1}},
+		{"max_reviewers_21", map[string]any{"max_reviewers": 21}},
+		{"max_retries_neg", map[string]any{"max_retries": -1}},
+		{"max_retries_6", map[string]any{"max_retries": 6}},
+		{"provider_cli", map[string]any{"provider": "cli"}},
+		{"profile_and_provider", map[string]any{"profile": "ci", "provider": "mock"}},
+		{"invalid_model", map[string]any{"provider": "mock", "model": "-bad"}},
+		{"blank_target", map[string]any{"targets": []string{"  "}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "skeptics_review",
+				Arguments: tc.args,
+			})
+			if err != nil {
+				t.Fatalf("unexpected protocol error: %v", err)
+			}
+			if !res.IsError {
+				t.Fatalf("expected tool error for %s, got success", tc.name)
+			}
+			txt := firstText(t, res)
+			if !strings.HasPrefix(txt, "[validation]") {
+				t.Fatalf("expected [validation] prefix for %s, got: %s", tc.name, txt)
+			}
+		})
+	}
+}
+
+func TestConcurrencyUnlimitedAndMaxConcurrentReviewsBusy(t *testing.T) {
+	// 1. Default MaxConcurrentReviews: 0 allows 2 simultaneous skeptics_review calls.
+	t.Run("unlimited_concurrent_reviews", func(t *testing.T) {
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				entered <- struct{}{}
+				select {
+				case <-release:
+					return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+				case <-ctx.Done():
+					return service.ReviewOutput{}, ctx.Err()
+				}
+			},
+		}
+		env := startInMemoryTestServer(t, Config{MaxConcurrentReviews: 0}, fb)
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+					Name:      "skeptics_review",
+					Arguments: map[string]any{"mode": "bar"},
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if res.IsError {
+					errs <- fmt.Errorf("unexpected tool error: %s", firstText(t, res))
+				}
+			}()
+		}
+
+		// Both calls must enter concurrently before release.
+		for i := 0; i < 2; i++ {
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(release)
+				t.Fatal("expected 2 concurrent reviews to run simultaneously under MaxConcurrentReviews=0")
+			}
+		}
+		close(release)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent review failed: %v", err)
+		}
+	})
+
+	// 2. MaxConcurrentReviews: 1 -> second review fails fast with [busy], while skeptics_estimate still succeeds.
+	t.Run("capped_busy_and_estimate_unblocked", func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				entered <- struct{}{}
+				select {
+				case <-release:
+					return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+				case <-ctx.Done():
+					return service.ReviewOutput{}, ctx.Err()
+				}
+			},
+		}
+		env := startInMemoryTestServer(t, Config{MaxConcurrentReviews: 1}, fb)
+
+		firstDone := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			res, _ := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "skeptics_review",
+				Arguments: map[string]any{"mode": "bar"},
+			})
+			firstDone <- res
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Fatal("first review did not start")
+		}
+
+		// Second review fails fast with [busy].
+		res2, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+		if err != nil {
+			close(release)
+			t.Fatalf("unexpected protocol error: %v", err)
+		}
+		if !res2.IsError || !strings.HasPrefix(firstText(t, res2), "[busy]") {
+			close(release)
+			t.Fatalf("expected [busy] error, got: %s", firstText(t, res2))
+		}
+
+		// skeptics_estimate MUST still succeed while review slot is held.
+		estRes, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_estimate",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+		if err != nil || estRes.IsError {
+			close(release)
+			t.Fatalf("skeptics_estimate should not be blocked by review cap: err=%v res=%+v", err, estRes)
+		}
+
+		close(release)
+		res1 := <-firstDone
+		if res1 == nil || res1.IsError {
+			t.Fatalf("first review failed: %+v", res1)
+		}
+
+		// Slot released: subsequent review succeeds.
+		// Reset entered buffer so reviewFn won't block on send.
+		fb.reviewFn = func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+			return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+		}
+		res3, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+		if err != nil || res3.IsError {
+			t.Fatalf("review after slot release failed: err=%v res=%+v", err, res3)
+		}
+	})
+}
+
+func TestErrorMappingAll8CategoriesAndSessionStaysAlive(t *testing.T) {
+	var currentErr error
+	var mu sync.Mutex
+
+	fb := &fakeBackend{
+		reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+			mu.Lock()
+			err := currentErr
+			mu.Unlock()
+			return service.ReviewOutput{}, err
+		},
+	}
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"canceled_ctx", fmt.Errorf("aborted: %w", context.Canceled), "[canceled]"},
+		{"canceled_interrupted", fmt.Errorf("sig: %w", secerr.ErrInterrupted), "[canceled]"},
+		{"timeout_ctx", fmt.Errorf("dead: %w", context.DeadlineExceeded), "[timeout]"},
+		{"timeout_provider", fmt.Errorf("slow: %w", provider.ErrTimeout), "[timeout]"},
+		{"busy", ErrBusy, "[busy]"},
+		{"trust_boundary", fmt.Errorf("escape: %w", secerr.ErrTrustBoundary), "[trust_boundary]"},
+		{"isolation", fmt.Errorf("iso: %w", secerr.ErrIsolation), "[isolation]"},
+		{"validation", fmt.Errorf("bad: %w", secerr.ErrValidation), "[validation]"},
+		{"provider_rate_limited", fmt.Errorf("429: %w", provider.ErrRateLimited), "[provider]"},
+		{"provider_semantic", &review.SemanticValidationError{Stage: "stage4", Cause: errors.New("overlap")}, "[provider]"},
+		{"internal", errors.New("unexpected boom"), "[internal]"},
+	}
+
+	for _, tc := range cases {
+		mu.Lock()
+		currentErr = tc.err
+		mu.Unlock()
+
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+		if err != nil {
+			t.Fatalf("%s: unexpected protocol error (session should stay alive): %v", tc.name, err)
+		}
+		if !res.IsError {
+			t.Fatalf("%s: expected IsError=true", tc.name)
+		}
+		txt := firstText(t, res)
+		if !strings.HasPrefix(txt, tc.want) {
+			t.Fatalf("%s: got %q, want prefix %q", tc.name, txt, tc.want)
+		}
+	}
+
+	// Confirm session is still alive after all errors.
+	if _, err := env.clientSession.ListTools(ctx, nil); err != nil {
+		t.Fatalf("session died after tool errors: %v", err)
+	}
+}
+
+// TestShutdownWaitsForActiveHandlerCleanupBarrier verifies deterministically
+// that Serve/Run does NOT return until an in-flight canceled tool handler has
+// completed its deferred cleanup.
+func TestShutdownWaitsForActiveHandlerCleanupBarrier(t *testing.T) {
+	entered := make(chan struct{})
+	allowCleanupFinish := make(chan struct{})
+	var cleanupFinished atomic.Bool
+
+	fb := &fakeBackend{
+		reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			close(entered)
+			<-ctx.Done()
+			// Deterministic cleanup barrier: cleanup cannot complete until test releases it.
+			<-allowCleanupFinish
+			cleanupFinished.Store(true)
+			return service.ReviewOutput{}, ctx.Err()
+		},
+	}
+
+	srv, err := NewServer(Config{}, fb, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	srvCtx, cancelSrv := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- srv.Run(srvCtx, serverTransport)
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "barrier-client", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(context.Background(), clientTransport, nil)
+	if err != nil {
+		cancelSrv()
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	go func() {
+		_, _ = cs.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"mode": "bar"},
+		})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		cancelSrv()
+		close(allowCleanupFinish)
+		t.Fatal("handler did not start")
+	}
+
+	// Cancel server context while handler cleanup is blocked on barrier.
+	cancelSrv()
+
+	// Serve/Run MUST NOT return while cleanupFinished is false.
+	select {
+	case err := <-srvDone:
+		close(allowCleanupFinish)
+		t.Fatalf("Server.Run returned before active handler cleanup completed (cleanupFinished=%v, err=%v)", cleanupFinished.Load(), err)
+	case <-time.After(150 * time.Millisecond):
+		// Expected: still waiting on activeHandlers.Wait().
+	}
+
+	// Release cleanup barrier; Server.Run must now return promptly with cleanupFinished == true.
+	close(allowCleanupFinish)
+	select {
+	case err := <-srvDone:
+		if !cleanupFinished.Load() {
+			t.Fatal("cleanupFinished is false after Server.Run returned")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from Server.Run, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Run did not return after cleanup barrier released")
+	}
+}
+
+func TestServeBlockedPipeCancelAndCleanEOF(t *testing.T) {
+	// 1. Blocked io.Pipe Reader unblocks promptly when ctx is canceled.
+	t.Run("blocked_pipe_ctx_cancel", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		defer pr.Close()
+
+		var stdout bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+
+		done := make(chan error, 1)
+		go func() {
+			done <- Serve(ctx, Config{}, &fakeBackend{}, pr, &stdout, io.Discard)
+		}()
+
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve hung on blocked io.Pipe after ctx cancellation")
+		}
+	})
+
+	// 2. Clean EOF on stdin returns nil when ctx is not canceled.
+	t.Run("clean_eof_returns_nil", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		var stdout bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- Serve(context.Background(), Config{}, &fakeBackend{}, pr, &stdout, io.Discard)
+		}()
+
+		_ = pw.Close()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected nil on clean EOF, got: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not return on clean EOF")
+		}
+	})
+}

@@ -1,0 +1,205 @@
+// Package mcpserver implements the Model Context Protocol (MCP) server for
+// Council of Skeptics over stdio (or any io.Reader/io.Writer / mcp.Transport).
+package mcpserver
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+)
+
+type rootEntry struct {
+	absRoot   string
+	canonRoot string
+}
+
+// RootAllowlist enforces optional --root host directory confinement for MCP
+// tool calls. Each configured root retains both its cleaned absolute path and
+// its canonical symlink/junction-resolved path.
+type RootAllowlist struct {
+	roots []rootEntry
+}
+
+// ParseRoots validates and canonicalizes a slice of --root directory paths.
+// An empty slice returns (nil, nil), indicating no allowlist restriction.
+func ParseRoots(raw []string) (*RootAllowlist, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	entries := make([]rootEntry, 0, len(raw))
+	for i, r := range raw {
+		if strings.TrimSpace(r) == "" {
+			return nil, fmt.Errorf("%w: --root[%d] must not be empty or whitespace", secerr.ErrValidation, i)
+		}
+		absRoot, err := filepath.Abs(r)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolve --root %q: %v", secerr.ErrValidation, r, err)
+		}
+		absRoot = filepath.Clean(absRoot)
+
+		info, err := os.Stat(absRoot)
+		if err != nil {
+			return nil, fmt.Errorf("%w: --root %q is not accessible: %v", secerr.ErrValidation, r, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: --root %q must be a directory", secerr.ErrValidation, r)
+		}
+
+		canonRoot, err := evidence.CanonicalizePath(absRoot)
+		if err != nil {
+			return nil, fmt.Errorf("%w: canonicalize --root %q: %v", secerr.ErrValidation, r, err)
+		}
+		canonInfo, err := os.Stat(canonRoot)
+		if err != nil || !canonInfo.IsDir() {
+			return nil, fmt.Errorf("%w: canonical --root %q must be an accessible directory", secerr.ErrValidation, r)
+		}
+
+		entries = append(entries, rootEntry{
+			absRoot:   absRoot,
+			canonRoot: canonRoot,
+		})
+	}
+	return &RootAllowlist{roots: entries}, nil
+}
+
+// Active reports whether at least one --root directory is configured.
+func (a *RootAllowlist) Active() bool {
+	return a != nil && len(a.roots) > 0
+}
+
+// ResolveAndCheck validates that candidate resides inside at least one
+// configured --root directory and returns its canonical absolute path.
+//
+// Security properties:
+//   - Rejects empty/whitespace paths with secerr.ErrValidation.
+//   - Performs a pure lexical pre-check against both absRoot and canonRoot
+//     before touching the filesystem, preventing out-of-root existence oracles.
+//   - On canonicalization failure, walks ancestor components from the matched
+//     root down to candidate; any symlink/reparse point ancestor, outside-root
+//     ancestor, or non-ErrNotExist error fails closed with secerr.ErrTrustBoundary
+//     referencing only candidate (never resolved host paths).
+//   - Returns secerr.ErrValidation only when every existing ancestor inside the
+//     matched root is a real directory contained in canonRoot and the leaf is
+//     missing (os.ErrNotExist).
+func (a *RootAllowlist) ResolveAndCheck(candidate string) (string, error) {
+	if strings.TrimSpace(candidate) == "" {
+		return "", fmt.Errorf("%w: path must not be empty or whitespace", secerr.ErrValidation)
+	}
+	if !a.Active() {
+		return candidate, nil
+	}
+
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", trustBoundaryPathErr(candidate)
+	}
+	absCand = filepath.Clean(absCand)
+
+	// Step 3: Lexical pre-check against both absRoot and canonRoot before
+	// touching the filesystem (no out-of-root existence oracle).
+	type matchedRoot struct {
+		entry rootEntry
+		base  string
+	}
+	var matched []matchedRoot
+	for _, r := range a.roots {
+		switch {
+		case evidence.IsLexicallyContained(r.absRoot, absCand):
+			matched = append(matched, matchedRoot{entry: r, base: r.absRoot})
+		case evidence.IsLexicallyContained(r.canonRoot, absCand):
+			matched = append(matched, matchedRoot{entry: r, base: r.canonRoot})
+		}
+	}
+	if len(matched) == 0 {
+		return "", trustBoundaryPathErr(candidate)
+	}
+
+	// Step 4: Canonicalize and verify containment.
+	canonCand, err := evidence.CanonicalizePath(absCand)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", trustBoundaryPathErr(candidate)
+		}
+		// Walk ancestors below each matched root to ensure no symlink/reparse
+		// point ancestor or outside-root escape is hiding behind ErrNotExist.
+		for _, m := range matched {
+			if safeMissingLeafUnderRoot(m.base, m.entry.canonRoot, absCand) {
+				return "", fmt.Errorf("%w: path %q does not exist", secerr.ErrValidation, candidate)
+			}
+		}
+		return "", trustBoundaryPathErr(candidate)
+	}
+
+	// Step 5: Verify canonical path is contained in at least one canonRoot.
+	for _, r := range a.roots {
+		if evidence.IsLexicallyContained(r.canonRoot, canonCand) {
+			return canonCand, nil
+		}
+	}
+	return "", trustBoundaryPathErr(candidate)
+}
+
+func trustBoundaryPathErr(candidate string) error {
+	return fmt.Errorf("%w: path %q is outside configured --root allowlist", secerr.ErrTrustBoundary, candidate)
+}
+
+// safeMissingLeafUnderRoot returns true ONLY when every existing path component
+// strictly beneath matchedBase (down to absCand) is a real, non-symlink,
+// non-irregular directory whose deepest existing ancestor canonicalizes inside
+// canonRoot, and the first non-existent component fails with os.ErrNotExist.
+func safeMissingLeafUnderRoot(matchedBase, canonRoot, absCand string) bool {
+	relBase, relCand := matchedBase, absCand
+	if runtime.GOOS == "windows" {
+		relBase = strings.ToLower(matchedBase)
+		relCand = strings.ToLower(absCand)
+	}
+	rel, err := filepath.Rel(relBase, relCand)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+
+	parts := strings.Split(rel, string(filepath.Separator))
+	cur := matchedBase
+	deepestExisting := matchedBase
+
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				break
+			}
+			return false
+		}
+		// Reject any symlink or irregular/reparse point (including Windows NTFS junctions).
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return false
+		}
+		if !info.IsDir() {
+			return false
+		}
+		deepestExisting = cur
+	}
+
+	canonDeepest, err := evidence.CanonicalizePath(deepestExisting)
+	if err != nil {
+		return false
+	}
+	if !evidence.IsLexicallyContained(canonRoot, canonDeepest) {
+		return false
+	}
+	st, err := os.Stat(canonDeepest)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	return true
+}

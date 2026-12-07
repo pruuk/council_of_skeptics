@@ -221,3 +221,11 @@ $env:OLLAMA_HOST = 'http://host.docker.internal:11434'
 
 - On **Docker Desktop (Windows / macOS)**, `host.docker.internal` resolves automatically.
 - On **Linux**, pass `--add-host=host.docker.internal:host-gateway` (already included in `scripts/skeptics-docker.sh`) and ensure the host `ollama` service binds to an interface reachable from the Docker bridge (e.g. `OLLAMA_HOST=0.0.0.0:11434` on the host, firewalled to the Docker subnet).
+
+---
+
+## 7. Running `skeptics mcp` (MCP Stdio Server) in Docker
+
+The same hardened image can run `skeptics mcp` over `stdio` for coding agents (Antigravity, Claude Code, etc.) using `docker run -i --rm --init` (never `-t`), `--root /workspace`, and `--max-concurrent-reviews 1`. Do **not** use `scripts/skeptics-docker.sh` / `.ps1` for persistent MCP stdio servers.
+
+See [docs/mcp.md](mcp.md) for copy-paste Docker MCP commands, client JSON configs, path-translation notes (`/workspace`), and BAR mount-discipline guidance.

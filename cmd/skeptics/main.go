@@ -21,7 +21,15 @@ func run() int {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	err := cli.Run(sigCtx, os.Args[1:], os.Stdout, os.Stderr)
+	stdout := os.Stdout
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		realStdout := os.Stdout
+		os.Stdout = os.Stderr
+		defer func() { os.Stdout = realStdout }()
+		stdout = realStdout
+	}
+
+	err := cli.Run(sigCtx, os.Args[1:], stdout, os.Stderr)
 	if err != nil {
 		err = cli.TranslateSignalError(sigCtx, err)
 		fmt.Fprintf(os.Stderr, "skeptics: %v\n", err)

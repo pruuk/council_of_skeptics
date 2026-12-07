@@ -1,0 +1,200 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/pruuk/council_of_skeptics/internal/estimator"
+	"github.com/pruuk/council_of_skeptics/internal/review"
+)
+
+// EstimateMetricsJSON is the JSON representation of Estimator scope metrics.
+type EstimateMetricsJSON struct {
+	TargetFiles int   `json:"target_files"`
+	DiffFiles   int   `json:"diff_files"`
+	TotalFiles  int   `json:"total_files"`
+	TotalBytes  int64 `json:"total_bytes"`
+	HasRules    bool  `json:"has_rules"`
+	HasDiff     bool  `json:"has_diff"`
+	ScanBytes   int64 `json:"scan_bytes"`
+}
+
+// EstimateSelectionJSON is the JSON representation of a selected or skipped charter.
+type EstimateSelectionJSON struct {
+	CharterID      string   `json:"charter_id"`
+	Group          string   `json:"group"`
+	Source         string   `json:"source"`
+	Reason         string   `json:"reason"`
+	MatchedSignals []string `json:"matched_signals"`
+	Provider       string   `json:"provider,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	Access         string   `json:"access,omitempty"`
+}
+
+// EstimateJSON is the structured JSON output contract for `skeptics estimate --json`
+// and `skeptics_estimate`.
+type EstimateJSON struct {
+	Mode               string                  `json:"mode"`
+	RecommendedMode    string                  `json:"recommended_mode"`
+	TargetKind         string                  `json:"target_kind"`
+	ResolvedAccess     string                  `json:"resolved_access"`
+	Provider           string                  `json:"provider"`
+	ScopeTier          string                  `json:"scope_tier"`
+	MaxReviewers       int                     `json:"max_reviewers"`
+	Metrics            EstimateMetricsJSON     `json:"metrics"`
+	MatchedSignals     []string                `json:"matched_signals"`
+	LoadedRepoCharters []string                `json:"loaded_repo_charters"`
+	Selected           []EstimateSelectionJSON `json:"selected"`
+	Skipped            []EstimateSelectionJSON `json:"skipped"`
+	Adjudicator        *EstimateSelectionJSON  `json:"adjudicator,omitempty"`
+}
+
+// EstimateRequest configures a zero-LLM panel estimation preview.
+type EstimateRequest struct {
+	ConfigPath     string
+	Mode           string
+	RepoRoot       string
+	Targets        []string
+	DiffSpec       string
+	Rules          []string
+	Task           string
+	TaskFile       string // CLI-only; left empty by MCP
+	MaxInlineBytes int64  // CLI-only; left 0 by MCP
+	KeepStage      bool   // CLI-only; left false by MCP
+	Profile        string
+	Provider       string
+	Model          string
+	Timeout        time.Duration
+	MaxRetries     *int
+	Charters       []string
+	MaxReviewers   *int
+	AccessPolicy   review.AccessPolicy
+}
+
+// Estimate previews resolved mode, access policy, scope tier, signals, and panel
+// selection with zero LLM calls and automatic workspace cleanup.
+func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.Writer) (EstimateJSON, error) {
+	if err := validateStageInputs(req.RepoRoot, req.Targets, req.Rules, req.Task, req.TaskFile, req.MaxInlineBytes); err != nil {
+		return EstimateJSON{}, err
+	}
+	if err := validateNonBlankSlice("charters", req.Charters); err != nil {
+		return EstimateJSON{}, err
+	}
+	if err := validateProviderParams(req.Profile, req.Provider, req.Model, req.Timeout, req.MaxRetries); err != nil {
+		return EstimateJSON{}, err
+	}
+	accessPolicy, err := validatePanelBounds(req.MaxReviewers, nil, req.AccessPolicy)
+	if err != nil {
+		return EstimateJSON{}, err
+	}
+
+	syncStderr := NewSyncWriter(stderr)
+
+	panel, err := prepareReviewPanel(ctx, s, reviewPanelOptions{
+		configPath: req.ConfigPath,
+		sp: stageParams{
+			mode:           req.Mode,
+			targets:        req.Targets,
+			diffSpec:       req.DiffSpec,
+			task:           req.Task,
+			taskFile:       req.TaskFile,
+			rules:          req.Rules,
+			repoRoot:       req.RepoRoot,
+			maxInlineBytes: req.MaxInlineBytes,
+			keepStage:      req.KeepStage,
+		},
+		pp: providerParams{
+			profile:    req.Profile,
+			provider:   req.Provider,
+			model:      req.Model,
+			timeout:    req.Timeout,
+			maxRetries: req.MaxRetries,
+		},
+		charters:     req.Charters,
+		maxReviewers: req.MaxReviewers,
+		accessPolicy: accessPolicy,
+		stderr:       syncStderr,
+	})
+	if err != nil {
+		return EstimateJSON{}, err
+	}
+	defer panel.cleanup(syncStderr)
+
+	if req.KeepStage {
+		fmt.Fprintf(syncStderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
+	}
+
+	resolvedAccess := panel.resolvedAccessSummary()
+	return buildEstimateJSON(panel, resolvedAccess), nil
+}
+
+func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) EstimateJSON {
+	est := panel.estimate
+	toSelections := func(in []estimator.Selection, withRoleMeta bool) []EstimateSelectionJSON {
+		out := make([]EstimateSelectionJSON, len(in))
+		for i, s := range in {
+			sigs := append([]string(nil), s.MatchedSignals...)
+			if sigs == nil {
+				sigs = []string{}
+			}
+			item := EstimateSelectionJSON{
+				CharterID:      s.CharterID,
+				Group:          string(s.Group),
+				Source:         string(s.Source),
+				Reason:         s.Reason,
+				MatchedSignals: sigs,
+			}
+			if withRoleMeta {
+				item.Provider, item.Model, item.Access = panel.resolveRoleInfo(s.CharterID)
+			}
+			out[i] = item
+		}
+		return out
+	}
+
+	matched := append([]string(nil), est.MatchedSignals...)
+	if matched == nil {
+		matched = []string{}
+	}
+	repoCharters := append([]string(nil), panel.repoCharterIDs...)
+	if repoCharters == nil {
+		repoCharters = []string{}
+	}
+	adjProv, adjModel, adjAccess := panel.resolveRoleInfo(adjudicatorRoleID)
+	adjudicator := &EstimateSelectionJSON{
+		CharterID:      adjudicatorRoleID,
+		Group:          adjudicatorRoleID,
+		Source:         "builtin",
+		Reason:         "Stage 4 adjudication and coverage audit",
+		MatchedSignals: []string{},
+		Provider:       adjProv,
+		Model:          adjModel,
+		Access:         adjAccess,
+	}
+
+	return EstimateJSON{
+		Mode:            string(est.EffectiveMode),
+		RecommendedMode: string(est.RecommendedMode),
+		TargetKind:      string(est.TargetKind),
+		ResolvedAccess:  resolvedAccess,
+		Provider:        panel.aggregateProviderSummary(),
+		ScopeTier:       string(est.ScopeTier),
+		MaxReviewers:    est.MaxReviewers,
+		Metrics: EstimateMetricsJSON{
+			TargetFiles: est.Metrics.TargetFiles,
+			DiffFiles:   est.Metrics.DiffFiles,
+			TotalFiles:  est.Metrics.TotalFiles,
+			TotalBytes:  est.Metrics.TotalBytes,
+			HasRules:    est.Metrics.HasRules,
+			HasDiff:     est.Metrics.HasDiff,
+			ScanBytes:   est.Metrics.ScanBytes,
+		},
+		MatchedSignals:     matched,
+		LoadedRepoCharters: repoCharters,
+		Selected:           toSelections(est.Selected, true),
+		Skipped:            toSelections(est.Skipped, false),
+		Adjudicator:        adjudicator,
+	}
+}

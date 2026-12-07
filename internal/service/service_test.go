@@ -1,0 +1,590 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pruuk/council_of_skeptics/internal/config"
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+)
+
+func newTestService(t *testing.T) *Service {
+	t.Helper()
+	s := Default()
+	s.LoadOptionsHook = func(opts *config.LoadOptions) {
+		opts.DisableUserConfig = true
+		opts.Getenv = func(string) string { return "" }
+	}
+	return s
+}
+
+func writeTestFile(t *testing.T, path, content string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestNewSyncWriterIdempotencyAndConcurrency(t *testing.T) {
+	if got := NewSyncWriter(nil); got != io.Discard {
+		t.Fatalf("NewSyncWriter(nil) = %#v, want io.Discard", got)
+	}
+
+	var buf bytes.Buffer
+	sw1 := NewSyncWriter(&buf)
+	sw2 := NewSyncWriter(sw1)
+	if sw1 != sw2 {
+		t.Fatalf("NewSyncWriter must be idempotent when given an existing *syncWriter")
+	}
+
+	const goroutines = 16
+	const writesPerGoroutine = 25
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < writesPerGoroutine; i++ {
+				if _, err := fmt.Fprintf(sw1, "g=%d i=%d\n", id, i); err != nil {
+					t.Errorf("concurrent write failed: %v", err)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != goroutines*writesPerGoroutine {
+		t.Fatalf("got %d lines, want %d", len(lines), goroutines*writesPerGoroutine)
+	}
+}
+
+func TestSharedValidationGuards(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nContent.\n")
+
+	reviewCases := []struct {
+		name string
+		req  ReviewRequest
+	}{
+		{
+			name: "blank target element",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile, "   "}},
+		},
+		{
+			name: "empty target element",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{""}},
+		},
+		{
+			name: "blank rules element",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, Rules: []string{"\t"}},
+		},
+		{
+			name: "blank charters element",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, Charters: []string{"intent-requirements", " "}},
+		},
+		{
+			name: "whitespace-only repo",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", RepoRoot: "   ", Targets: []string{specFile}},
+		},
+		{
+			name: "profile and provider mutually exclusive",
+			req:  ReviewRequest{Profile: "ci", Provider: "mock", Mode: "bar", Targets: []string{specFile}},
+		},
+		{
+			name: "invalid model with direct provider (flag injection guard)",
+			req:  ReviewRequest{Provider: "claude", Model: "--bad", Mode: "bar", Targets: []string{specFile}},
+		},
+		{
+			name: "bare provider cli rejected",
+			req:  ReviewRequest{Provider: "cli", Mode: "bar", Targets: []string{specFile}},
+		},
+		{
+			name: "max_reviewers zero",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, MaxReviewers: intPtr(0)},
+		},
+		{
+			name: "max_reviewers negative",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, MaxReviewers: intPtr(-1)},
+		},
+		{
+			name: "max_concurrency zero",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, MaxConcurrency: intPtr(0)},
+		},
+		{
+			name: "max_concurrency negative",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, MaxConcurrency: intPtr(-3)},
+		},
+		{
+			name: "max_retries negative",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, MaxRetries: intPtr(-1)},
+		},
+		{
+			name: "negative timeout",
+			req:  ReviewRequest{Profile: "ci", Mode: "bar", Targets: []string{specFile}, Timeout: -5 * time.Second},
+		},
+	}
+
+	for _, tc := range reviewCases {
+		t.Run("Review/"+tc.name, func(t *testing.T) {
+			s := newTestService(t)
+			staged := false
+			s.OnWorkspace = func(string) { staged = true }
+
+			_, err := s.Review(context.Background(), tc.req, io.Discard)
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("expected secerr.ErrValidation, got %v", err)
+			}
+			if staged {
+				t.Fatalf("expected validation to fail before staging workspace")
+			}
+		})
+	}
+
+	// Verify Estimate and Probe also enforce shared provider/model/bounds validation.
+	t.Run("Estimate/invalid model with direct provider", func(t *testing.T) {
+		s := newTestService(t)
+		_, err := s.Estimate(context.Background(), EstimateRequest{
+			Provider: "claude", Model: "--bad", Mode: "bar", Targets: []string{specFile},
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation, got %v", err)
+		}
+	})
+
+	t.Run("Probe/invalid model with direct provider", func(t *testing.T) {
+		s := newTestService(t)
+		_, err := s.Probe(context.Background(), ProbeRequest{
+			Provider: "claude", Model: "--bad", Mode: "bar",
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation, got %v", err)
+		}
+	})
+
+	t.Run("Probe/bare provider cli rejected", func(t *testing.T) {
+		s := newTestService(t)
+		_, err := s.Probe(context.Background(), ProbeRequest{
+			Provider: "cli", Mode: "bar",
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation, got %v", err)
+		}
+	})
+}
+
+func TestValidateTrustedConfig(t *testing.T) {
+	dir := t.TempDir()
+	validCfg := writeTestFile(t, filepath.Join(dir, "valid.yaml"), "default_mode: bar\nmax_reviewers: 4\n")
+	invalidCfg := writeTestFile(t, filepath.Join(dir, "invalid.yaml"), "unknown_field: true\n")
+	missingCfg := filepath.Join(dir, "does-not-exist.yaml")
+
+	s := newTestService(t)
+	if err := s.ValidateTrustedConfig(""); err != nil {
+		t.Fatalf("ValidateTrustedConfig(\"\") failed: %v", err)
+	}
+	if err := s.ValidateTrustedConfig(validCfg); err != nil {
+		t.Fatalf("ValidateTrustedConfig(valid) failed: %v", err)
+	}
+	if err := s.ValidateTrustedConfig(missingCfg); err == nil {
+		t.Fatalf("expected error for missing config, got nil")
+	}
+	if err := s.ValidateTrustedConfig(invalidCfg); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid config, got %v", err)
+	}
+}
+
+func TestResolveEffectiveMode(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n")
+	codeFile := writeTestFile(t, filepath.Join(dir, "main.go"), "package main\nfunc main() {}\n")
+	barCfg := writeTestFile(t, filepath.Join(dir, "bar.yaml"), "default_mode: bar\n")
+
+	s := newTestService(t)
+
+	mode, err := s.ResolveEffectiveMode(ModeCheckRequest{Targets: []string{specFile}})
+	if err != nil || mode != evidence.ModeBAR {
+		t.Fatalf("spec default: got (%q, %v), want (bar, nil)", mode, err)
+	}
+
+	mode, err = s.ResolveEffectiveMode(ModeCheckRequest{Targets: []string{codeFile}})
+	if err != nil || mode != evidence.ModeCAR {
+		t.Fatalf("code default: got (%q, %v), want (car, nil)", mode, err)
+	}
+
+	mode, err = s.ResolveEffectiveMode(ModeCheckRequest{ConfigPath: barCfg, Targets: []string{codeFile}})
+	if err != nil || mode != evidence.ModeBAR {
+		t.Fatalf("trusted default_mode=bar with empty mode: got (%q, %v), want (bar, nil)", mode, err)
+	}
+
+	mode, err = s.ResolveEffectiveMode(ModeCheckRequest{ConfigPath: barCfg, Mode: "auto", Targets: []string{codeFile}})
+	if err != nil || mode != evidence.ModeCAR {
+		t.Fatalf("explicit mode=auto overrides trusted default_mode=bar: got (%q, %v), want (car, nil)", mode, err)
+	}
+}
+
+func TestReviewOnProgressSequence(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nAll endpoints must validate input.\n")
+
+	t.Run("multi-charter emits stage1..stage4 in order", func(t *testing.T) {
+		s := newTestService(t)
+		var stages []string
+		_, err := s.Review(context.Background(), ReviewRequest{
+			Profile:  "ci",
+			Mode:     "bar",
+			Targets:  []string{specFile},
+			Charters: []string{"intent-requirements", "hostile-generalist"},
+			OnProgress: func(stage, _ string) {
+				stages = append(stages, stage)
+			},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		want := []string{"stage1", "stage2", "stage3", "stage4"}
+		if !reflect.DeepEqual(stages, want) {
+			t.Fatalf("OnProgress stages = %v, want %v", stages, want)
+		}
+	})
+
+	t.Run("single-charter skips stage3 and emits stage1, stage2, stage4", func(t *testing.T) {
+		s := newTestService(t)
+		var stages []string
+		_, err := s.Review(context.Background(), ReviewRequest{
+			Profile:  "ci",
+			Mode:     "bar",
+			Targets:  []string{specFile},
+			Charters: []string{"intent-requirements"},
+			OnProgress: func(stage, _ string) {
+				stages = append(stages, stage)
+			},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		want := []string{"stage1", "stage2", "stage4"}
+		if !reflect.DeepEqual(stages, want) {
+			t.Fatalf("OnProgress stages = %v, want %v", stages, want)
+		}
+	})
+}
+
+func TestListCharters(t *testing.T) {
+	s := newTestService(t)
+
+	t.Run("all 12 builtins with non-nil ActivationSignals", func(t *testing.T) {
+		res, err := s.ListCharters(ListChartersRequest{})
+		if err != nil {
+			t.Fatalf("ListCharters failed: %v", err)
+		}
+		if len(res.Charters) != 12 {
+			t.Fatalf("got %d charters, want 12", len(res.Charters))
+		}
+		for _, c := range res.Charters {
+			if c.ActivationSignals == nil {
+				t.Errorf("charter %q has nil ActivationSignals (must be non-nil [])", c.ID)
+			}
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if strings.Contains(string(raw), `"activation_signals":null`) {
+			t.Errorf("JSON serialized null activation_signals:\n%s", string(raw))
+		}
+	})
+
+	repo := t.TempDir()
+	customCharter := `id: determinism-audit
+name: Determinism Audit
+group: specialist
+targets: code
+mission: Verify deterministic replay and seeded randomness.
+key_question: Could nondeterministic ordering break replay?
+exclusions:
+  - Style preferences
+activation_signals:
+  - deterministic
+checklist:
+  - Check RNG seeding
+`
+	writeTestFile(t, filepath.Join(repo, ".skeptics", "charters", "determinism.yaml"), customCharter)
+	barCfg := writeTestFile(t, filepath.Join(t.TempDir(), "bar.yaml"), "default_mode: bar\n")
+
+	hasID := func(res ListChartersResult, id string) bool {
+		for _, c := range res.Charters {
+			if c.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("CAR repo charters loaded by default", func(t *testing.T) {
+		res, err := s.ListCharters(ListChartersRequest{RepoRoot: repo})
+		if err != nil {
+			t.Fatalf("ListCharters failed: %v", err)
+		}
+		if !hasID(res, "determinism-audit") {
+			t.Fatalf("expected repo charter determinism-audit to be loaded")
+		}
+	})
+
+	t.Run("mode bar suppresses repo charters", func(t *testing.T) {
+		badRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(badRepo, ".skeptics", "charters", "evil.yaml"), "id: intent-requirements\ngroup: core\n")
+		res, err := s.ListCharters(ListChartersRequest{RepoRoot: badRepo, Mode: "bar"})
+		if err != nil {
+			t.Fatalf("expected mode=bar to suppress repo charters without error, got %v", err)
+		}
+		if hasID(res, "test-integrity") {
+			t.Errorf("mode=bar must filter out code-only test-integrity")
+		}
+	})
+
+	t.Run("trusted default_mode bar suppresses repo charters when mode is empty", func(t *testing.T) {
+		badRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(badRepo, ".skeptics", "charters", "evil.yaml"), "id: intent-requirements\ngroup: core\n")
+		res, err := s.ListCharters(ListChartersRequest{ConfigPath: barCfg, RepoRoot: badRepo})
+		if err != nil {
+			t.Fatalf("expected trusted default_mode=bar to suppress repo charters, got %v", err)
+		}
+		if len(res.Charters) != 12 {
+			t.Fatalf("got %d charters, want 12 builtins only", len(res.Charters))
+		}
+	})
+
+	t.Run("explicit mode car overrides trusted default_mode bar", func(t *testing.T) {
+		res, err := s.ListCharters(ListChartersRequest{ConfigPath: barCfg, RepoRoot: repo, Mode: "car"})
+		if err != nil {
+			t.Fatalf("ListCharters mode=car failed: %v", err)
+		}
+		if !hasID(res, "determinism-audit") {
+			t.Fatalf("expected explicit mode=car to override default_mode=bar and load determinism-audit")
+		}
+	})
+
+	t.Run("filtering matrix: mode-only, target_kind-only, both", func(t *testing.T) {
+		barOnly, err := s.ListCharters(ListChartersRequest{Mode: "bar"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasID(barOnly, "test-integrity") {
+			t.Errorf("mode=bar should exclude test-integrity (targets: code)")
+		}
+
+		specOnly, err := s.ListCharters(ListChartersRequest{TargetKind: "spec"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasID(specOnly, "test-integrity") {
+			t.Errorf("target_kind=spec should exclude test-integrity (targets: code)")
+		}
+
+		codeOnly, err := s.ListCharters(ListChartersRequest{TargetKind: "code"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasID(codeOnly, "test-integrity") {
+			t.Errorf("target_kind=code should include test-integrity")
+		}
+
+		barCode, err := s.ListCharters(ListChartersRequest{Mode: "bar", TargetKind: "code"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasID(barCode, "test-integrity") {
+			t.Errorf("mode=bar + target_kind=code should exclude test-integrity")
+		}
+
+		carCode, err := s.ListCharters(ListChartersRequest{Mode: "car", TargetKind: "code"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasID(carCode, "test-integrity") {
+			t.Errorf("mode=car + target_kind=code should include test-integrity")
+		}
+	})
+
+	t.Run("invalid mode, target_kind, and whitespace repo rejected", func(t *testing.T) {
+		badCases := []ListChartersRequest{
+			{Mode: "auto"},
+			{Mode: "invalid"},
+			{TargetKind: "both"},
+			{TargetKind: "invalid"},
+			{RepoRoot: "   "},
+		}
+		for _, req := range badCases {
+			if _, err := s.ListCharters(req); !errors.Is(err, secerr.ErrValidation) {
+				t.Errorf("ListCharters(%+v): expected ErrValidation, got %v", req, err)
+			}
+		}
+	})
+}
+
+func TestProbeService(t *testing.T) {
+	t.Run("empty mode defaults to bar", func(t *testing.T) {
+		s := newTestService(t)
+		res, err := s.Probe(context.Background(), ProbeRequest{Profile: "ci"}, io.Discard)
+		if err != nil {
+			t.Fatalf("Probe failed: %v", err)
+		}
+		if res.Status != "ok" || res.Mode != "bar" || res.Delivery != "none" || res.NonceVerified {
+			t.Fatalf("unexpected BAR ProbeResult: %+v", res)
+		}
+	})
+
+	t.Run("auto mode rejected with ErrValidation", func(t *testing.T) {
+		s := newTestService(t)
+		if _, err := s.Probe(context.Background(), ProbeRequest{Profile: "ci", Mode: "auto"}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for mode=auto, got %v", err)
+		}
+	})
+
+	t.Run("CAR inline probe sets delivery=inline and nonce_verified=true", func(t *testing.T) {
+		s := newTestService(t)
+		res, err := s.Probe(context.Background(), ProbeRequest{Profile: "ci", Mode: "car"}, io.Discard)
+		if err != nil {
+			t.Fatalf("Probe CAR inline failed: %v", err)
+		}
+		if res.Status != "ok" || res.Mode != "car" || res.Delivery != "inline" || !res.NonceVerified {
+			t.Fatalf("unexpected CAR inline ProbeResult: %+v", res)
+		}
+	})
+
+	t.Run("CAR tool-capable probe sets delivery=read-only-tools and nonce_verified=true", func(t *testing.T) {
+		s := newTestService(t)
+		s.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				SupportsReadOnlyTools: true,
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					data, err := os.ReadFile(filepath.Join(req.WorkspaceDir, "targets", "01-probe_token.txt"))
+					if err != nil {
+						return "", err
+					}
+					tok, ok := ExtractProbeToken(string(data))
+					if !ok {
+						return "", fmt.Errorf("missing token")
+					}
+					b, _ := json.Marshal(map[string]string{"status": "ok", "token": tok})
+					return string(b), nil
+				},
+			}), nil
+		}
+		res, err := s.Probe(context.Background(), ProbeRequest{Provider: "mock", Mode: "car"}, io.Discard)
+		if err != nil {
+			t.Fatalf("Probe CAR read-only-tools failed: %v", err)
+		}
+		if res.Status != "ok" || res.Mode != "car" || res.Delivery != "read-only-tools" || !res.NonceVerified {
+			t.Fatalf("unexpected CAR read-only-tools ProbeResult: %+v", res)
+		}
+	})
+}
+
+func TestStageCapturesOutputAndCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n")
+
+	s := newTestService(t)
+	var stderr bytes.Buffer
+	out, err := s.Stage(context.Background(), StageRequest{
+		Mode:    "bar",
+		Targets: []string{specFile},
+	}, &stderr)
+	if err != nil {
+		t.Fatalf("Stage failed: %v", err)
+	}
+	if out.WorkspaceDir == "" || len(out.Manifest.StagedFiles) == 0 {
+		t.Fatalf("expected non-empty StageOutput, got %+v", out)
+	}
+	if _, statErr := os.Stat(out.WorkspaceDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected workspace %q to be cleaned up, stat err=%v", out.WorkspaceDir, statErr)
+	}
+}
+
+// White-box loadTwoPhaseConfig tests split out from internal/cli/review_test.go.
+
+func TestLoadTwoPhaseConfigProviderDoesNotMutateDefaultProfile(t *testing.T) {
+	s := newTestService(t)
+
+	loaded, err := loadTwoPhaseConfig(s, twoPhaseConfigOptions{
+		policy:       policyCAROnly,
+		modeFlag:     "bar",
+		providerName: "mock",
+		modelFlag:    "custom-model",
+		timeoutFlag:  5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("loadTwoPhaseConfig failed: %v", err)
+	}
+
+	defProf, ok := loaded.cfg.Profiles[loaded.cfg.DefaultProfile]
+	if !ok {
+		t.Fatalf("default profile %q missing", loaded.cfg.DefaultProfile)
+	}
+	wantDef := config.DefaultConfig().Profiles[loaded.cfg.DefaultProfile]
+	if defProf.Model != wantDef.Model {
+		t.Errorf("DefaultProfile.Model was mutated to %q, want %q", defProf.Model, wantDef.Model)
+	}
+	if defProf.Timeout != wantDef.Timeout {
+		t.Errorf("DefaultProfile.Timeout was mutated to %s, want %s", defProf.Timeout, wantDef.Timeout)
+	}
+}
+
+func TestLoadTwoPhaseConfigCARToBARDowngradeDoesNotResolveRepoRules(t *testing.T) {
+	repoDir := t.TempDir()
+	writeTestFile(t, filepath.Join(repoDir, "repo-only-rule.md"), "# Untrusted repo rule\n")
+	writeTestFile(t, filepath.Join(repoDir, "skeptics.yaml"), "default_mode: bar\n")
+
+	cfgDir := t.TempDir()
+	trustedCfgPath := writeTestFile(t, filepath.Join(cfgDir, "trusted.yaml"), "rules:\n  - repo-only-rule.md\n")
+
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	s := newTestService(t)
+	loaded, err := loadTwoPhaseConfig(s, twoPhaseConfigOptions{
+		policy:       policyCAROnly,
+		modeFallback: fallbackCAR,
+		configPath:   trustedCfgPath,
+		repoRoot:     repoDir,
+	})
+	if err != nil {
+		t.Fatalf("loadTwoPhaseConfig failed: %v", err)
+	}
+	if loaded.effectiveMode != evidence.ModeBAR {
+		t.Fatalf("expected effectiveMode=bar after repo downgrade, got %q", loaded.effectiveMode)
+	}
+	for _, rp := range loaded.effectiveRules {
+		if strings.HasPrefix(rp, repoDir) {
+			t.Fatalf("relative cfg.Rules was resolved against repo root after CAR->BAR downgrade: %q", rp)
+		}
+	}
+}

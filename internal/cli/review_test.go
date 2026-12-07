@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pruuk/council_of_skeptics/internal/config"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
 	"github.com/pruuk/council_of_skeptics/internal/report"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
 )
 
 func TestReviewProfileCIEndToEndScaling(t *testing.T) {
@@ -429,33 +429,10 @@ func TestReviewOutJSONOutCollisionCaseAndSymlink(t *testing.T) {
 }
 
 func TestProviderFlagDoesNotMutateDefaultProfile(t *testing.T) {
+	// Verify end-to-end that --provider mock --model custom --timeout 5s passes
+	// those values into ProviderFactory (white-box loadTwoPhaseConfig non-mutation
+	// is verified in internal/service/service_test.go).
 	r := newTestRunner(t)
-
-	loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
-		policy:       policyCAROnly,
-		modeFlag:     "bar",
-		providerName: "mock",
-		modelFlag:    "custom-model",
-		timeoutFlag:  5 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("loadTwoPhaseConfig failed: %v", err)
-	}
-
-	defProf, ok := loaded.cfg.Profiles[loaded.cfg.DefaultProfile]
-	if !ok {
-		t.Fatalf("default profile %q missing", loaded.cfg.DefaultProfile)
-	}
-	wantDef := config.DefaultConfig().Profiles[loaded.cfg.DefaultProfile]
-	if defProf.Model != wantDef.Model {
-		t.Errorf("DefaultProfile.Model was mutated to %q, want %q", defProf.Model, wantDef.Model)
-	}
-	if defProf.Timeout != wantDef.Timeout {
-		t.Errorf("DefaultProfile.Timeout was mutated to %s, want %s", defProf.Timeout, wantDef.Timeout)
-	}
-
-	// Also verify end-to-end that --provider mock --model custom --timeout 5s passes
-	// those values into ProviderFactory.
 	dir := t.TempDir()
 	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n")
 	var gotProvCfg provider.ProviderConfig
@@ -464,7 +441,7 @@ func TestProviderFlagDoesNotMutateDefaultProfile(t *testing.T) {
 		return provider.New(cfg)
 	}
 	var stdout, stderr bytes.Buffer
-	err = r.Run(context.Background(), []string{
+	err := r.Run(context.Background(), []string{
 		"review", "--provider", "mock", "--model", "custom", "--timeout", "5s",
 		"--mode", "bar", "--target", specFile, "--charters", "intent-requirements",
 	}, &stdout, &stderr)
@@ -481,7 +458,7 @@ func TestReviewJSONOutWriteFailureExits1WithZeroStdout(t *testing.T) {
 	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n")
 	jsonOutPath := filepath.Join(t.TempDir(), "blocked.json")
 
-	baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
+	baseMock := service.DefaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
 
 	r := newTestRunner(t)
 	r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
@@ -626,26 +603,9 @@ func TestReviewTrustBoundaryAndCARToBARDowngradeRules(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chdir(origWD) })
 
+		// Verify end-to-end stage fails to find the relative rule rather than silently loading
+		// repoDir/repo-only-rule.md (white-box loadTwoPhaseConfig assertions live in internal/service/service_test.go).
 		r := newTestRunner(t)
-		loaded, err := loadTwoPhaseConfig(r, twoPhaseConfigOptions{
-			policy:       policyCAROnly,
-			modeFallback: fallbackCAR,
-			configPath:   trustedCfgPath,
-			repoRoot:     repoDir,
-		})
-		if err != nil {
-			t.Fatalf("loadTwoPhaseConfig failed: %v", err)
-		}
-		if loaded.effectiveMode != "bar" {
-			t.Fatalf("expected effectiveMode=bar after repo downgrade, got %q", loaded.effectiveMode)
-		}
-		for _, rp := range loaded.effectiveRules {
-			if strings.HasPrefix(rp, repoDir) {
-				t.Fatalf("relative cfg.Rules was resolved against repo root after CAR->BAR downgrade: %q", rp)
-			}
-		}
-
-		// Also verify end-to-end stage fails to find the relative rule rather than silently loading repoDir/repo-only-rule.md.
 		var stdout, stderr bytes.Buffer
 		err = r.Run(context.Background(), []string{
 			"stage", "--config", trustedCfgPath, "--repo", repoDir, "--target", target,
@@ -908,7 +868,7 @@ func TestReviewMaxReviewersAccessAndChartersConflict(t *testing.T) {
 
 	t.Run("--access inline in CAR forces ToolPolicyNone on tool-capable provider", func(t *testing.T) {
 		r := newTestRunner(t)
-		baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
+		baseMock := service.DefaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
 		var observedPolicies []provider.ToolPolicy
 		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
 			return provider.NewMockProvider(provider.MockConfig{
@@ -1054,7 +1014,7 @@ profiles:
         model: qwen3.5:9b
 `)
 		r := newTestRunner(t)
-		baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements", "security-abuse"} })
+		baseMock := service.DefaultReviewMockConfig(func() []string { return []string{"intent-requirements", "security-abuse"} })
 		geminiAttempts := 0
 		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
 			tools := cfg.Provider == "claude" || cfg.Provider == "gemini"
@@ -1283,7 +1243,7 @@ func TestReviewStage23DefaultConcurrencyAndConfigControls(t *testing.T) {
 		t.Helper()
 		cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "cfg.yaml"), cfgYAML)
 		r := newTestRunner(t)
-		baseMock := defaultReviewMockConfig(func() []string {
+		baseMock := service.DefaultReviewMockConfig(func() []string {
 			return []string{"intent-requirements", "ruleset-compliance", "hostile-generalist"}
 		})
 
@@ -1364,7 +1324,7 @@ profiles:
     provider: mock
 `)
 		r := newTestRunner(t)
-		baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
+		baseMock := service.DefaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
 		stage4Schema := review.Stage4Schema()
 		stage4Calls := 0
 		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {

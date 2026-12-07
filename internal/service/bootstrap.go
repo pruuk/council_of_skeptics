@@ -1,0 +1,793 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/pruuk/council_of_skeptics/internal/charter"
+	"github.com/pruuk/council_of_skeptics/internal/config"
+	"github.com/pruuk/council_of_skeptics/internal/estimator"
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/review"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
+)
+
+const adjudicatorRoleID = "adjudicator"
+
+func newRetryObserver(w io.Writer, roleName, provName string) provider.RetryObserver {
+	if w == nil {
+		return nil
+	}
+	return func(attempt, maxRetries int, delay time.Duration, err error) {
+		var b strings.Builder
+		fmt.Fprintf(&b, "[skeptics] stage=retry")
+		if roleName != "" {
+			fmt.Fprintf(&b, " role=%s", roleName)
+		}
+		if provName != "" {
+			fmt.Fprintf(&b, " provider=%s", provName)
+		}
+		fmt.Fprintf(&b, " attempt=%d/%d delay=%s", attempt, maxRetries, delay.Round(time.Millisecond))
+		if err != nil {
+			fmt.Fprintf(&b, " error=%q", err.Error())
+		}
+		b.WriteByte('\n')
+		_, _ = io.WriteString(w, b.String())
+	}
+}
+
+func wrapWithRetry(inner provider.Provider, cfg config.RetryConfig, stderr io.Writer, roleName string) (provider.Provider, error) {
+	return provider.NewRetryProvider(inner, provider.RetryConfig{
+		MaxRetries:     cfg.MaxRetries,
+		InitialBackoff: cfg.InitialBackoff,
+		MaxBackoff:     cfg.MaxBackoff,
+		OnRetry:        newRetryObserver(stderr, roleName, inner.Name()),
+	})
+}
+
+// allowRepoConfigPolicy governs whether loadTwoPhaseConfig may load repo-local
+// skeptics.yaml in Phase 2.
+type allowRepoConfigPolicy int
+
+const (
+	// policyNever forbids loading repo-local skeptics.yaml (used by probe).
+	policyNever allowRepoConfigPolicy = iota
+	// policyCAROnly permits loading repo-local skeptics.yaml ONLY when trusted
+	// layers resolve to CAR mode (used by stage, review, and estimate).
+	policyCAROnly
+)
+
+// modeFallbackPolicy governs how "auto" or empty default_mode resolves per operation.
+type modeFallbackPolicy int
+
+const (
+	// fallbackBAR resolves "auto" or "" to BAR (used by probe).
+	fallbackBAR modeFallbackPolicy = iota
+	// fallbackCAR resolves "auto" or "" to CAR (used by stage).
+	fallbackCAR
+	// fallbackEstimate classifies inputs upfront via estimator.ClassifyInputs
+	// and resolves "auto" or "" to the Estimator's RecommendedMode (used by review and estimate).
+	fallbackEstimate
+)
+
+type stageParams struct {
+	mode           string
+	targets        []string
+	diffSpec       string
+	task           string
+	taskFile       string
+	rules          []string
+	repoRoot       string
+	maxInlineBytes int64
+	keepStage      bool
+}
+
+type providerParams struct {
+	profile    string
+	provider   string
+	model      string
+	timeout    time.Duration
+	maxRetries *int
+}
+
+type twoPhaseConfigOptions struct {
+	policy         allowRepoConfigPolicy
+	modeFallback   modeFallbackPolicy
+	configPath     string
+	repoRoot       string
+	modeFlag       string
+	profileName    string
+	providerName   string
+	modelFlag      string
+	timeoutFlag    time.Duration
+	maxInlineBytes int64
+	maxReviewers   int
+	maxConcurrency int
+	maxRetries     *int
+	rules          []string
+	targets        []string
+	diffSpec       string
+}
+
+type loadedConfig struct {
+	cfg               config.Config
+	effectiveMode     evidence.Mode
+	recommendedMode   evidence.Mode
+	targetKind        charter.TargetKind
+	effectiveRepoRoot string
+	effectiveRules    []string
+	allowRepoConfig   bool
+	getenv            func(string) string
+}
+
+func resolveModeFallback(raw string, fallback modeFallbackPolicy, recommended evidence.Mode) evidence.Mode {
+	if raw == "" || raw == "auto" {
+		switch fallback {
+		case fallbackBAR:
+			return evidence.ModeBAR
+		case fallbackCAR:
+			return evidence.ModeCAR
+		case fallbackEstimate:
+			return recommended
+		}
+	}
+	return evidence.Mode(raw)
+}
+
+// loadTwoPhaseConfig performs trusted-first config loading, deriving AllowRepoConfig
+// strictly from policy and trusted config layers before optionally loading repo-local
+// skeptics.yaml in Phase 2.
+func loadTwoPhaseConfig(s *Service, opts twoPhaseConfigOptions) (loadedConfig, error) {
+	var (
+		targetKind      charter.TargetKind
+		recommendedMode evidence.Mode
+	)
+	if opts.modeFallback == fallbackEstimate {
+		cls, err := estimator.ClassifyInputs(opts.targets, opts.diffSpec)
+		if err != nil {
+			return loadedConfig{}, err
+		}
+		targetKind = cls.TargetKind
+		recommendedMode = cls.RecommendedMode
+	}
+
+	cliOverrides := config.CLIOverrides{
+		Profile:        opts.profileName,
+		Mode:           opts.modeFlag,
+		MaxReviewers:   opts.maxReviewers,
+		MaxConcurrency: opts.maxConcurrency,
+		MaxRetries:     opts.maxRetries,
+		MaxInlineBytes: opts.maxInlineBytes,
+		Rules:          opts.rules,
+	}
+	// When provider is explicitly passed, do NOT pass Model/Timeout into
+	// config.CLIOverrides so config.Load never mutates cfg.Profiles[cfg.DefaultProfile].
+	if opts.providerName == "" {
+		cliOverrides.Model = opts.modelFlag
+		cliOverrides.Timeout = opts.timeoutFlag
+	}
+
+	// Phase 1: Load ONLY trusted config layers.
+	trustedOpts := s.buildLoadOptions(config.LoadOptions{
+		AllowRepoConfig:    false,
+		ExplicitConfigPath: opts.configPath,
+		CLI:                cliOverrides,
+	})
+	trustedCfg, err := config.Load(trustedOpts)
+	if err != nil {
+		return loadedConfig{}, err
+	}
+
+	trustedMode := resolveModeFallback(trustedCfg.DefaultMode, opts.modeFallback, recommendedMode)
+	if err := trustedMode.Validate(); err != nil {
+		return loadedConfig{}, err
+	}
+
+	// AllowRepoConfig is computed strictly from policy + trusted layers.
+	allowRepoConfig := opts.policy == policyCAROnly && trustedMode == evidence.ModeCAR
+	cfg := trustedCfg
+	effectiveRepoRoot := opts.repoRoot
+	loadOpts := trustedOpts
+
+	if allowRepoConfig {
+		if effectiveRepoRoot == "" {
+			effectiveRepoRoot = "."
+		}
+		loadOpts = s.buildLoadOptions(config.LoadOptions{
+			RepoRoot:           effectiveRepoRoot,
+			AllowRepoConfig:    true,
+			ExplicitConfigPath: opts.configPath,
+			CLI:                cliOverrides,
+		})
+		cfg, err = config.Load(loadOpts)
+		if err != nil {
+			return loadedConfig{}, err
+		}
+	}
+
+	// Honor Layer 3 CAR->BAR repo downgrade cleanly (without clearing CLI.Mode="auto",
+	// so Layer 6 --mode auto still beats Layer 2/4 default_mode: bar).
+	var effectiveMode evidence.Mode
+	if allowRepoConfig && cfg.RepoDowngradedToBAR && opts.modeFlag != string(evidence.ModeCAR) && cfg.DefaultMode != string(evidence.ModeCAR) {
+		effectiveMode = evidence.ModeBAR
+	} else {
+		effectiveMode = resolveModeFallback(cfg.DefaultMode, opts.modeFallback, recommendedMode)
+	}
+	if err := effectiveMode.Validate(); err != nil {
+		return loadedConfig{}, err
+	}
+
+	// Resolve relative cfg.Rules against effectiveRepoRoot ONLY when repo config was
+	// allowed AND the effective mode remains CAR (never after a CAR->BAR downgrade).
+	effectiveRules := append([]string(nil), cfg.Rules...)
+	if allowRepoConfig && effectiveMode == evidence.ModeCAR && len(opts.rules) == 0 && len(effectiveRules) > 0 && effectiveRepoRoot != "" {
+		for i, rp := range effectiveRules {
+			if !filepath.IsAbs(rp) {
+				candidate := filepath.Join(effectiveRepoRoot, rp)
+				if _, statErr := os.Stat(candidate); statErr == nil {
+					effectiveRules[i] = candidate
+				}
+			}
+		}
+	}
+
+	getenv := loadOpts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	return loadedConfig{
+		cfg:               cfg,
+		effectiveMode:     effectiveMode,
+		recommendedMode:   recommendedMode,
+		targetKind:        targetKind,
+		effectiveRepoRoot: effectiveRepoRoot,
+		effectiveRules:    effectiveRules,
+		allowRepoConfig:   allowRepoConfig,
+		getenv:            getenv,
+	}, nil
+}
+
+// stageWorkspace stages an isolated evidence workspace using loaded config and
+// returns a cleanup function that closes the workspace (unless keepStage is set).
+func stageWorkspace(ctx context.Context, s *Service, sp stageParams, loaded loadedConfig) (*evidence.StagedWorkspace, func(io.Writer), error) {
+	stageRepoRoot := loaded.effectiveRepoRoot
+	if loaded.effectiveMode == evidence.ModeBAR {
+		// In BAR mode, only pass repoRoot if diff was explicitly requested.
+		if strings.TrimSpace(sp.diffSpec) == "" {
+			stageRepoRoot = ""
+		}
+	}
+
+	req := evidence.StageRequest{
+		Mode:              loaded.effectiveMode,
+		RepoRoot:          stageRepoRoot,
+		Targets:           sp.targets,
+		DiffSpec:          sp.diffSpec,
+		Task:              sp.task,
+		TaskFile:          sp.taskFile,
+		Rules:             loaded.effectiveRules,
+		ExtraExcludeGlobs: loaded.cfg.ExtraExcludeGlobs,
+		Caps: evidence.Caps{
+			MaxStagedFiles:      loaded.cfg.StagingCaps.MaxStagedFiles,
+			MaxFileBytes:        loaded.cfg.StagingCaps.MaxFileBytes,
+			MaxDiffBytes:        loaded.cfg.StagingCaps.MaxDiffBytes,
+			MaxTotalStagedBytes: loaded.cfg.StagingCaps.MaxTotalStagedBytes,
+			MaxInlineBytes:      loaded.cfg.StagingCaps.MaxInlineBytes,
+		},
+	}
+
+	ws, err := evidence.Stage(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.notifyWorkspace(ws.Dir)
+
+	cleanup := func(stderr io.Writer) {
+		if sp.keepStage {
+			return
+		}
+		if closeErr := ws.Close(); closeErr != nil {
+			fmt.Fprintf(stderr, "skeptics: warning: failed to clean up staged workspace %q: %v\n", ws.Dir, closeErr)
+		}
+	}
+	return ws, cleanup, nil
+}
+
+// profileToProviderConfig maps a resolved config.Profile (parent or role override)
+// into a provider.ProviderConfig.
+func profileToProviderConfig(p config.Profile) provider.ProviderConfig {
+	pc := provider.ProviderConfig{
+		Provider:     string(p.Provider),
+		Model:        p.Model,
+		Timeout:      p.Timeout,
+		ClaudeBinary: p.Claude.Binary,
+		ClaudeEffort: string(p.Claude.Effort),
+		GeminiBinary: p.Gemini.Binary,
+		OllamaHost:   p.Ollama.Host,
+	}
+	if p.Provider == config.ProviderCLI {
+		pc.CLI = &provider.CustomCLIConfig{
+			Binary:                p.CLI.Binary,
+			Args:                  append([]string(nil), p.CLI.Args...),
+			ModelFlag:             p.CLI.ModelFlag,
+			Model:                 p.Model,
+			OutputFormat:          p.CLI.OutputFormat,
+			EnvelopeField:         p.CLI.EnvelopeField,
+			SupportsReadOnlyTools: p.CLI.SupportsReadOnlyTools,
+			EnvAllowlist:          append([]string(nil), p.CLI.EnvAllowlist...),
+			DefaultTimeout:        p.Timeout,
+		}
+	}
+	return pc
+}
+
+// resolveProviderConfig builds a provider.ProviderConfig from either direct
+// provider params (using defaults from config.DefaultConfig().Profiles) or a
+// resolved profile in cfg.
+func resolveProviderConfig(cfg config.Config, pp providerParams, getenv func(string) string) (provider.ProviderConfig, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	if pp.provider != "" {
+		pt := config.ProviderType(pp.provider)
+		if pt == config.ProviderCLI {
+			return provider.ProviderConfig{}, fmt.Errorf("%w: provider \"cli\" is not supported directly; define a provider: cli profile in trusted config.yaml and select it via profile", secerr.ErrValidation)
+		}
+		if err := pt.Validate(); err != nil {
+			return provider.ProviderConfig{}, err
+		}
+		defaults := config.DefaultConfig().Profiles
+		provCfg := provider.ProviderConfig{
+			Provider: string(pt),
+			Model:    pp.model,
+			Timeout:  pp.timeout,
+		}
+		switch pt {
+		case config.ProviderClaude:
+			provCfg.ClaudeBinary = getenv("SKEPTICS_CLAUDE_BINARY")
+			if provCfg.Timeout == 0 {
+				provCfg.Timeout = defaults["daytime"].Timeout
+			}
+		case config.ProviderGemini:
+			provCfg.GeminiBinary = getenv("SKEPTICS_GEMINI_BINARY")
+			if provCfg.Timeout == 0 {
+				provCfg.Timeout = defaults["gemini"].Timeout
+			}
+		case config.ProviderOllama:
+			if provCfg.Model == "" {
+				return provider.ProviderConfig{}, fmt.Errorf("%w: model is required when using provider ollama", secerr.ErrValidation)
+			}
+			provCfg.OllamaHost = getenv("OLLAMA_HOST")
+			if provCfg.OllamaHost == "" {
+				provCfg.OllamaHost = defaults["overnight"].Ollama.Host
+			}
+			if provCfg.Timeout == 0 {
+				provCfg.Timeout = defaults["overnight"].Timeout
+			}
+		case config.ProviderMock:
+			if provCfg.Timeout == 0 {
+				provCfg.Timeout = defaults["ci"].Timeout
+			}
+		}
+		return provCfg, nil
+	}
+
+	prof, err := cfg.ResolveProfile(pp.profile)
+	if err != nil {
+		return provider.ProviderConfig{}, err
+	}
+	return profileToProviderConfig(prof), nil
+}
+
+type reviewPanelOptions struct {
+	configPath     string
+	sp             stageParams
+	pp             providerParams
+	charters       []string
+	maxReviewers   *int
+	maxConcurrency *int
+	accessPolicy   review.AccessPolicy
+	stderr         io.Writer
+}
+
+type preparedReviewPanel struct {
+	loaded           loadedConfig
+	provCfg          provider.ProviderConfig
+	prov             provider.Provider
+	roleConfigs      map[string]provider.ProviderConfig
+	roleProviders    map[string]review.RoleProvider
+	maxConcurrency   int
+	accessPolicy     review.AccessPolicy
+	toolPolicy       provider.ToolPolicy
+	ws               *evidence.StagedWorkspace
+	cleanup          func(io.Writer)
+	repoCharterIDs   []string
+	estimate         estimator.Result
+	selectedCharters []charter.Charter
+}
+
+func (p *preparedReviewPanel) resolveRole(roleID string) (provider.Provider, provider.ProviderConfig) {
+	if rp, ok := p.roleProviders[roleID]; ok && rp.Provider != nil {
+		return rp.Provider, p.roleConfigs[roleID]
+	}
+	return p.prov, p.provCfg
+}
+
+func (p *preparedReviewPanel) resolveRoleInfo(roleID string) (provName, model, access string) {
+	prov, cfg := p.resolveRole(roleID)
+	provName = prov.Name()
+	if provName == "" {
+		provName = cfg.Provider
+	}
+	model = cfg.Model
+	tp, _ := review.ResolveToolPolicy(p.loaded.effectiveMode, p.accessPolicy, prov.Capabilities().SupportsReadOnlyTools)
+	if tp == provider.ToolPolicyReadOnly {
+		access = "read-only"
+	} else {
+		access = "inline"
+	}
+	return provName, model, access
+}
+
+func (p *preparedReviewPanel) aggregateProviderSummary() string {
+	seen := make(map[string]struct{})
+	names := make([]string, 0, len(p.estimate.Selected)+1)
+	addRole := func(roleID string) {
+		name, _, _ := p.resolveRoleInfo(roleID)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	for _, s := range p.estimate.Selected {
+		addRole(s.CharterID)
+	}
+	addRole(adjudicatorRoleID)
+	sort.Strings(names)
+	switch len(names) {
+	case 0:
+		return p.prov.Name()
+	case 1:
+		return names[0]
+	default:
+		return fmt.Sprintf("mixed (%s)", strings.Join(names, ", "))
+	}
+}
+
+func (p *preparedReviewPanel) resolvedAccessSummary() string {
+	var hasReadOnly, hasInline bool
+	checkRole := func(roleID string) {
+		_, _, access := p.resolveRoleInfo(roleID)
+		if access == "read-only" {
+			hasReadOnly = true
+		} else {
+			hasInline = true
+		}
+	}
+	for _, s := range p.estimate.Selected {
+		checkRole(s.CharterID)
+	}
+	checkRole(adjudicatorRoleID)
+	if hasReadOnly && hasInline {
+		return "mixed"
+	}
+	if hasReadOnly {
+		return "read-only"
+	}
+	return "inline"
+}
+
+// prepareReviewPanel is the unified setup pipeline shared by Review and Estimate.
+// It validates inputs, provider access policy, repo charter trust boundaries,
+// 24 KiB prompt budgets, and explicit charters conflicts strictly BEFORE staging
+// any workspace, then stages evidence and executes the deterministic Estimator.
+func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions) (*preparedReviewPanel, error) {
+	var maxReviewersVal, maxConcurrencyVal int
+	if opts.maxReviewers != nil {
+		maxReviewersVal = *opts.maxReviewers
+	}
+	if opts.maxConcurrency != nil {
+		maxConcurrencyVal = *opts.maxConcurrency
+	}
+
+	loaded, err := loadTwoPhaseConfig(s, twoPhaseConfigOptions{
+		policy:         policyCAROnly,
+		modeFallback:   fallbackEstimate,
+		configPath:     opts.configPath,
+		repoRoot:       opts.sp.repoRoot,
+		modeFlag:       opts.sp.mode,
+		profileName:    opts.pp.profile,
+		providerName:   opts.pp.provider,
+		modelFlag:      opts.pp.model,
+		timeoutFlag:    opts.pp.timeout,
+		maxInlineBytes: opts.sp.maxInlineBytes,
+		maxReviewers:   maxReviewersVal,
+		maxConcurrency: maxConcurrencyVal,
+		maxRetries:     opts.pp.maxRetries,
+		rules:          opts.sp.rules,
+		targets:        opts.sp.targets,
+		diffSpec:       opts.sp.diffSpec,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	provCfg, err := resolveProviderConfig(loaded.cfg, opts.pp, loaded.getenv)
+	if err != nil {
+		return nil, err
+	}
+
+	// Construct default and role providers upfront with a closure that reads
+	// selectedIDs at runtime (never at construction time) so pre-staging
+	// access validation runs before staging.
+	var selectedIDs []string
+	selectedIDsFn := func() []string { return selectedIDs }
+	attachReviewMock := func(pc *provider.ProviderConfig) {
+		if pc.Provider == string(config.ProviderMock) && pc.Mock == nil {
+			pc.Mock = DefaultReviewMockConfig(selectedIDsFn)
+		}
+	}
+
+	factory := s.providerFactory()
+	attachReviewMock(&provCfg)
+	rawProv, err := factory(provCfg)
+	if err != nil {
+		return nil, err
+	}
+	prov, err := wrapWithRetry(rawProv, loaded.cfg.Retry, opts.stderr, "default")
+	if err != nil {
+		return nil, err
+	}
+
+	var roleConfigs map[string]provider.ProviderConfig
+	var roleProviders map[string]review.RoleProvider
+	if opts.pp.provider == "" {
+		prof, err := loaded.cfg.ResolveProfile(opts.pp.profile)
+		if err != nil {
+			return nil, err
+		}
+		if len(prof.Roles) > 0 {
+			roleConfigs = make(map[string]provider.ProviderConfig, len(prof.Roles))
+			roleProviders = make(map[string]review.RoleProvider, len(prof.Roles))
+			roleNames := make([]string, 0, len(prof.Roles))
+			for rn := range prof.Roles {
+				roleNames = append(roleNames, rn)
+			}
+			sort.Strings(roleNames)
+			for _, rn := range roleNames {
+				resolvedRoleProf := prof.ResolveRole(rn)
+				rc := profileToProviderConfig(resolvedRoleProf)
+				attachReviewMock(&rc)
+				rawRP, err := factory(rc)
+				if err != nil {
+					return nil, err
+				}
+				rp, err := wrapWithRetry(rawRP, loaded.cfg.Retry, opts.stderr, rn)
+				if err != nil {
+					return nil, err
+				}
+				roleConfigs[rn] = rc
+				roleProviders[rn] = review.RoleProvider{
+					Provider: rp,
+					Model:    rc.Model,
+					Timeout:  rc.Timeout,
+				}
+			}
+		}
+	}
+
+	resolveRole := func(roleID string) (provider.Provider, provider.ProviderConfig) {
+		if rp, ok := roleProviders[roleID]; ok && rp.Provider != nil {
+			return rp.Provider, roleConfigs[roleID]
+		}
+		return prov, provCfg
+	}
+
+	// Point 1 (pre-staging): validate default provider and adjudicator role.
+	toolPolicy, err := review.ResolveToolPolicy(loaded.effectiveMode, opts.accessPolicy, prov.Capabilities().SupportsReadOnlyTools)
+	if err != nil {
+		return nil, err
+	}
+	adjProv, _ := resolveRole(adjudicatorRoleID)
+	if _, err := review.ResolveToolPolicy(loaded.effectiveMode, opts.accessPolicy, adjProv.Capabilities().SupportsReadOnlyTools); err != nil {
+		return nil, err
+	}
+
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		return nil, err
+	}
+
+	catalog := make([]charter.Charter, 0, len(builtins))
+	catalog = append(catalog, builtins...)
+
+	repoCharterIDs := make([]string, 0)
+	if loaded.allowRepoConfig && loaded.effectiveMode == evidence.ModeCAR {
+		repoCharters, err := charter.LoadRepoCharters(loaded.effectiveRepoRoot, builtins)
+		if err != nil {
+			return nil, err
+		}
+		for _, rc := range repoCharters {
+			if err := review.ValidateCharterPromptBudget(rc, loaded.effectiveMode); err != nil {
+				return nil, err
+			}
+			repoCharterIDs = append(repoCharterIDs, rc.ID)
+		}
+		catalog = append(catalog, repoCharters...)
+	}
+
+	// Validate explicit charters, max_reviewers conflict, and Point 1
+	// per-role access read-only for explicit charters strictly before staging.
+	if len(opts.charters) > 0 {
+		explicitSelected, err := charter.SelectForTarget(catalog, string(loaded.effectiveMode), loaded.targetKind, opts.charters)
+		if err != nil {
+			return nil, err
+		}
+		if opts.maxReviewers != nil && len(explicitSelected) > *opts.maxReviewers {
+			return nil, fmt.Errorf(
+				"%w: charters selects %d unique charters, exceeding explicit max_reviewers %d",
+				secerr.ErrValidation, len(explicitSelected), *opts.maxReviewers,
+			)
+		}
+		for _, ec := range explicitSelected {
+			rp, _ := resolveRole(ec.ID)
+			if _, err := review.ResolveToolPolicy(loaded.effectiveMode, opts.accessPolicy, rp.Capabilities().SupportsReadOnlyTools); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	ws, cleanup, err := stageWorkspace(ctx, s, opts.sp, loaded)
+	if err != nil {
+		return nil, err
+	}
+
+	estRes, err := estimator.Estimate(estimator.Request{
+		Workspace:        ws,
+		OriginalTargets:  opts.sp.targets,
+		Mode:             loaded.effectiveMode,
+		RecommendedMode:  loaded.recommendedMode,
+		TargetKind:       loaded.targetKind,
+		Catalog:          catalog,
+		MaxReviewers:     loaded.cfg.MaxReviewers,
+		ExplicitCharters: opts.charters,
+	})
+	if err != nil {
+		_ = ws.Close()
+		return nil, err
+	}
+
+	byID := make(map[string]charter.Charter, len(catalog))
+	for _, c := range catalog {
+		byID[c.ID] = c
+	}
+
+	selectedCharters := make([]charter.Charter, 0, len(estRes.Selected))
+	selectedIDs = make([]string, 0, len(estRes.Selected))
+	for _, sel := range estRes.Selected {
+		c, ok := byID[sel.CharterID]
+		if !ok {
+			_ = ws.Close()
+			return nil, fmt.Errorf("estimator selected unknown charter %q", sel.CharterID)
+		}
+		if err := review.ValidateCharterPromptBudget(c, loaded.effectiveMode); err != nil {
+			_ = ws.Close()
+			return nil, err
+		}
+		// Point 2 (post-estimate): validate dynamically selected charter role
+		// providers against access read-only, closing ws directly even if keepStage.
+		rp, _ := resolveRole(c.ID)
+		if _, err := review.ResolveToolPolicy(loaded.effectiveMode, opts.accessPolicy, rp.Capabilities().SupportsReadOnlyTools); err != nil {
+			_ = ws.Close()
+			return nil, err
+		}
+		selectedCharters = append(selectedCharters, c)
+		selectedIDs = append(selectedIDs, c.ID)
+	}
+
+	// Stage 2/3 provider-aware default MaxConcurrency: 1 if any active Stage 2/3
+	// charter resolves to ollama, else 3 (unless explicitly set via caller or config).
+	maxConcurrency := loaded.cfg.MaxConcurrency
+	if maxConcurrency == 0 {
+		hasOllama := false
+		for _, c := range selectedCharters {
+			_, rc := resolveRole(c.ID)
+			if rc.Provider == string(config.ProviderOllama) {
+				hasOllama = true
+				break
+			}
+		}
+		if hasOllama {
+			maxConcurrency = 1
+		} else {
+			maxConcurrency = 3
+		}
+	}
+
+	return &preparedReviewPanel{
+		loaded:           loaded,
+		provCfg:          provCfg,
+		prov:             prov,
+		roleConfigs:      roleConfigs,
+		roleProviders:    roleProviders,
+		maxConcurrency:   maxConcurrency,
+		accessPolicy:     opts.accessPolicy,
+		toolPolicy:       toolPolicy,
+		ws:               ws,
+		cleanup:          cleanup,
+		repoCharterIDs:   repoCharterIDs,
+		estimate:         estRes,
+		selectedCharters: selectedCharters,
+	}, nil
+}
+
+func toEstimateSummary(panel *preparedReviewPanel) *review.EstimateSummary {
+	est := panel.estimate
+	selected := make([]review.EstimateSelection, len(est.Selected))
+	for i, s := range est.Selected {
+		sigs := append([]string(nil), s.MatchedSignals...)
+		if sigs == nil {
+			sigs = []string{}
+		}
+		provName, model, access := panel.resolveRoleInfo(s.CharterID)
+		selected[i] = review.EstimateSelection{
+			CharterID:      s.CharterID,
+			Group:          string(s.Group),
+			Source:         string(s.Source),
+			Reason:         s.Reason,
+			MatchedSignals: sigs,
+			Provider:       provName,
+			Model:          model,
+			Access:         access,
+		}
+	}
+	matched := append([]string(nil), est.MatchedSignals...)
+	if matched == nil {
+		matched = []string{}
+	}
+	adjProv, adjModel, adjAccess := panel.resolveRoleInfo(adjudicatorRoleID)
+	adjudicator := &review.EstimateSelection{
+		CharterID:      adjudicatorRoleID,
+		Group:          adjudicatorRoleID,
+		Source:         "builtin",
+		Reason:         "Stage 4 adjudication and coverage audit",
+		MatchedSignals: []string{},
+		Provider:       adjProv,
+		Model:          adjModel,
+		Access:         adjAccess,
+	}
+	return &review.EstimateSummary{
+		RecommendedMode: string(est.RecommendedMode),
+		EffectiveMode:   string(est.EffectiveMode),
+		TargetKind:      string(est.TargetKind),
+		ScopeTier:       string(est.ScopeTier),
+		MaxReviewers:    est.MaxReviewers,
+		MatchedSignals:  matched,
+		Selected:        selected,
+		Adjudicator:     adjudicator,
+	}
+}
+
+func buildTargetSummary(targets []string, diffSpec string) string {
+	var parts []string
+	if strings.TrimSpace(diffSpec) != "" {
+		parts = append(parts, "diff:"+strings.TrimSpace(diffSpec))
+	}
+	for _, t := range targets {
+		parts = append(parts, t)
+	}
+	return strings.Join(parts, ", ")
+}

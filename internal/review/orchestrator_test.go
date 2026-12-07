@@ -2501,3 +2501,228 @@ func TestRun_ConcurrentRetryProviderWithSharedSyncStderr(t *testing.T) {
 		t.Fatalf("expected stage2 diagnostic lines in shared stderr, got:\n%s", diagOut)
 	}
 }
+
+func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	t.Run("full_stage2_stage3_stage4", func(t *testing.T) {
+		charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+		prov := provider.NewMockProvider(provider.MockConfig{
+			Model: "mock-progress",
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Gap in "+cid, "spec.md:1", SeverityHigh, ConfidenceHigh, "requirements"),
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return mustJSONString(t, Stage3Output{
+						Challenges: []Challenge{
+							{
+								TargetFindingID:   "F-001",
+								Stance:            StanceSupport,
+								Argument:          "Confirmed concrete ambiguity in the spec.",
+								Evidence:          "spec.md:1 omits error-handling requirements.",
+								RelatedFindingIDs: []string{},
+							},
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings: []AdjudicatedItem{
+							{
+								Finding:               "Consolidated spec gap",
+								Location:              "spec.md:1",
+								Severity:              SeverityHigh,
+								Category:              "requirements",
+								Evidence:              "Observed concrete defect at spec.md:1 in staged artifact.",
+								FailureScenario:       "Under load at spec.md:1, invalid state causes silent data corruption.",
+								Impact:                "Users experience silent corruption and failed audit checks.",
+								Recommendation:        "Validate input strictly and fail closed before persisting.",
+								Confidence:            ConfidenceHigh,
+								SourceFindingIDs:      []string{"F-001", "F-002"},
+								AdjudicationRationale: "Supported across both independent reviewers.",
+							},
+						},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		var stages []string
+		_, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			OnProgress: func(stage, message string) {
+				if strings.TrimSpace(message) == "" {
+					t.Errorf("empty progress message for stage %q", stage)
+				}
+				stages = append(stages, stage)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		want := []string{"stage2", "stage3", "stage4"}
+		if !reflect.DeepEqual(stages, want) {
+			t.Fatalf("OnProgress stages = %v, want %v", stages, want)
+		}
+	})
+
+	t.Run("skip_stage3_on_zero_findings", func(t *testing.T) {
+		charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+		prov := provider.NewMockProvider(provider.MockConfig{
+			Model: "mock-progress",
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "No concrete issues found.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		var stages []string
+		_, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			OnProgress: func(stage, message string) {
+				stages = append(stages, stage)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		want := []string{"stage2", "stage4"}
+		if !reflect.DeepEqual(stages, want) {
+			t.Fatalf("OnProgress stages = %v, want %v", stages, want)
+		}
+	})
+
+	t.Run("skip_stage3_on_single_charter", func(t *testing.T) {
+		charters := testCharters(t, "intent-requirements")
+		prov := provider.NewMockProvider(provider.MockConfig{
+			Model: "mock-progress",
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Single charter finding", "spec.md:1", SeverityMedium, ConfidenceHigh, "requirements"),
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings: []AdjudicatedItem{
+							{
+								Finding:               "Single charter finding",
+								Location:              "spec.md:1",
+								Severity:              SeverityMedium,
+								Category:              "requirements",
+								Evidence:              "Observed concrete defect at spec.md:1 in staged artifact.",
+								FailureScenario:       "Under load at spec.md:1, invalid state causes silent data corruption.",
+								Impact:                "Users experience silent corruption and failed audit checks.",
+								Recommendation:        "Validate input strictly and fail closed before persisting.",
+								Confidence:            ConfidenceHigh,
+								SourceFindingIDs:      []string{"F-001"},
+								AdjudicationRationale: "Valid single-charter finding.",
+							},
+						},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		var stages []string
+		_, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			OnProgress: func(stage, message string) {
+				stages = append(stages, stage)
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		want := []string{"stage2", "stage4"}
+		if !reflect.DeepEqual(stages, want) {
+			t.Fatalf("OnProgress stages = %v, want %v", stages, want)
+		}
+	})
+
+	t.Run("nil_on_progress_safe", func(t *testing.T) {
+		charters := testCharters(t, "intent-requirements")
+		prov := provider.NewMockProvider(provider.MockConfig{
+			Model: "mock-progress",
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Clean.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		if _, err := Run(context.Background(), Request{
+			Mode:       evidence.ModeBAR,
+			Workspace:  ws,
+			Provider:   prov,
+			Charters:   charters,
+			OnProgress: nil,
+		}); err != nil {
+			t.Fatalf("Run with nil OnProgress failed: %v", err)
+		}
+	})
+}
