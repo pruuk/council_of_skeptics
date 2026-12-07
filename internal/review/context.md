@@ -1,17 +1,27 @@
-# Package `internal/review`
+# `internal/review` Context
 
-Implements Stages 2–4 of the Skeptics' Room review protocol: portable JSON Schemas, semantic validation, per-call untrusted-data framing, prompt construction, configurable multi-attempt schema/semantic repair, per-role provider routing, fail-fast parallel orchestration, canonical result normalization, and mutex-synchronized `stderr` diagnostics.
+## Purpose
+Runs Stages 2–4 of the Skeptics' Room review protocol:
+- **Stage 2 (Independent Investigation):** Runs selected reviewer charters in parallel with zero visibility into each other's findings.
+- **Stage 3 (Challenge Round):** Shares anonymized Stage 2 findings so reviewers challenge weak claims, spot interactions, and flag shared root causes.
+- **Stage 4 (Adjudication & Coverage Audit):** A separate Adjudicator evaluates every finding and challenge without defaulting to majority vote, then audits coverage and blind spots.
 
-## Files
-- `types.go` — Domain types (`AccessPolicy`, `ParseAccessPolicy`, `ResolveToolPolicy`, `EstimateSelection` with optional `Provider`/`Model`/`Access`, `EstimateSummary` with optional `Adjudicator`, `RoleProvider`, `Request` with `RoleProviders`, `*int` `MaxRepairRetries`, and optional synchronous `OnProgress func(stage, message string)`, `Result`, `Finding`, `Stage2Output`, `IndexedFinding`, `AnonymizedFinding`, `Challenge`, `Stage3Output`, `CharterChallenges`, `AdjudicatedItem`, `DismissedItem`, `CoverageAudit`, `Stage4Output`, `FlaggedOutput`), `SeverityRank`/`ConfidenceRank`, and `ErrSemanticValidation` / `*SemanticValidationError` (intentionally distinct from `secerr.ErrValidation` so unrepairable Stage 4 / all-Stage-2 failures exit `1`, never `2`).
-- `schemas.go` — Minified portable JSON Schemas (`Stage2Schema`, `Stage3Schema`, `Stage4Schema`) using only `{type, properties, required, additionalProperties: false, enum, items, minLength}`.
-- `validate.go` — `ValidateStage2`, `ValidateStage3`, `ValidateStage4` enforcing schema + semantic invariants (non-placeholder text, 8 KiB field caps, array count caps, `no_findings` consistency, Stage 3 ID integrity, Stage 4 strict `F-*` partition & 0-finding lock, 1-to-1 `charter_coverage`).
-- `framing.go` — `WrapUntrustedData` (128-bit randomized per-call delimiter), `TruncateUTF8`, and `ExtractRepairPayload` (Claude CLI envelope-aware extraction with 16 KiB repair / 2 KiB diagnostic caps).
-- `prompts.go` — `BuildManifestSummary`, `AnonymizeFindings` (strips `charter_id`, charter name, `category`), Stage 2/3/4/repair prompt builders, and `ValidateCharterPromptBudget(c, mode)` enforcing Stage 2 & Stage 3 `(SystemPrompt + JSONSchema) <= provider.MaxClaudeFlagBytes` (24 KiB) unconditionally across all providers.
-- `diag.go` — `diagLogger` mutex-synchronized structured line logger to `stderr` (defaults nil writer to `io.Discard`).
-- `normalize.go` — `NormalizeResult` pure idempotent canonical sorter (`SeverityRank, ConfidenceRank, Location, Finding, joined SourceFindingIDs`), sequential `A-001..` ID assigner across tiers, deep-cloner for optional `*EstimateSummary` (cloning `Adjudicator` before any empty-`Selected` early return, copying per-role `Provider`/`Model`/`Access`), and nil-to-`[]` slice normalizer (including nested `EstimateSummary.MatchedSignals`, `Selected`, `Selected[i].MatchedSignals`, and `Adjudicator.MatchedSignals`).
-- `orchestrator.go` — `Run(ctx, req)` resolving per-role `RoleProviders` (charter IDs + `"adjudicator"`, falling back to default `req.Provider`/`req.Model`/`req.Timeout` when absent or `Provider == nil`, rejecting negative timeouts and `MaxRepairRetries` outside `[0, 3]`), enforcing per-role `ResolveToolPolicy` (failing closed on `AccessReadOnly` if any active charter or `"adjudicator"` lacks read-only tools) and unconditional `ValidateCharterPromptBudget`, running upfront `InlinePack(0)` pre-check whenever **any** active role resolves to `ToolPolicyNone` (propagating inline truncation warnings to `Result.Warnings`, `stderr`, and Stage 4 prompt), invoking optional `req.OnProgress` synchronously from `Run`'s orchestrator goroutine before Stage 2 (`"stage2"`), Stage 3 (`"stage3"`, omitted when Stage 3 short-circuits), and Stage 4 (`"stage4"`), emitting per-role `diagLogger` attribution and aggregate mixed `Result.Provider`/`Result.Model`, executing Stages 2–4 with multi-attempt `invokeWithRepair` (`0..3` attempts, feeding the latest error & raw output into each next attempt, failing fast on runtime/transport/cancel errors), and fail-fast `context.WithCancelCause` + `sync.WaitGroup` sibling cancellation/join.
+Also owns portable JSON Schemas, semantic validation, randomized untrusted-data framing, bounded repair retries, per-role provider routing, and deterministic result normalization.
 
-## Dependencies & Invariants
-- Imports only `internal/charter`, `internal/evidence`, `internal/provider`, `internal/secerr`, and stdlib (zero imports of `internal/config`, `internal/report`, or `internal/cli`).
-- All runtime/transport/timeout/cancellation errors (including during repair retries) fail fast, cancel sibling goroutines, and `wg.Wait()` before returning so staged workspace handles are always released before cleanup.
+## Key Files & Entry Points
+- `orchestrator.go`: `Run(ctx, req)` — resolves per-role providers, validates tool policies and prompt budgets, runs Stages 2–4 with fail-fast parallel cancellation (`context.WithCancelCause` + `sync.WaitGroup`), handles multi-attempt schema/semantic repair (`0..3` retries), and fires optional `req.OnProgress` callbacks synchronously at stage boundaries (`stage2`, `stage3`, `stage4`).
+- `types.go`: Core domain structs (`Request`, `Result`, `Finding`, `Challenge`, `AdjudicatedItem`, `CoverageAudit`, `RoleProvider`, `AccessPolicy`, `EstimateSummary`) and `ErrSemanticValidation` (kept distinct from `secerr.ErrValidation` so unrepairable LLM output exits `1`, not `2`).
+- `schemas.go`: Minified, cross-provider JSON Schemas (`Stage2Schema`, `Stage3Schema`, `Stage4Schema`).
+- `validate.go`: `ValidateStage2`, `ValidateStage3`, `ValidateStage4` — enforces both JSON Schema and semantic rules (no placeholder text, 8 KiB field caps, `no_findings` consistency, Stage 3 finding-ID integrity, Stage 4 complete `F-*` partition and 1-to-1 charter coverage).
+- `prompts.go`: Builds Stage 2/3/4 and repair prompts, anonymizes findings for Stage 3 (stripping charter IDs/names/categories), and enforces the 24 KiB `ValidateCharterPromptBudget` limit across all providers.
+- `framing.go`: Wraps untrusted evidence in per-call 128-bit random delimiters (`WrapUntrustedData`), truncates safely on UTF-8 boundaries, and extracts payloads for repair retries.
+- `normalize.go`: `NormalizeResult` — sorts findings deterministically by severity/confidence/location, assigns sequential `A-001..` IDs, deep-clones `EstimateSummary`, and converts nil slices to empty `[]`.
+- `diag.go`: Thread-safe `diagLogger` writing structured progress lines to `stderr`.
+
+## Invariants & Guards
+- **Acyclic imports:** Imports only `internal/charter`, `internal/evidence`, `internal/provider`, `internal/secerr`, and stdlib (never `config`, `report`, `service`, `cli`, or `mcpserver`).
+- **Fail-fast cleanup:** Any runtime, transport, timeout, or cancellation error immediately cancels sibling goroutines and waits (`wg.Wait()`) before returning so staged temp workspaces can always be deleted cleanly.
+- **Inline fallback pre-check:** Whenever any active role uses `ToolPolicyNone`, `InlinePack(0)` runs upfront so truncation warnings propagate to `Result.Warnings`, `stderr`, and Stage 4.
+
+## Testing Notes
+- Run tests: `go test -count=1 -v ./internal/review/...`.

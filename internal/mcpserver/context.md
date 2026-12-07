@@ -1,22 +1,23 @@
-# `internal/mcpserver`
+# `internal/mcpserver` Context
 
 ## Purpose
-Implements the local Model Context Protocol (MCP) server for Council of Skeptics on top of `github.com/modelcontextprotocol/go-sdk/mcp`, consuming `internal/service` directly via the narrow `Backend` interface (`var _ Backend = (*service.Service)(nil)`). Never imports `internal/cli`.
+Implements the local Model Context Protocol (MCP) server (`skeptics mcp`) on top of `github.com/modelcontextprotocol/go-sdk/mcp`. It lets coding agents (Antigravity, Claude Code, Cursor, etc.) run reviews, preview panels, list charters, and probe providers over stdio. It talks directly to `internal/service` via a narrow `Backend` interface and never imports `internal/cli`.
 
-## Key Files
-- `server.go` — `Config` (including `SaveReports`), `Backend` interface, `Server`/`NewServer` (initializing `baseCtx: context.Background()` and `jobStore`), shared `prepareReviewCall` / `renderReviewContent` / `reviewResultContent` helpers, MCP caller override bounds (`max_concurrency` `[1, 16]`, `max_reviewers` `[1, 20]`, `max_retries` `[0, 5]`, `timeout` `(0, 30m]`, bare `provider: "cli"` rejection), optional fail-fast `--max-concurrent-reviews` semaphore, explicit `additionalProperties: false` input schemas, and handlers for all 7 tools (`skeptics_review`, `skeptics_start_review`, `skeptics_get_review`, `skeptics_cancel_review`, `skeptics_estimate`, `skeptics_list_charters`, `skeptics_probe`).
-- `jobs.go` — Bounded in-memory async `jobStore` (`maxFinishedJobs = 32`, `finishedJobTTL = 1h`, `maxActiveAsyncJobs = 16`, `defaultWaitSeconds = 30`, `maxWaitSeconds = 60`, configurable `cancelWaitTimeout` defaulting to `5s`), `isTerminalStatus`, `generateJobID`, panic-recovering async execution with strict LIFO goroutine exit order (commit terminal state + prune → release `reviewSem` → `jobCancel()` → `close(job.done)` → `activeHandlers.Done()`), and handlers for `skeptics_start_review`, `skeptics_get_review`, and `skeptics_cancel_review`.
-- `save_report.go` — Server-side timestamped Markdown report auto-save (`saveReviewReport` / `saveReviewReportAt`) into `<baseDir>/skeptics-reviews/<stem>-<YYYYMMDD-HHMMSS>.md`, confined via `os.OpenRoot` with symlink/reparse-point rejection (`root.Lstat`) and atomic `os.O_CREATE|os.O_EXCL` collision handling (`-2`..`-99`), best-effort so disk errors never discard a completed review.
-- `roots.go` — `RootAllowlist` (`ParseRoots`, `ResolveAndCheck`) enforcing optional `--root` directory confinement with dual-root (`absRoot` + `canonRoot`) lexical pre-checks, canonical path rewriting via `evidence.CanonicalizePath`, and ancestor-walk symlink/junction existence-oracle prevention.
-- `errors.go` — `ErrBusy` sentinel and deterministic 8-category tool error mapping (`canceled` > `timeout` > `busy` > `trust_boundary` > `isolation` > `validation` > `provider` > `internal`) returned as `CallToolResult{IsError: true}` without terminating the MCP session.
-- `progress.go` — Per-call mutex-guarded monotonic `progressEmitter` mapping `"stage1".."stage5"` → `1..5` (`total: 5`) for best-effort `notifications/progress` (used only by synchronous `skeptics_review`).
-- `transport.go` — Cancel-aware `io.ReadCloser` + non-closing `io.WriteCloser` for `mcp.IOTransport`, `Serve`, and `Server.Run` deriving `runCtx`/`runCancel` so clean client EOF marks `jobStore` shutting down, cancels running async jobs and long-polling handlers, waits on `activeHandlers.Wait()`, and normalizes clean EOF (`io.EOF` / `mcp.ErrConnectionClosed` when outer `ctx.Err() == nil`) to `nil`.
-- `roots_test.go`, `server_test.go`, `jobs_test.go` — Unit and in-memory/pipe SDK protocol tests covering allowlist/junction/oracle/implicit-CWD guards, all 7 tool schemas, forbidden fields, sync & async review lifecycles, long-poll timeout/caller cancel, cancel + immediate semaphore reuse, clean-EOF async shutdown barrier, shared concurrency cap + 16-job safety cap, `(finishedAt, finishSeq)` + 1h TTL retention eviction, panic recovery & render failure, validation guards, and `os.OpenRoot` report auto-save.
+## Key Files & Entry Points
+- `server.go`: `Config`, `Backend` interface (`var _ Backend = (*service.Service)(nil)`), `NewServer`, shared `prepareReviewCall` and `renderReviewContent` helpers, caller override bounds (`max_concurrency` `[1,16]`, `max_reviewers` `[1,20]`, `max_retries` `[0,5]`, `timeout` `(0,30m]`), optional `--max-concurrent-reviews` semaphore, strict JSON schemas (`additionalProperties: false`), and tool handlers for all 7 MCP tools.
+- `jobs.go`: Bounded in-memory async `jobStore` powering `skeptics_start_review`, `skeptics_get_review` (long-poll `wait_seconds`, default 30, max 60), and `skeptics_cancel_review`. Keeps up to 32 finished jobs (1h TTL, evicted by oldest completion) and caps active async jobs at 16.
+- `save_report.go`: Optional server-side auto-save (`--save-reports`, default `true`) writing pure Markdown into `<target-dir>/skeptics-reviews/<stem>-<YYYYMMDD-HHMMSS>.md` using `os.OpenRoot` + `O_EXCL` (rejecting symlinks and collisions). Best-effort: a disk write error logs a warning to `stderr` without discarding a finished review.
+- `roots.go`: Optional `--root` directory allowlist (`ParseRoots`, `ResolveAndCheck`). Retains both cleaned and canonical roots, checks lexical containment before touching disk (preventing existence oracles), canonicalizes paths via `evidence.CanonicalizePath`, and walks ancestors to block symlink/NTFS-junction escapes.
+- `errors.go`: `ErrBusy` sentinel and deterministic 8-category tool error mapping (`canceled` > `timeout` > `busy` > `trust_boundary` > `isolation` > `validation` > `provider` > `internal`) returned as `CallToolResult{IsError: true}` without killing the MCP session.
+- `progress.go`: Monotonic `progressEmitter` (`stage1..stage5` → `1..5`) for synchronous `skeptics_review` `notifications/progress`.
+- `transport.go`: Cancel-aware `io.ReadCloser` + non-closing `io.WriteCloser` for `mcp.IOTransport`, plus `Serve` / `Server.Run` graceful shutdown (canceling running async jobs on clean client EOF and waiting for `activeHandlers.Wait()`).
+- `roots_test.go`, `server_test.go`, `jobs_test.go`: Unit and SDK client/server protocol tests.
 
-## Invariants
-- Never import `internal/cli`.
-- All 7 tool input schemas MUST set `"additionalProperties": false` and omit CLI-only/host-write fields (`config`, `task_file`, `max_inline_bytes`, `out`, `json_out`, `keep_stage`, `fail_on`).
-- Explicit host paths (`repo`, `targets`, `rules`) MUST be validated and rewritten via `RootAllowlist.ResolveAndCheck` strictly before calling `Backend.ResolveEffectiveMode` for the implicit-CWD guard.
-- `[trust_boundary]` errors MUST reference only the caller-supplied path string (never resolved host paths or symlink targets).
-- Both `"running"` and `"canceling"` async jobs are non-terminal (`!isTerminalStatus`), count toward `maxActiveAsyncJobs`, and are NEVER evicted by `pruneLocked`.
-- Background async goroutines MUST commit terminal state and release `reviewSem` strictly before closing `job.done`.
+## Invariants & Guards
+- **Acyclic imports:** Never imports `internal/cli`.
+- **Read-only tool surface:** All 7 tool schemas set `additionalProperties: false` and forbid CLI-only/host-write args (`config`, `task_file`, `max_inline_bytes`, `out`, `json_out`, `keep_stage`, `fail_on`).
+- **Path validation order:** Explicit host paths (`repo`, `targets`, `rules`) are always validated and canonicalized before checking whether an omitted `repo` needs CWD. `[trust_boundary]` errors never leak resolved host paths or symlink targets.
+- **Async job lifecycle:** `"running"` and `"canceling"` jobs are never evicted by pruning. Background goroutines always commit terminal state and release `reviewSem` before closing `job.done`.
+
+## Testing Notes
+- Run tests: `go test -count=1 -v ./internal/mcpserver/...`.
