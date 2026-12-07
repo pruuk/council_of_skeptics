@@ -9,17 +9,20 @@ import (
 	"strings"
 )
 
-func resolveClaudeBinary(binary string) (ResolvedCommand, error) {
+func resolveCLIBinary(binary, defaultBinary string) (ResolvedCommand, error) {
 	if binary == "" {
-		binary = "claude"
+		binary = defaultBinary
+	}
+	if binary == "" {
+		return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: CLI binary name is empty", ErrUnavailable))
 	}
 	resolved, err := exec.LookPath(binary)
 	if err != nil {
-		return ResolvedCommand{}, fmt.Errorf("%w: claude binary %q not found: %v", ErrUnavailable, binary, err)
+		return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: CLI binary %q not found: %v", ErrUnavailable, binary, err))
 	}
 	ext := strings.ToLower(filepath.Ext(resolved))
 	if ext == ".cmd" || ext == ".bat" || ext == ".ps1" {
-		return ResolvedCommand{}, fmt.Errorf("%w: unsupported claude shim %q on non-Windows host", ErrUnavailable, resolved)
+		return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: unsupported CLI shim %q on non-Windows host", ErrUnavailable, resolved))
 	}
 	return ResolvedCommand{Path: resolved}, nil
 }

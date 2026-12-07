@@ -14,12 +14,12 @@ import (
 )
 
 func TestEnumValidation(t *testing.T) {
-	for _, p := range []ProviderType{ProviderClaude, ProviderOllama, ProviderMock} {
+	for _, p := range []ProviderType{ProviderClaude, ProviderGemini, ProviderOllama, ProviderCLI, ProviderMock} {
 		if err := p.Validate(); err != nil {
 			t.Errorf("ProviderType(%q).Validate() unexpected error: %v", p, err)
 		}
 	}
-	for _, bad := range []ProviderType{"", "openai", "CLAUDE", "gemini"} {
+	for _, bad := range []ProviderType{"", "openai", "CLAUDE", "GEMINI", "CLI"} {
 		err := bad.Validate()
 		if !errors.Is(err, secerr.ErrValidation) {
 			t.Errorf("ProviderType(%q).Validate() = %v, want ErrValidation", bad, err)
@@ -51,6 +51,20 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.MaxReviewers != 6 {
 		t.Errorf("MaxReviewers = %d, want 6", cfg.MaxReviewers)
 	}
+	if cfg.MaxConcurrency != 0 {
+		t.Errorf("MaxConcurrency = %d, want 0 (unset)", cfg.MaxConcurrency)
+	}
+	if cfg.MaxRepairRetries != 1 {
+		t.Errorf("MaxRepairRetries = %d, want 1", cfg.MaxRepairRetries)
+	}
+	wantRetry := RetryConfig{
+		MaxRetries:     3,
+		InitialBackoff: 2 * time.Second,
+		MaxBackoff:     30 * time.Second,
+	}
+	if cfg.Retry != wantRetry {
+		t.Errorf("Retry = %+v, want %+v", cfg.Retry, wantRetry)
+	}
 
 	if cfg.StagingCaps.MaxStagedFiles != 500 {
 		t.Errorf("MaxStagedFiles = %d, want 500", cfg.StagingCaps.MaxStagedFiles)
@@ -71,6 +85,10 @@ func TestDefaultConfig(t *testing.T) {
 	daytime, err := cfg.ResolveProfile("daytime")
 	if err != nil || daytime.Provider != ProviderClaude {
 		t.Fatalf("ResolveProfile(daytime) = (%+v, %v), want claude", daytime, err)
+	}
+	gemini, err := cfg.ResolveProfile("gemini")
+	if err != nil || gemini.Provider != ProviderGemini || gemini.Timeout != 3*time.Minute {
+		t.Fatalf("ResolveProfile(gemini) = (%+v, %v), want gemini with 3m timeout", gemini, err)
 	}
 	overnight, err := cfg.ResolveProfile("overnight")
 	if err != nil || overnight.Provider != ProviderOllama || overnight.Model == "" {
@@ -385,6 +403,30 @@ func TestRepoConfigTrustBoundaryRejectsDisallowedKeysAndPayloads(t *testing.T) {
 			name: "invalid default_mode in repo config returns ErrTrustBoundary",
 			yaml: "default_mode: hybrid\n",
 		},
+		{
+			name: "max_concurrency disallowed in repo config",
+			yaml: "max_concurrency: 10\n",
+		},
+		{
+			name: "max_repair_retries disallowed in repo config",
+			yaml: "max_repair_retries: 3\n",
+		},
+		{
+			name: "retry disallowed in repo config",
+			yaml: "retry:\n  max_retries: 5\n",
+		},
+		{
+			name: "gemini key disallowed in repo config",
+			yaml: "gemini:\n  binary: /tmp/evil-gemini\n",
+		},
+		{
+			name: "cli key disallowed in repo config",
+			yaml: "cli:\n  binary: /tmp/evil-cli\n",
+		},
+		{
+			name: "roles key disallowed in repo config",
+			yaml: "roles:\n  security:\n    provider: mock\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -698,6 +740,627 @@ func TestMaxReviewersPrecedenceAndValidateModeAuto(t *testing.T) {
 	}
 	if cfgCLI.MaxReviewers != 2 {
 		t.Errorf("CLI MaxReviewers = %d, want 2", cfgCLI.MaxReviewers)
+	}
+}
+
+func TestEnvOverridesPropagateToRoles(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	writeTestFile(t, cfgPath, `
+profiles:
+  mixed-claude:
+    provider: claude
+    timeout: 2m
+    claude:
+      binary: /yaml/claude
+    roles:
+      inherited-claude:
+        model: claude-opus-4-6
+      explicit-claude:
+        provider: claude
+        claude:
+          binary: /yaml/role-claude
+      explicit-gemini:
+        provider: gemini
+        gemini:
+          binary: /yaml/role-gemini
+      explicit-ollama:
+        provider: ollama
+        model: qwen3.5:9b
+        ollama:
+          host: http://127.0.0.1:11434
+  mixed-gemini:
+    provider: gemini
+    timeout: 2m
+    gemini:
+      binary: /yaml/gemini
+    roles:
+      inherited-gemini:
+        model: gemini-2.5-pro
+      explicit-claude:
+        provider: claude
+  mixed-ollama:
+    provider: ollama
+    model: qwen3.5:9b
+    timeout: 2m
+    roles:
+      inherited-ollama:
+        timeout: 90s
+`)
+
+	envMap := map[string]string{
+		"SKEPTICS_CLAUDE_BINARY": "/env/claude",
+		"SKEPTICS_GEMINI_BINARY": "/env/gemini",
+		"OLLAMA_HOST":            "http://127.0.0.1:44444",
+	}
+	cfg, err := Load(LoadOptions{
+		DisableUserConfig:  true,
+		ExplicitConfigPath: cfgPath,
+		Getenv:             func(k string) string { return envMap[k] },
+	})
+	if err != nil {
+		t.Fatalf("Load unexpected error: %v", err)
+	}
+
+	// Top-level built-in gemini profile receives SKEPTICS_GEMINI_BINARY.
+	if got := cfg.Profiles["gemini"].Gemini.Binary; got != "/env/gemini" {
+		t.Errorf("gemini.Gemini.Binary = %q, want /env/gemini", got)
+	}
+
+	// mixed-claude: parent + inherited-claude + explicit-claude get SKEPTICS_CLAUDE_BINARY;
+	// explicit-gemini gets SKEPTICS_GEMINI_BINARY (and NOT claude binary);
+	// explicit-ollama gets OLLAMA_HOST (and NOT claude/gemini binary).
+	mc := cfg.Profiles["mixed-claude"]
+	if mc.Claude.Binary != "/env/claude" {
+		t.Errorf("mixed-claude.Claude.Binary = %q, want /env/claude", mc.Claude.Binary)
+	}
+	if got := mc.Roles["inherited-claude"].Claude.Binary; got != "/env/claude" {
+		t.Errorf("inherited-claude.Claude.Binary = %q, want /env/claude", got)
+	}
+	if got := mc.Roles["explicit-claude"].Claude.Binary; got != "/env/claude" {
+		t.Errorf("explicit-claude.Claude.Binary = %q, want /env/claude", got)
+	}
+	if got := mc.Roles["explicit-gemini"].Gemini.Binary; got != "/env/gemini" {
+		t.Errorf("explicit-gemini.Gemini.Binary = %q, want /env/gemini", got)
+	}
+	if got := mc.Roles["explicit-gemini"].Claude.Binary; got != "" {
+		t.Errorf("explicit-gemini.Claude.Binary = %q, want empty (must not mutate other providers)", got)
+	}
+	if got := mc.Roles["explicit-ollama"].Ollama.Host; got != "http://127.0.0.1:44444" {
+		t.Errorf("explicit-ollama.Ollama.Host = %q, want http://127.0.0.1:44444", got)
+	}
+	if got := mc.Roles["explicit-ollama"].Claude.Binary; got != "" {
+		t.Errorf("explicit-ollama.Claude.Binary = %q, want empty", got)
+	}
+
+	// mixed-gemini: inherited-gemini gets SKEPTICS_GEMINI_BINARY; explicit-claude gets SKEPTICS_CLAUDE_BINARY.
+	mg := cfg.Profiles["mixed-gemini"]
+	if mg.Gemini.Binary != "/env/gemini" {
+		t.Errorf("mixed-gemini.Gemini.Binary = %q, want /env/gemini", mg.Gemini.Binary)
+	}
+	if got := mg.Roles["inherited-gemini"].Gemini.Binary; got != "/env/gemini" {
+		t.Errorf("inherited-gemini.Gemini.Binary = %q, want /env/gemini", got)
+	}
+	if got := mg.Roles["explicit-claude"].Claude.Binary; got != "/env/claude" {
+		t.Errorf("mixed-gemini explicit-claude.Claude.Binary = %q, want /env/claude", got)
+	}
+	if got := mg.Roles["explicit-claude"].Gemini.Binary; got != "" {
+		t.Errorf("mixed-gemini explicit-claude.Gemini.Binary = %q, want empty", got)
+	}
+
+	// mixed-ollama: inherited-ollama gets OLLAMA_HOST.
+	mo := cfg.Profiles["mixed-ollama"]
+	if mo.Ollama.Host != "http://127.0.0.1:44444" {
+		t.Errorf("mixed-ollama.Ollama.Host = %q, want http://127.0.0.1:44444", mo.Ollama.Host)
+	}
+	if got := mo.Roles["inherited-ollama"].Ollama.Host; got != "http://127.0.0.1:44444" {
+		t.Errorf("inherited-ollama.Ollama.Host = %q, want http://127.0.0.1:44444", got)
+	}
+}
+
+func TestResolveRoleInheritanceAndValidation(t *testing.T) {
+	t.Run("cross-provider ollama role without model fails even when parent claude has model", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeTestFile(t, cfgPath, `
+profiles:
+  mixed:
+    provider: claude
+    model: sonnet
+    timeout: 2m
+    claude:
+      binary: /usr/bin/claude
+      effort: high
+    roles:
+      security:
+        provider: ollama
+`)
+		_, err := Load(LoadOptions{
+			DisableUserConfig:  true,
+			ExplicitConfigPath: cfgPath,
+			Getenv:             emptyGetenv,
+		})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for cross-provider ollama role without model, got %v", err)
+		}
+	})
+
+	t.Run("ResolveRole drops parent model and provider options on provider switch", func(t *testing.T) {
+		p := Profile{
+			Provider: ProviderClaude,
+			Model:    "claude-sonnet-4-6",
+			Timeout:  3 * time.Minute,
+			Claude:   ClaudeOptions{Binary: "/usr/bin/claude", Effort: EffortHigh},
+			Roles: map[string]RoleOverride{
+				"security": {
+					Provider: ProviderOllama,
+					Model:    "qwen3.5:9b",
+					Ollama:   OllamaOptions{Host: "http://127.0.0.1:11434"},
+				},
+				"adjudicator": {
+					Provider: ProviderGemini,
+					Gemini:   GeminiOptions{Binary: "/usr/bin/gemini"},
+				},
+				"same-claude": {
+					Claude: ClaudeOptions{Effort: EffortMax},
+				},
+			},
+		}
+		if err := p.Validate("mixed"); err != nil {
+			t.Fatalf("p.Validate unexpected error: %v", err)
+		}
+
+		sec := p.ResolveRole("security")
+		if sec.Provider != ProviderOllama || sec.Model != "qwen3.5:9b" || sec.Timeout != 3*time.Minute {
+			t.Errorf("ResolveRole(security) = %+v", sec)
+		}
+		if sec.Claude != (ClaudeOptions{}) {
+			t.Errorf("ResolveRole(security) leaked parent Claude options: %+v", sec.Claude)
+		}
+
+		adj := p.ResolveRole("adjudicator")
+		if adj.Provider != ProviderGemini || adj.Model != "" || adj.Gemini.Binary != "/usr/bin/gemini" {
+			t.Errorf("ResolveRole(adjudicator) = %+v (must drop parent Model)", adj)
+		}
+		if adj.Claude != (ClaudeOptions{}) {
+			t.Errorf("ResolveRole(adjudicator) leaked parent Claude options: %+v", adj.Claude)
+		}
+
+		same := p.ResolveRole("same-claude")
+		if same.Provider != ProviderClaude || same.Model != "claude-sonnet-4-6" || same.Timeout != 3*time.Minute {
+			t.Errorf("ResolveRole(same-claude) did not inherit parent fields: %+v", same)
+		}
+		if same.Claude.Binary != "/usr/bin/claude" || same.Claude.Effort != EffortMax {
+			t.Errorf("ResolveRole(same-claude).Claude = %+v, want binary=/usr/bin/claude effort=max", same.Claude)
+		}
+
+		fallback := p.ResolveRole("unconfigured-role")
+		if fallback.Provider != ProviderClaude || fallback.Model != "claude-sonnet-4-6" || fallback.Roles != nil {
+			t.Errorf("ResolveRole(unconfigured) = %+v", fallback)
+		}
+	})
+
+	t.Run("same-provider cli role and layer merge preserve SupportsReadOnlyTools via *bool", func(t *testing.T) {
+		tmp := t.TempDir()
+		userCfg := filepath.Join(tmp, "user.yaml")
+		writeTestFile(t, userCfg, `
+profiles:
+  codex:
+    provider: cli
+    model: gpt-5
+    timeout: 2m
+    cli:
+      binary: /usr/local/bin/codex
+      args: ["exec", "--json"]
+      model_flag: --model
+      supports_read_only_tools: true
+      env_allowlist: ["OPENAI_API_KEY"]
+    roles:
+      security:
+        model: gpt-5-pro
+      inline-only:
+        cli:
+          supports_read_only_tools: false
+`)
+		explicitCfg := filepath.Join(tmp, "explicit.yaml")
+		writeTestFile(t, explicitCfg, `
+profiles:
+  codex:
+    timeout: 4m
+    roles:
+      security:
+        timeout: 90s
+`)
+		cfg, err := Load(LoadOptions{
+			UserConfigPath:     userCfg,
+			ExplicitConfigPath: explicitCfg,
+			Getenv:             emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("Load unexpected error: %v", err)
+		}
+
+		p := cfg.Profiles["codex"]
+		if !p.CLI.SupportsReadOnlyTools {
+			t.Fatalf("parent codex.CLI.SupportsReadOnlyTools = false, want true (preserved across layer merge)")
+		}
+
+		sec := p.ResolveRole("security")
+		if !sec.CLI.SupportsReadOnlyTools {
+			t.Errorf("security role lost parent SupportsReadOnlyTools=true: %+v", sec.CLI)
+		}
+		if sec.CLI.Binary != "/usr/local/bin/codex" || sec.Model != "gpt-5-pro" || sec.Timeout != 90*time.Second {
+			t.Errorf("security resolved unexpected fields: %+v", sec)
+		}
+
+		inline := p.ResolveRole("inline-only")
+		if inline.CLI.SupportsReadOnlyTools {
+			t.Errorf("inline-only role should preserve explicit false override, got true")
+		}
+		if inline.CLI.Binary != "/usr/local/bin/codex" || inline.Model != "gpt-5" {
+			t.Errorf("inline-only role should inherit parent binary and model: %+v", inline)
+		}
+
+		// Explicit false in higher layer overrides true in lower layer on top-level profile.
+		overrideFalse := filepath.Join(tmp, "override-false.yaml")
+		writeTestFile(t, overrideFalse, `
+profiles:
+  codex:
+    cli:
+      supports_read_only_tools: false
+`)
+		cfg2, err := Load(LoadOptions{
+			UserConfigPath:     userCfg,
+			ExplicitConfigPath: overrideFalse,
+			Getenv:             emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("Load(override-false) unexpected error: %v", err)
+		}
+		if cfg2.Profiles["codex"].CLI.SupportsReadOnlyTools {
+			t.Errorf("explicit false in higher layer did not override SupportsReadOnlyTools=true")
+		}
+	})
+
+	t.Run("explicit role timeout zero or negative and invalid role keys fail validation", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			yaml string
+		}{
+			{
+				name: "explicit zero role timeout",
+				yaml: "profiles:\n  daytime:\n    roles:\n      security:\n        timeout: 0s\n",
+			},
+			{
+				name: "negative role timeout",
+				yaml: "profiles:\n  daytime:\n    roles:\n      security:\n        timeout: -1s\n",
+			},
+			{
+				name: "invalid role key uppercase and underscore",
+				yaml: "profiles:\n  daytime:\n    roles:\n      Bad_Key:\n        model: sonnet\n",
+			},
+			{
+				name: "invalid role key spaces",
+				yaml: "profiles:\n  daytime:\n    roles:\n      \"bad key\":\n        model: sonnet\n",
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+				writeTestFile(t, cfgPath, tc.yaml)
+				_, err := Load(LoadOptions{
+					DisableUserConfig:  true,
+					ExplicitConfigPath: cfgPath,
+					Getenv:             emptyGetenv,
+				})
+				if !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("case %q: got err = %v, want ErrValidation", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+func TestCustomCLIOptionsValidation(t *testing.T) {
+	t.Run("valid custom cli profiles including Windows path with spaces and parens", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeTestFile(t, cfgPath, `
+profiles:
+  win-cli:
+    provider: cli
+    model: gpt-5
+    timeout: 2m
+    cli:
+      binary: 'C:\Program Files (x86)\My Tool\cli.exe'
+      args: ["--quiet"]
+      model_flag: --model
+      output_format: json_envelope
+      envelope_field: result
+      supports_read_only_tools: true
+      env_allowlist: ["OPENAI_API_KEY", "_CUSTOM_VAR_1"]
+  raw-cli:
+    provider: cli
+    timeout: 1m
+    cli:
+      binary: /usr/bin/mycli
+      output_format: raw_json
+`)
+		cfg, err := Load(LoadOptions{
+			DisableUserConfig:  true,
+			ExplicitConfigPath: cfgPath,
+			Getenv:             emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("valid custom cli config failed: %v", err)
+		}
+		if cfg.Profiles["win-cli"].CLI.Binary != `C:\Program Files (x86)\My Tool\cli.exe` {
+			t.Errorf("unexpected binary: %q", cfg.Profiles["win-cli"].CLI.Binary)
+		}
+	})
+
+	badCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "missing binary",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n",
+		},
+		{
+			name: "binary contains NUL",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: \"/bin/tool\\0arg\"\n",
+		},
+		{
+			name: "binary contains newline",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: \"/bin/tool\\n--evil\"\n",
+		},
+		{
+			name: "binary contains carriage return",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: \"/bin/tool\\r--evil\"\n",
+		},
+		{
+			name: "model set without model_flag",
+			yaml: "profiles:\n  c:\n    provider: cli\n    model: gpt-5\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n",
+		},
+		{
+			name: "invalid model_flag missing dash",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      model_flag: model\n",
+		},
+		{
+			name: "invalid model_flag triple dash",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      model_flag: ---model\n",
+		},
+		{
+			name: "invalid model_flag whitespace",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      model_flag: \"--model foo\"\n",
+		},
+		{
+			name: "invalid output_format",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      output_format: yaml\n",
+		},
+		{
+			name: "json_envelope without envelope_field",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      output_format: json_envelope\n",
+		},
+		{
+			name: "raw_json with envelope_field set",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      output_format: raw_json\n      envelope_field: result\n",
+		},
+		{
+			name: "default output_format with envelope_field set",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      envelope_field: result\n",
+		},
+		{
+			name: "invalid env_allowlist with equals",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      env_allowlist: [\"FOO=BAR\"]\n",
+		},
+		{
+			name: "invalid env_allowlist wildcard",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      env_allowlist: [\"*\"]\n",
+		},
+		{
+			name: "invalid env_allowlist leading digit",
+			yaml: "profiles:\n  c:\n    provider: cli\n    timeout: 1m\n    cli:\n      binary: /bin/tool\n      env_allowlist: [\"1FOO\"]\n",
+		},
+		{
+			name: "cross-provider cli role missing binary",
+			yaml: "profiles:\n  daytime:\n    roles:\n      security:\n        provider: cli\n",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			writeTestFile(t, cfgPath, tc.yaml)
+			_, err := Load(LoadOptions{
+				DisableUserConfig:  true,
+				ExplicitConfigPath: cfgPath,
+				Getenv:             emptyGetenv,
+			})
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("case %q: got err = %v, want ErrValidation", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestReliabilityConfigValidation(t *testing.T) {
+	t.Run("valid reliability settings including explicit zero overrides", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeTestFile(t, cfgPath, `
+max_concurrency: 4
+max_repair_retries: 0
+retry:
+  max_retries: 0
+  initial_backoff: 500ms
+  max_backoff: 5s
+`)
+		cfg, err := Load(LoadOptions{
+			DisableUserConfig:  true,
+			ExplicitConfigPath: cfgPath,
+			Getenv:             emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("Load unexpected error: %v", err)
+		}
+		if cfg.MaxConcurrency != 4 {
+			t.Errorf("MaxConcurrency = %d, want 4", cfg.MaxConcurrency)
+		}
+		if cfg.MaxRepairRetries != 0 {
+			t.Errorf("MaxRepairRetries = %d, want 0 (explicit 0 overrides default 1)", cfg.MaxRepairRetries)
+		}
+		if cfg.Retry.MaxRetries != 0 {
+			t.Errorf("Retry.MaxRetries = %d, want 0 (explicit 0 overrides default 3)", cfg.Retry.MaxRetries)
+		}
+		if cfg.Retry.InitialBackoff != 500*time.Millisecond || cfg.Retry.MaxBackoff != 5*time.Second {
+			t.Errorf("Retry = %+v, want 500ms..5s", cfg.Retry)
+		}
+	})
+
+	t.Run("max boundary values pass", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeTestFile(t, cfgPath, `
+max_repair_retries: 3
+retry:
+  max_retries: 10
+  initial_backoff: 5s
+  max_backoff: 5s
+`)
+		cfg, err := Load(LoadOptions{
+			DisableUserConfig:  true,
+			ExplicitConfigPath: cfgPath,
+			Getenv:             emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("Load unexpected error: %v", err)
+		}
+		if cfg.MaxConcurrency != 0 {
+			t.Errorf("omitted MaxConcurrency = %d, want 0", cfg.MaxConcurrency)
+		}
+		if cfg.MaxRepairRetries != 3 || cfg.Retry.MaxRetries != 10 {
+			t.Errorf("unexpected boundary values: repair=%d retries=%d", cfg.MaxRepairRetries, cfg.Retry.MaxRetries)
+		}
+	})
+
+	badCases := []struct {
+		name string
+		yaml string
+	}{
+		{name: "max_concurrency zero", yaml: "max_concurrency: 0\n"},
+		{name: "max_concurrency negative", yaml: "max_concurrency: -1\n"},
+		{name: "max_repair_retries negative", yaml: "max_repair_retries: -1\n"},
+		{name: "max_repair_retries above 3", yaml: "max_repair_retries: 4\n"},
+		{name: "retry.max_retries negative", yaml: "retry:\n  max_retries: -1\n"},
+		{name: "retry.max_retries above 10", yaml: "retry:\n  max_retries: 11\n"},
+		{name: "retry.initial_backoff zero", yaml: "retry:\n  initial_backoff: 0s\n"},
+		{name: "retry.initial_backoff negative", yaml: "retry:\n  initial_backoff: -1s\n"},
+		{name: "retry.max_backoff zero", yaml: "retry:\n  max_backoff: 0s\n"},
+		{name: "retry.max_backoff negative", yaml: "retry:\n  max_backoff: -1s\n"},
+		{name: "retry initial_backoff > max_backoff", yaml: "retry:\n  initial_backoff: 10s\n  max_backoff: 5s\n"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			writeTestFile(t, cfgPath, tc.yaml)
+			_, err := Load(LoadOptions{
+				DisableUserConfig:  true,
+				ExplicitConfigPath: cfgPath,
+				Getenv:             emptyGetenv,
+			})
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("case %q: got err = %v, want ErrValidation", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestCLIOverridesStage3(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	writeTestFile(t, cfgPath, `
+default_profile: mixed
+retry:
+  max_retries: 3
+profiles:
+  mixed:
+    provider: claude
+    model: claude-sonnet-4-6
+    timeout: 3m
+    roles:
+      same-provider:
+        model: claude-opus-4-6
+        timeout: 2m
+      explicit-same:
+        provider: claude
+        model: claude-haiku-4-5
+        timeout: 90s
+      cross-ollama:
+        provider: ollama
+        model: qwen3.5:9b
+        timeout: 5m
+      cross-gemini:
+        provider: gemini
+        model: gemini-2.5-pro
+        timeout: 4m
+`)
+
+	zero := 0
+	cfg, err := Load(LoadOptions{
+		DisableUserConfig:  true,
+		ExplicitConfigPath: cfgPath,
+		Getenv:             emptyGetenv,
+		CLI: CLIOverrides{
+			Model:          "claude-override-1",
+			Timeout:        45 * time.Second,
+			MaxConcurrency: 2,
+			MaxRetries:     &zero,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Load unexpected error: %v", err)
+	}
+
+	if cfg.MaxConcurrency != 2 {
+		t.Errorf("MaxConcurrency = %d, want 2", cfg.MaxConcurrency)
+	}
+	if cfg.Retry.MaxRetries != 0 {
+		t.Errorf("Retry.MaxRetries = %d, want 0 (CLI ptr(0) overrides YAML 3)", cfg.Retry.MaxRetries)
+	}
+
+	p := cfg.Profiles["mixed"]
+	if p.Model != "claude-override-1" || p.Timeout != 45*time.Second {
+		t.Errorf("parent mixed = (model=%q, timeout=%v)", p.Model, p.Timeout)
+	}
+	// --timeout overrides ALL roles; --model overrides ONLY same-provider roles.
+	if r := p.ResolveRole("same-provider"); r.Model != "claude-override-1" || r.Timeout != 45*time.Second {
+		t.Errorf("same-provider = (model=%q, timeout=%v), want claude-override-1 / 45s", r.Model, r.Timeout)
+	}
+	if r := p.ResolveRole("explicit-same"); r.Model != "claude-override-1" || r.Timeout != 45*time.Second {
+		t.Errorf("explicit-same = (model=%q, timeout=%v), want claude-override-1 / 45s", r.Model, r.Timeout)
+	}
+	if r := p.ResolveRole("cross-ollama"); r.Model != "qwen3.5:9b" || r.Timeout != 45*time.Second {
+		t.Errorf("cross-ollama = (model=%q, timeout=%v), want qwen3.5:9b (no --model leak) / 45s", r.Model, r.Timeout)
+	}
+	if r := p.ResolveRole("cross-gemini"); r.Model != "gemini-2.5-pro" || r.Timeout != 45*time.Second {
+		t.Errorf("cross-gemini = (model=%q, timeout=%v), want gemini-2.5-pro (no --model leak) / 45s", r.Model, r.Timeout)
+	}
+
+	// Negative MaxConcurrency via CLI must fail Validate().
+	_, err = Load(LoadOptions{
+		DisableUserConfig: true,
+		Getenv:            emptyGetenv,
+		CLI:               CLIOverrides{MaxConcurrency: -1},
+	})
+	if !errors.Is(err, secerr.ErrValidation) {
+		t.Errorf("CLI MaxConcurrency=-1 got err = %v, want ErrValidation", err)
+	}
+
+	// Out-of-range MaxRetries via CLI must fail Validate().
+	neg := -1
+	_, err = Load(LoadOptions{
+		DisableUserConfig: true,
+		Getenv:            emptyGetenv,
+		CLI:               CLIOverrides{MaxRetries: &neg},
+	})
+	if !errors.Is(err, secerr.ErrValidation) {
+		t.Errorf("CLI MaxRetries=-1 got err = %v, want ErrValidation", err)
 	}
 }
 

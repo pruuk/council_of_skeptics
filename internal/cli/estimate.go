@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/estimator"
-	"github.com/pruuk/council_of_skeptics/internal/provider"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -32,6 +31,9 @@ type EstimateSelectionJSON struct {
 	Source         string   `json:"source"`
 	Reason         string   `json:"reason"`
 	MatchedSignals []string `json:"matched_signals"`
+	Provider       string   `json:"provider,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	Access         string   `json:"access,omitempty"`
 }
 
 // EstimateJSON is the structured JSON output contract for `skeptics estimate --json`.
@@ -48,6 +50,7 @@ type EstimateJSON struct {
 	LoadedRepoCharters []string                `json:"loaded_repo_charters"`
 	Selected           []EstimateSelectionJSON `json:"selected"`
 	Skipped            []EstimateSelectionJSON `json:"skipped"`
+	Adjudicator        *EstimateSelectionJSON  `json:"adjudicator,omitempty"`
 }
 
 func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -107,10 +110,7 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 		fmt.Fprintf(stderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
 	}
 
-	resolvedAccess := "inline"
-	if panel.toolPolicy == provider.ToolPolicyReadOnly {
-		resolvedAccess = "read-only"
-	}
+	resolvedAccess := panel.resolvedAccessSummary()
 
 	payload := buildEstimateJSON(panel, resolvedAccess)
 	if jsonOut {
@@ -131,20 +131,24 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 
 func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) EstimateJSON {
 	est := panel.estimate
-	toSelections := func(in []estimator.Selection) []EstimateSelectionJSON {
+	toSelections := func(in []estimator.Selection, withRoleMeta bool) []EstimateSelectionJSON {
 		out := make([]EstimateSelectionJSON, len(in))
 		for i, s := range in {
 			sigs := append([]string(nil), s.MatchedSignals...)
 			if sigs == nil {
 				sigs = []string{}
 			}
-			out[i] = EstimateSelectionJSON{
+			item := EstimateSelectionJSON{
 				CharterID:      s.CharterID,
 				Group:          string(s.Group),
 				Source:         string(s.Source),
 				Reason:         s.Reason,
 				MatchedSignals: sigs,
 			}
+			if withRoleMeta {
+				item.Provider, item.Model, item.Access = panel.resolveRoleInfo(s.CharterID)
+			}
+			out[i] = item
 		}
 		return out
 	}
@@ -157,13 +161,24 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 	if repoCharters == nil {
 		repoCharters = []string{}
 	}
+	adjProv, adjModel, adjAccess := panel.resolveRoleInfo(adjudicatorRoleID)
+	adjudicator := &EstimateSelectionJSON{
+		CharterID:      adjudicatorRoleID,
+		Group:          adjudicatorRoleID,
+		Source:         "builtin",
+		Reason:         "Stage 4 adjudication and coverage audit",
+		MatchedSignals: []string{},
+		Provider:       adjProv,
+		Model:          adjModel,
+		Access:         adjAccess,
+	}
 
 	return EstimateJSON{
 		Mode:            string(est.EffectiveMode),
 		RecommendedMode: string(est.RecommendedMode),
 		TargetKind:      string(est.TargetKind),
 		ResolvedAccess:  resolvedAccess,
-		Provider:        panel.prov.Name(),
+		Provider:        panel.aggregateProviderSummary(),
 		ScopeTier:       string(est.ScopeTier),
 		MaxReviewers:    est.MaxReviewers,
 		Metrics: EstimateMetricsJSON{
@@ -177,9 +192,24 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 		},
 		MatchedSignals:     matched,
 		LoadedRepoCharters: repoCharters,
-		Selected:           toSelections(est.Selected),
-		Skipped:            toSelections(est.Skipped),
+		Selected:           toSelections(est.Selected, true),
+		Skipped:            toSelections(est.Skipped, false),
+		Adjudicator:        adjudicator,
 	}
+}
+
+func formatRoleMeta(prov, model, access string) string {
+	parts := make([]string, 0, 3)
+	if prov != "" {
+		parts = append(parts, "provider="+prov)
+	}
+	if model != "" {
+		parts = append(parts, "model="+model)
+	}
+	if access != "" {
+		parts = append(parts, "access="+access)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func writeEstimateText(w io.Writer, e EstimateJSON) {
@@ -207,12 +237,22 @@ func writeEstimateText(w io.Writer, e EstimateJSON) {
 
 	fmt.Fprintf(w, "Selected Reviewers (%d):\n", len(e.Selected))
 	for _, s := range e.Selected {
+		meta := fmt.Sprintf("group=%s, source=%s", s.Group, s.Source)
+		if roleMeta := formatRoleMeta(s.Provider, s.Model, s.Access); roleMeta != "" {
+			meta += ", " + roleMeta
+		}
 		if len(s.MatchedSignals) > 0 {
-			fmt.Fprintf(w, "  - %s (group=%s, source=%s): %s [signals: %s]\n",
-				s.CharterID, s.Group, s.Source, s.Reason, strings.Join(s.MatchedSignals, ", "))
+			fmt.Fprintf(w, "  - %s (%s): %s [signals: %s]\n",
+				s.CharterID, meta, s.Reason, strings.Join(s.MatchedSignals, ", "))
 		} else {
-			fmt.Fprintf(w, "  - %s (group=%s, source=%s): %s\n",
-				s.CharterID, s.Group, s.Source, s.Reason)
+			fmt.Fprintf(w, "  - %s (%s): %s\n",
+				s.CharterID, meta, s.Reason)
+		}
+	}
+
+	if e.Adjudicator != nil {
+		if roleMeta := formatRoleMeta(e.Adjudicator.Provider, e.Adjudicator.Model, e.Adjudicator.Access); roleMeta != "" {
+			fmt.Fprintf(w, "Adjudicator: %s\n", roleMeta)
 		}
 	}
 

@@ -16,6 +16,149 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
+const (
+	adjudicatorRoleID     = "adjudicator"
+	maxRepairRetriesLimit = 3
+)
+
+type resolvedRole struct {
+	RoleProvider
+	ToolPolicy   provider.ToolPolicy
+	ToolsEnabled bool
+}
+
+func resolveRoleProvider(req Request, roleID string) RoleProvider {
+	if rp, ok := req.RoleProviders[roleID]; ok && rp.Provider != nil {
+		if rp.Timeout == 0 {
+			rp.Timeout = req.Timeout
+		}
+		return rp
+	}
+	return RoleProvider{
+		Provider: req.Provider,
+		Model:    req.Model,
+		Timeout:  req.Timeout,
+	}
+}
+
+func effectiveMaxRepairRetries(req Request) int {
+	if req.MaxRepairRetries == nil {
+		return 1
+	}
+	return *req.MaxRepairRetries
+}
+
+func resolveActiveRoles(req Request) (map[string]resolvedRole, bool, error) {
+	roles := make(map[string]resolvedRole, len(req.Charters)+1)
+	anyInline := false
+
+	resolveOne := func(roleID string) error {
+		rp := resolveRoleProvider(req, roleID)
+		tp, err := ResolveToolPolicy(req.Mode, req.AccessPolicy, rp.Provider.Capabilities().SupportsReadOnlyTools)
+		if err != nil {
+			return err
+		}
+		toolsEnabled := tp == provider.ToolPolicyReadOnly
+		if !toolsEnabled {
+			anyInline = true
+		}
+		roles[roleID] = resolvedRole{
+			RoleProvider: rp,
+			ToolPolicy:   tp,
+			ToolsEnabled: toolsEnabled,
+		}
+		return nil
+	}
+
+	for _, c := range req.Charters {
+		if err := resolveOne(c.ID); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := resolveOne(adjudicatorRoleID); err != nil {
+		return nil, false, err
+	}
+	return roles, anyInline, nil
+}
+
+func summarizeProviders(roleIDs []string, roleConfigs map[string]resolvedRole) string {
+	seen := make(map[string]struct{}, len(roleIDs))
+	names := make([]string, 0, len(roleIDs))
+	for _, id := range roleIDs {
+		rc, ok := roleConfigs[id]
+		if !ok || rc.Provider == nil {
+			continue
+		}
+		name := rc.Provider.Name()
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	default:
+		return fmt.Sprintf("mixed (%s)", strings.Join(names, ", "))
+	}
+}
+
+func summarizeModels(roleIDs []string, roleConfigs map[string]resolvedRole, observed map[string]string) string {
+	if len(roleIDs) == 0 {
+		return ""
+	}
+
+	allUniformProvider := true
+	firstProvider := ""
+	allUnconfiguredModel := true
+	nonEmptyModels := make(map[string]struct{})
+	anyEmptyEffective := false
+
+	for _, id := range roleIDs {
+		rc := roleConfigs[id]
+		pName := ""
+		if rc.Provider != nil {
+			pName = rc.Provider.Name()
+		}
+		if firstProvider == "" {
+			firstProvider = pName
+		} else if pName != firstProvider {
+			allUniformProvider = false
+		}
+		if rc.Model != "" {
+			allUnconfiguredModel = false
+		}
+
+		eff := observed[id]
+		if eff == "" {
+			eff = rc.Model
+		}
+		if eff == "" {
+			anyEmptyEffective = true
+		} else {
+			nonEmptyModels[eff] = struct{}{}
+		}
+	}
+
+	if len(nonEmptyModels) != 1 {
+		return ""
+	}
+	if anyEmptyEffective && !(allUniformProvider && allUnconfiguredModel) {
+		return ""
+	}
+	for m := range nonEmptyModels {
+		return m
+	}
+	return ""
+}
+
 // Run executes Stages 2–4 of the Skeptics' Room protocol (Independent
 // Investigation, Anonymized Challenge Round, Single-Pass Adjudication &
 // Coverage Audit) and returns a canonical normalized Result.
@@ -26,11 +169,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	diag := newDiagLogger(req.Stderr)
-	toolPolicy, err := ResolveToolPolicy(req.Mode, req.AccessPolicy, req.Provider.Capabilities().SupportsReadOnlyTools)
+	roleConfigs, anyInline, err := resolveActiveRoles(req)
 	if err != nil {
 		return Result{}, err
 	}
-	toolsEnabled := toolPolicy == provider.ToolPolicyReadOnly
+	maxRepairRetries := effectiveMaxRepairRetries(req)
 
 	if req.Estimate != nil {
 		sigNote := "none"
@@ -66,9 +209,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		diag.logWarning("stage1", tr)
 	}
 
-	// Upfront inline pre-check when inlining so primary-evidence budget errors
-	// fail fast once before Stage 2 fan-out and inline truncation warnings are surfaced.
-	if !toolsEnabled {
+	// Upfront inline pre-check whenever ANY active role resolves to ToolPolicyNone
+	// so primary-evidence budget errors fail fast once before Stage 2 fan-out and
+	// inline truncation warnings are surfaced.
+	if anyInline {
 		prePack, err := req.Workspace.InlinePack(0)
 		if err != nil {
 			return Result{}, err
@@ -85,7 +229,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Stage 2: Parallel Independent Investigation.
-	stage2Results, stage2Flagged, stage2Model, err := runStage2(ctx, req, diag, toolsEnabled, toolPolicy)
+	stage2Results, stage2Flagged, observedModels, err := runStage2(ctx, req, diag, roleConfigs, maxRepairRetries)
 	if err != nil {
 		return Result{}, err
 	}
@@ -113,8 +257,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		err := fmt.Errorf("stage2: all %d selected reviewer(s) produced unrepairable output", len(req.Charters))
 		diag.log(diagEvent{
 			Stage:    "stage2",
-			Provider: req.Provider.Name(),
-			Model:    req.Model,
+			Provider: summarizeProviders(selectedCharterIDs, roleConfigs),
+			Model:    summarizeModels(selectedCharterIDs, roleConfigs, observedModels),
 			Status:   "error",
 			Err:      err,
 		})
@@ -140,34 +284,37 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			Note:   reason,
 		})
 	} else {
-		challenges, stage3Flagged, err := runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, toolsEnabled, toolPolicy)
+		challenges, stage3Flagged, stage3Models, err := runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		if err != nil {
 			return Result{}, err
 		}
 		stage3Challenges = challenges
 		flagged = append(flagged, stage3Flagged...)
+		for id, m := range stage3Models {
+			if m != "" && observedModels[id] == "" {
+				observedModels[id] = m
+			}
+		}
 	}
 
 	// Stage 4: Single-Pass Adjudication & Coverage Audit.
-	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, validFindingIDs, stage3Challenges, flagged, warnings, toolsEnabled, toolPolicy)
+	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, validFindingIDs, stage3Challenges, flagged, warnings, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 	if err != nil {
 		return Result{}, err
 	}
-
-	effectiveModel := req.Model
-	if effectiveModel == "" {
-		if stage4Model != "" {
-			effectiveModel = stage4Model
-		} else {
-			effectiveModel = stage2Model
-		}
+	if stage4Model != "" {
+		observedModels[adjudicatorRoleID] = stage4Model
 	}
+
+	activeRoleIDs := make([]string, 0, len(selectedCharterIDs)+1)
+	activeRoleIDs = append(activeRoleIDs, selectedCharterIDs...)
+	activeRoleIDs = append(activeRoleIDs, adjudicatorRoleID)
 
 	res := Result{
 		Mode:          req.Mode,
 		TargetSummary: req.TargetSummary,
-		Provider:      req.Provider.Name(),
-		Model:         effectiveModel,
+		Provider:      summarizeProviders(activeRoleIDs, roleConfigs),
+		Model:         summarizeModels(activeRoleIDs, roleConfigs, observedModels),
 		Charters:      selectedCharterIDs,
 		Estimate:      req.Estimate,
 		Duration:      time.Since(start),
@@ -199,8 +346,16 @@ func validateRequest(req Request) error {
 	if _, err := ParseAccessPolicy(string(accessPolicy)); err != nil {
 		return err
 	}
-	if _, err := ResolveToolPolicy(req.Mode, accessPolicy, req.Provider.Capabilities().SupportsReadOnlyTools); err != nil {
-		return err
+	if req.MaxConcurrency < 0 {
+		return fmt.Errorf("%w: max concurrency must be >= 0 (got %d)", secerr.ErrValidation, req.MaxConcurrency)
+	}
+	if req.MaxRepairRetries != nil && (*req.MaxRepairRetries < 0 || *req.MaxRepairRetries > maxRepairRetriesLimit) {
+		return fmt.Errorf("%w: max repair retries %d out of valid range [0, %d]", secerr.ErrValidation, *req.MaxRepairRetries, maxRepairRetriesLimit)
+	}
+	for roleID, rp := range req.RoleProviders {
+		if rp.Timeout < 0 {
+			return fmt.Errorf("%w: role %q timeout must be >= 0 (got %v)", secerr.ErrValidation, roleID, rp.Timeout)
+		}
 	}
 	if len(req.Charters) == 0 {
 		return fmt.Errorf("%w: at least one charter must be selected", secerr.ErrValidation)
@@ -217,9 +372,14 @@ func validateRequest(req Request) error {
 		if err := ValidateCharterPromptBudget(c, req.Mode); err != nil {
 			return err
 		}
+		rp := resolveRoleProvider(req, c.ID)
+		if _, err := ResolveToolPolicy(req.Mode, accessPolicy, rp.Provider.Capabilities().SupportsReadOnlyTools); err != nil {
+			return fmt.Errorf("role %q (%s): %w", c.ID, rp.Provider.Name(), err)
+		}
 	}
-	if req.MaxConcurrency < 0 {
-		return fmt.Errorf("%w: max concurrency must be >= 0 (got %d)", secerr.ErrValidation, req.MaxConcurrency)
+	adjRP := resolveRoleProvider(req, adjudicatorRoleID)
+	if _, err := ResolveToolPolicy(req.Mode, accessPolicy, adjRP.Provider.Capabilities().SupportsReadOnlyTools); err != nil {
+		return fmt.Errorf("role %q (%s): %w", adjudicatorRoleID, adjRP.Provider.Name(), err)
 	}
 	return nil
 }
@@ -264,9 +424,9 @@ func runStage2(
 	ctx context.Context,
 	req Request,
 	diag *diagLogger,
-	toolsEnabled bool,
-	toolPolicy provider.ToolPolicy,
-) (map[string]Stage2Output, []FlaggedOutput, string, error) {
+	roleConfigs map[string]resolvedRole,
+	maxRepairRetries int,
+) (map[string]Stage2Output, []FlaggedOutput, map[string]string, error) {
 	stageCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -287,45 +447,47 @@ func runStage2(
 	var wg sync.WaitGroup
 	for i, c := range req.Charters {
 		i, c := i, c
+		rc := roleConfigs[c.ID]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 
-			if !acquireSemaphore(ctx, stageCtx, sem, diag, "stage2", c.ID, req.Provider.Name(), req.Model) {
+			if !acquireSemaphore(ctx, stageCtx, sem, diag, "stage2", c.ID, rc.Provider.Name(), rc.Model) {
 				return
 			}
 			if sem != nil {
 				defer func() { <-sem }()
 			}
 
-			evCtx, err := buildEvidenceContext(req.Workspace, toolsEnabled)
+			evCtx, err := buildEvidenceContext(req.Workspace, rc.ToolsEnabled)
 			if err != nil {
-				handleWorkerError(ctx, stageCtx, cancel, diag, "stage2", c.ID, req.Provider.Name(), req.Model, 0, err)
+				handleWorkerError(ctx, stageCtx, cancel, diag, "stage2", c.ID, rc.Provider.Name(), rc.Model, 0, err)
 				return
 			}
 
 			invReq := provider.InvokeRequest{
-				SystemPrompt: BuildStage2SystemPrompt(c, req.Mode, toolsEnabled),
-				UserPrompt:   BuildStage2UserPrompt(evCtx, toolsEnabled),
+				SystemPrompt: BuildStage2SystemPrompt(c, req.Mode, rc.ToolsEnabled),
+				UserPrompt:   BuildStage2UserPrompt(evCtx, rc.ToolsEnabled),
 				JSONSchema:   schema,
-				ToolPolicy:   toolPolicy,
+				ToolPolicy:   rc.ToolPolicy,
 				WorkspaceDir: req.Workspace.Dir,
-				Model:        req.Model,
-				Timeout:      req.Timeout,
+				Model:        rc.Model,
+				Timeout:      rc.Timeout,
 			}
 
 			val, model, flagged, err := invokeWithRepair(
 				stageCtx,
-				req.Provider,
+				rc.Provider,
 				diag,
 				"stage2",
 				c.ID,
 				invReq,
 				ValidateStage2,
 				"",
+				maxRepairRetries,
 			)
 			if err != nil {
-				handleWorkerError(ctx, stageCtx, cancel, diag, "stage2", c.ID, req.Provider.Name(), req.Model, 0, err)
+				handleWorkerError(ctx, stageCtx, cancel, diag, "stage2", c.ID, rc.Provider.Name(), rc.Model, 0, err)
 				return
 			}
 			if flagged != nil {
@@ -339,16 +501,16 @@ func runStage2(
 	wg.Wait()
 
 	if stageCtx.Err() != nil {
-		return nil, nil, "", resolveStageError(ctx, stageCtx)
+		return nil, nil, nil, resolveStageError(ctx, stageCtx)
 	}
 
 	valid := make(map[string]Stage2Output, len(req.Charters))
 	var flagged []FlaggedOutput
-	var observedModel string
+	observedModels := make(map[string]string, len(req.Charters))
 	for i, c := range req.Charters {
 		s := slots[i]
-		if observedModel == "" && s.model != "" {
-			observedModel = s.model
+		if s.model != "" {
+			observedModels[c.ID] = s.model
 		}
 		if s.ok {
 			valid[c.ID] = s.output
@@ -356,7 +518,7 @@ func runStage2(
 			flagged = append(flagged, *s.flagged)
 		}
 	}
-	return valid, flagged, observedModel, nil
+	return valid, flagged, observedModels, nil
 }
 
 func runStage3(
@@ -366,12 +528,12 @@ func runStage3(
 	participants []charter.Charter,
 	indexedFindings []IndexedFinding,
 	validFindingIDs map[string]struct{},
-	toolsEnabled bool,
-	toolPolicy provider.ToolPolicy,
-) ([]CharterChallenges, []FlaggedOutput, error) {
+	roleConfigs map[string]resolvedRole,
+	maxRepairRetries int,
+) ([]CharterChallenges, []FlaggedOutput, map[string]string, error) {
 	anonJSON, err := json.Marshal(AnonymizeFindings(indexedFindings))
 	if err != nil {
-		return nil, nil, fmt.Errorf("stage3: marshal anonymized findings for repair context: %w", err)
+		return nil, nil, nil, fmt.Errorf("stage3: marshal anonymized findings for repair context: %w", err)
 	}
 	repairContext := string(anonJSON)
 
@@ -387,6 +549,7 @@ func runStage3(
 		ok      bool
 		output  Stage3Output
 		flagged *FlaggedOutput
+		model   string
 	}
 	slots := make([]slot, len(participants))
 	schema := Stage3Schema()
@@ -394,41 +557,42 @@ func runStage3(
 	var wg sync.WaitGroup
 	for i, c := range participants {
 		i, c := i, c
+		rc := roleConfigs[c.ID]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 
-			if !acquireSemaphore(ctx, stageCtx, sem, diag, "stage3", c.ID, req.Provider.Name(), req.Model) {
+			if !acquireSemaphore(ctx, stageCtx, sem, diag, "stage3", c.ID, rc.Provider.Name(), rc.Model) {
 				return
 			}
 			if sem != nil {
 				defer func() { <-sem }()
 			}
 
-			evCtx, err := buildEvidenceContext(req.Workspace, toolsEnabled)
+			evCtx, err := buildEvidenceContext(req.Workspace, rc.ToolsEnabled)
 			if err != nil {
-				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, req.Provider.Name(), req.Model, 0, err)
+				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, rc.Provider.Name(), rc.Model, 0, err)
 				return
 			}
-			userPrompt, err := BuildStage3UserPrompt(evCtx, indexedFindings, toolsEnabled)
+			userPrompt, err := BuildStage3UserPrompt(evCtx, indexedFindings, rc.ToolsEnabled)
 			if err != nil {
-				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, req.Provider.Name(), req.Model, 0, err)
+				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, rc.Provider.Name(), rc.Model, 0, err)
 				return
 			}
 
 			invReq := provider.InvokeRequest{
-				SystemPrompt: BuildStage3SystemPrompt(c, req.Mode, toolsEnabled),
+				SystemPrompt: BuildStage3SystemPrompt(c, req.Mode, rc.ToolsEnabled),
 				UserPrompt:   userPrompt,
 				JSONSchema:   schema,
-				ToolPolicy:   toolPolicy,
+				ToolPolicy:   rc.ToolPolicy,
 				WorkspaceDir: req.Workspace.Dir,
-				Model:        req.Model,
-				Timeout:      req.Timeout,
+				Model:        rc.Model,
+				Timeout:      rc.Timeout,
 			}
 
-			val, _, flagged, err := invokeWithRepair(
+			val, model, flagged, err := invokeWithRepair(
 				stageCtx,
-				req.Provider,
+				rc.Provider,
 				diag,
 				"stage3",
 				c.ID,
@@ -437,29 +601,34 @@ func runStage3(
 					return ValidateStage3(raw, validFindingIDs)
 				},
 				repairContext,
+				maxRepairRetries,
 			)
 			if err != nil {
-				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, req.Provider.Name(), req.Model, 0, err)
+				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, rc.Provider.Name(), rc.Model, 0, err)
 				return
 			}
 			if flagged != nil {
-				slots[i] = slot{flagged: flagged}
+				slots[i] = slot{flagged: flagged, model: model}
 				return
 			}
-			slots[i] = slot{ok: true, output: val}
+			slots[i] = slot{ok: true, output: val, model: model}
 		}()
 	}
 
 	wg.Wait()
 
 	if stageCtx.Err() != nil {
-		return nil, nil, resolveStageError(ctx, stageCtx)
+		return nil, nil, nil, resolveStageError(ctx, stageCtx)
 	}
 
 	challenges := make([]CharterChallenges, 0, len(participants))
 	var flagged []FlaggedOutput
+	observedModels := make(map[string]string, len(participants))
 	for i, c := range participants {
 		s := slots[i]
+		if s.model != "" {
+			observedModels[c.ID] = s.model
+		}
 		if s.ok {
 			challenges = append(challenges, CharterChallenges{
 				CharterID:  c.ID,
@@ -469,7 +638,7 @@ func runStage3(
 			flagged = append(flagged, *s.flagged)
 		}
 	}
-	return challenges, flagged, nil
+	return challenges, flagged, observedModels, nil
 }
 
 func runStage4(
@@ -482,17 +651,17 @@ func runStage4(
 	stage3Challenges []CharterChallenges,
 	flagged []FlaggedOutput,
 	warnings []string,
-	toolsEnabled bool,
-	toolPolicy provider.ToolPolicy,
+	rc resolvedRole,
+	maxRepairRetries int,
 ) (Stage4Output, string, error) {
-	evCtx, err := buildEvidenceContext(req.Workspace, toolsEnabled)
+	evCtx, err := buildEvidenceContext(req.Workspace, rc.ToolsEnabled)
 	if err != nil {
 		return Stage4Output{}, "", err
 	}
 
 	userPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
 		EvidenceContext:  evCtx,
-		ToolsEnabled:     toolsEnabled,
+		ToolsEnabled:     rc.ToolsEnabled,
 		SelectedCharters: req.Charters,
 		Stage2Findings:   indexedFindings,
 		Stage3Challenges: stage3Challenges,
@@ -520,39 +689,43 @@ func runStage4(
 	}
 
 	invReq := provider.InvokeRequest{
-		SystemPrompt: BuildStage4SystemPrompt(req.Mode, toolsEnabled),
+		SystemPrompt: BuildStage4SystemPrompt(req.Mode, rc.ToolsEnabled),
 		UserPrompt:   userPrompt,
 		JSONSchema:   Stage4Schema(),
-		ToolPolicy:   toolPolicy,
+		ToolPolicy:   rc.ToolPolicy,
 		WorkspaceDir: req.Workspace.Dir,
-		Model:        req.Model,
-		Timeout:      req.Timeout,
+		Model:        rc.Model,
+		Timeout:      rc.Timeout,
 	}
 
 	val, model, flaggedOut, err := invokeWithRepair(
 		ctx,
-		req.Provider,
+		rc.Provider,
 		diag,
 		"stage4",
-		"adjudicator",
+		adjudicatorRoleID,
 		invReq,
 		func(raw []byte) (Stage4Output, error) {
 			return ValidateStage4(raw, validFindingIDs, selectedCharterIDs)
 		},
 		string(repairCtxJSON),
+		maxRepairRetries,
 	)
 	if err != nil {
 		diag.log(diagEvent{
 			Stage:    "stage4",
-			Charter:  "adjudicator",
-			Provider: req.Provider.Name(),
-			Model:    req.Model,
+			Charter:  adjudicatorRoleID,
+			Provider: rc.Provider.Name(),
+			Model:    rc.Model,
 			Status:   "error",
 			Err:      err,
 		})
 		return Stage4Output{}, "", err
 	}
 	if flaggedOut != nil {
+		if maxRepairRetries == 0 {
+			return Stage4Output{}, "", fmt.Errorf("stage4 adjudicator failed validation: %s", flaggedOut.Error)
+		}
 		return Stage4Output{}, "", fmt.Errorf("stage4 adjudicator failed validation after repair retry: %s", flaggedOut.Error)
 	}
 	return val, model, nil
@@ -677,11 +850,12 @@ func invokeWithRepair[T any](
 	invokeReq provider.InvokeRequest,
 	validate func(raw []byte) (T, error),
 	repairStageContext string,
+	maxRepairRetries int,
 ) (T, string, *FlaggedOutput, error) {
 	var zero T
 	start := time.Now()
 	resp, err := prov.Invoke(ctx, invokeReq)
-	dur := time.Since(start)
+	lastDur := time.Since(start)
 
 	var validationErr error
 	var rawForRepair string
@@ -698,7 +872,7 @@ func invokeWithRepair[T any](
 				Charter:  charterID,
 				Provider: prov.Name(),
 				Model:    model,
-				Duration: dur,
+				Duration: lastDur,
 				Status:   "ok",
 			})
 			return val, model, nil, nil
@@ -713,72 +887,71 @@ func invokeWithRepair[T any](
 		rawForRepair = extractRawFromValidationError(err, "")
 	}
 
-	// Single automated repair retry (ToolPolicyNone + WorkspaceDir preserved).
-	diag.log(diagEvent{
-		Stage:    stage,
-		Charter:  charterID,
-		Provider: prov.Name(),
-		Model:    model,
-		Duration: dur,
-		Status:   "repair_retry",
-		Err:      validationErr,
-		Excerpt:  ExtractRepairPayload(rawForRepair, ExcerptMaxBytes),
-	})
+	// Up to maxRepairRetries automated repair attempts (ToolPolicyNone + WorkspaceDir preserved).
+	for attempt := 1; attempt <= maxRepairRetries; attempt++ {
+		diag.log(diagEvent{
+			Stage:    stage,
+			Charter:  charterID,
+			Provider: prov.Name(),
+			Model:    model,
+			Duration: lastDur,
+			Status:   "repair_retry",
+			Err:      validationErr,
+			Excerpt:  ExtractRepairPayload(rawForRepair, ExcerptMaxBytes),
+		})
 
-	repairUser, berr := BuildRepairUserPrompt(stage, validationErr, rawForRepair, repairStageContext)
-	if berr != nil {
-		return zero, model, nil, berr
-	}
-
-	repairReq := provider.InvokeRequest{
-		SystemPrompt: BuildRepairSystemPrompt(stage),
-		UserPrompt:   repairUser,
-		JSONSchema:   invokeReq.JSONSchema,
-		ToolPolicy:   provider.ToolPolicyNone,
-		WorkspaceDir: invokeReq.WorkspaceDir,
-		Model:        invokeReq.Model,
-		Timeout:      invokeReq.Timeout,
-	}
-
-	repairStart := time.Now()
-	repairResp, rerr := prov.Invoke(ctx, repairReq)
-	repairDur := time.Since(repairStart)
-	if repairResp.Model != "" {
-		model = repairResp.Model
-	}
-
-	var finalValidationErr error
-	var finalRaw string
-
-	if rerr == nil {
-		val, verr := validate([]byte(repairResp.Content))
-		if verr == nil {
-			diag.log(diagEvent{
-				Stage:    stage,
-				Charter:  charterID,
-				Provider: prov.Name(),
-				Model:    model,
-				Duration: repairDur,
-				Status:   "repaired",
-			})
-			return val, model, nil, nil
+		repairUser, berr := BuildRepairUserPrompt(stage, validationErr, rawForRepair, repairStageContext)
+		if berr != nil {
+			return zero, model, nil, berr
 		}
-		finalValidationErr = verr
-		finalRaw = repairResp.Content
-	} else {
-		// Runtime/transport/timeout/cancellation error during repair MUST fail fast.
-		if !isRepairableValidationError(rerr) {
-			return zero, model, nil, rerr
+
+		repairReq := provider.InvokeRequest{
+			SystemPrompt: BuildRepairSystemPrompt(stage),
+			UserPrompt:   repairUser,
+			JSONSchema:   invokeReq.JSONSchema,
+			ToolPolicy:   provider.ToolPolicyNone,
+			WorkspaceDir: invokeReq.WorkspaceDir,
+			Model:        invokeReq.Model,
+			Timeout:      invokeReq.Timeout,
 		}
-		finalValidationErr = rerr
-		finalRaw = extractRawFromValidationError(rerr, "")
+
+		repairStart := time.Now()
+		repairResp, rerr := prov.Invoke(ctx, repairReq)
+		lastDur = time.Since(repairStart)
+		if repairResp.Model != "" {
+			model = repairResp.Model
+		}
+
+		if rerr == nil {
+			val, verr := validate([]byte(repairResp.Content))
+			if verr == nil {
+				diag.log(diagEvent{
+					Stage:    stage,
+					Charter:  charterID,
+					Provider: prov.Name(),
+					Model:    model,
+					Duration: lastDur,
+					Status:   "repaired",
+				})
+				return val, model, nil, nil
+			}
+			validationErr = verr
+			rawForRepair = repairResp.Content
+		} else {
+			// Runtime/transport/timeout/cancellation error during repair MUST fail fast.
+			if !isRepairableValidationError(rerr) {
+				return zero, model, nil, rerr
+			}
+			validationErr = rerr
+			rawForRepair = extractRawFromValidationError(rerr, "")
+		}
 	}
 
-	excerpt := ExtractRepairPayload(finalRaw, ExcerptMaxBytes)
+	excerpt := ExtractRepairPayload(rawForRepair, ExcerptMaxBytes)
 	flagged := &FlaggedOutput{
 		Stage:      stage,
 		CharterID:  charterID,
-		Error:      finalValidationErr.Error(),
+		Error:      validationErr.Error(),
 		RawExcerpt: excerpt,
 	}
 	diag.log(diagEvent{
@@ -786,9 +959,9 @@ func invokeWithRepair[T any](
 		Charter:  charterID,
 		Provider: prov.Name(),
 		Model:    model,
-		Duration: repairDur,
+		Duration: lastDur,
 		Status:   "unrepairable",
-		Err:      finalValidationErr,
+		Err:      validationErr,
 		Excerpt:  excerpt,
 	})
 	return zero, model, flagged, nil

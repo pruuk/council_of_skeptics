@@ -205,7 +205,7 @@ func (p *OllamaProvider) Invoke(ctx context.Context, req InvokeRequest) (InvokeR
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
-		return InvokeResponse{}, fmt.Errorf("%w: ollama model %q not found (HTTP 404); run `ollama pull %s` to download it", ErrUnavailable, model, model)
+		return InvokeResponse{}, markNonRetryable(fmt.Errorf("%w: ollama model %q not found (HTTP 404); run `ollama pull %s` to download it", ErrUnavailable, model, model))
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return InvokeResponse{}, fmt.Errorf("%w: ollama returned HTTP %d", ErrAuth, resp.StatusCode)

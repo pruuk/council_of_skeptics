@@ -73,12 +73,12 @@ func parseCmdShim(
 		}
 		nodePath, err := lookPath("node")
 		if err != nil {
-			return ResolvedCommand{}, fmt.Errorf("%w: .cmd shim references %q but node was not found on PATH: %v", ErrUnavailable, js, err)
+			return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: .cmd shim references %q but node was not found on PATH: %v", ErrUnavailable, js, err))
 		}
 		return ResolvedCommand{Path: nodePath, PrefixArgs: []string{js}}, nil
 	}
 
-	return ResolvedCommand{}, fmt.Errorf("%w: unrecognized .cmd shim in %q (shell wrappers are forbidden)", ErrUnavailable, shimDir)
+	return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: unrecognized .cmd shim in %q (shell wrappers are forbidden)", ErrUnavailable, shimDir))
 }
 
 func stripDp0Prefix(raw string) string {

@@ -7,10 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
@@ -56,10 +53,6 @@ func NewClaudeProvider(cfg ClaudeConfig) (*ClaudeProvider, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxResponseBytes
 	}
-	resolveFn := cfg.resolveCmd
-	if resolveFn == nil {
-		resolveFn = resolveClaudeBinary
-	}
 	envFn := cfg.baseEnv
 	if envFn == nil {
 		envFn = os.Environ
@@ -70,7 +63,7 @@ func NewClaudeProvider(cfg ClaudeConfig) (*ClaudeProvider, error) {
 		effort:         cfg.Effort,
 		defaultTimeout: cfg.DefaultTimeout,
 		maxOutputBytes: maxBytes,
-		resolveCmd:     resolveFn,
+		resolveCmd:     cfg.resolveCmd,
 		baseEnv:        envFn,
 	}, nil
 }
@@ -105,64 +98,34 @@ func (p *ClaudeProvider) Invoke(ctx context.Context, req InvokeRequest) (InvokeR
 		return InvokeResponse{}, err
 	}
 
-	resolved, err := p.resolveCmd(p.binary)
+	var resolveFn func(binary, defaultBinary string) (ResolvedCommand, error)
+	if p.resolveCmd != nil {
+		resolveFn = func(binary, _ string) (ResolvedCommand, error) {
+			return p.resolveCmd(binary)
+		}
+	}
+
+	res, err := runCLISubprocess(ctx, cliRunRequest{
+		ProviderName:   p.Name(),
+		Binary:         p.binary,
+		DefaultBinary:  "claude",
+		Args:           args,
+		Stdin:          req.UserPrompt,
+		WorkspaceDir:   req.WorkspaceDir,
+		Timeout:        req.Timeout,
+		DefaultTimeout: p.defaultTimeout,
+		MaxOutputBytes: p.maxOutputBytes,
+		BaseEnv:        p.baseEnv,
+		DenyEnv:        claudeEnvExplicitDeny,
+		ResolveCmd:     resolveFn,
+	})
 	if err != nil {
 		return InvokeResponse{}, err
 	}
 
-	ctx, cancel := effectiveDeadline(ctx, req.Timeout, p.defaultTimeout)
-	defer cancel()
-
-	fullArgs := make([]string, 0, len(resolved.PrefixArgs)+len(args))
-	fullArgs = append(fullArgs, resolved.PrefixArgs...)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(ctx, resolved.Path, fullArgs...)
-	cmd.Dir = req.WorkspaceDir
-	cmd.Env = filterClaudeEnv(p.baseEnv())
-	cmd.Stdin = strings.NewReader(req.UserPrompt)
-
-	reaper := prepareProcessGroup(cmd)
-	stdoutBuf := newBoundedWriter(p.maxOutputBytes, func() { _ = reaper.Kill() })
-	stderrBuf := newBoundedWriter(p.maxOutputBytes, func() { _ = reaper.Kill() })
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-			return InvokeResponse{}, fmt.Errorf("%w: start claude binary %q: %v", ErrUnavailable, resolved.Path, err)
-		}
-		return InvokeResponse{}, fmt.Errorf("claude: start failed: %w", err)
-	}
-
-	// Attach Job Object immediately on Windows; on failure kill & reap cleanly.
-	if err := reaper.Attach(); err != nil {
-		_ = reaper.Kill()
-		_ = cmd.Wait()
-		_ = reaper.Close()
-		return InvokeResponse{}, fmt.Errorf("claude: process-tree isolation attach failed: %w", err)
-	}
-
-	// Always reap child AND close Job Object BEFORE Invoke() returns so
-	// immediate os.RemoveAll(wsDir) succeeds on Windows.
-	waitErr := cmd.Wait()
-	_ = reaper.Close()
-
-	stdoutStr := stdoutBuf.String()
-	stderrStr := stderrBuf.String()
-
-	if stdoutBuf.Overflowed() {
-		return InvokeResponse{}, fmt.Errorf("claude: stdout exceeded %d byte limit", p.maxOutputBytes)
-	}
-	if stderrBuf.Overflowed() {
-		return InvokeResponse{}, fmt.Errorf("claude: stderr exceeded %d byte limit", p.maxOutputBytes)
-	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return InvokeResponse{}, fmt.Errorf("%w: claude invocation timed out", ErrTimeout)
-	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return InvokeResponse{}, ctx.Err()
-	}
+	stdoutStr := res.Stdout
+	stderrStr := res.Stderr
+	waitErr := res.WaitErr
 
 	// Parse JSON envelope even on non-zero exit (Claude can emit structured error envelopes).
 	var env claudeEnvelope
@@ -366,58 +329,11 @@ func validateClaudeArgs(args []string, policy ToolPolicy) error {
 	return nil
 }
 
-// claudeEnvAllowlist lists OS essentials permitted in the Claude subprocess environment.
-// Keys are matched case-insensitively via strings.ToUpper(key).
-var claudeEnvAllowlist = map[string]bool{
-	"PATH":            true,
-	"HOME":            true,
-	"USERPROFILE":     true,
-	"HOMEDRIVE":       true,
-	"HOMEPATH":        true,
-	"APPDATA":         true,
-	"LOCALAPPDATA":    true,
-	"PROGRAMDATA":     true,
-	"SYSTEMROOT":      true,
-	"WINDIR":          true,
-	"TEMP":            true,
-	"TMP":             true,
-	"TMPDIR":          true,
-	"COMSPEC":         true,
-	"PATHEXT":         true,
-	"LANG":            true,
-	"SSL_CERT_FILE":   true,
-	"SSL_CERT_DIR":    true,
-	"XDG_CONFIG_HOME": true,
-	"XDG_DATA_HOME":   true,
-	"XDG_CACHE_HOME":  true,
-}
-
-var claudeEnvExplicitDeny = map[string]bool{
-	"ANTHROPIC_API_KEY":       true,
-	"ANTHROPIC_BASE_URL":      true,
-	"CLAUDE_CODE_USE_BEDROCK": true,
-	"CLAUDE_CODE_USE_VERTEX":  true,
-}
-
-// filterClaudeEnv retains only OS-essential environment variables (matched
-// case-insensitively to handle Windows mixed-case keys like `Path` and
-// `SystemRoot`) and explicitly strips API-key/cloud-redirect and host secrets.
-func filterClaudeEnv(environ []string) []string {
-	out := make([]string, 0, len(claudeEnvAllowlist))
-	for _, kv := range environ {
-		key, _, ok := strings.Cut(kv, "=")
-		if !ok || key == "" {
-			continue
-		}
-		upper := strings.ToUpper(key)
-		if claudeEnvExplicitDeny[upper] {
-			continue
-		}
-		if claudeEnvAllowlist[upper] || strings.HasPrefix(upper, "LC_") {
-			out = append(out, kv)
-		}
-	}
-	return out
+var claudeEnvExplicitDeny = []string{
+	"ANTHROPIC_API_KEY",
+	"ANTHROPIC_BASE_URL",
+	"CLAUDE_CODE_USE_BEDROCK",
+	"CLAUDE_CODE_USE_VERTEX",
 }
 
 func classifyClaudeFailure(subtype, result, stderrStr, stdoutStr string, waitErrs ...error) error {
@@ -453,53 +369,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-// boundedWriter captures up to limit bytes safely across concurrent writes.
-// On overflow, it invokes onOverflow once (killing the child process tree so
-// cmd.Wait() never deadlocks) and discards further bytes.
-type boundedWriter struct {
-	limit      int64
-	mu         sync.Mutex
-	buf        bytes.Buffer
-	overflowed atomic.Bool
-	onOverflow func()
-	once       sync.Once
-}
-
-func newBoundedWriter(limit int64, onOverflow func()) *boundedWriter {
-	return &boundedWriter{
-		limit:      limit,
-		onOverflow: onOverflow,
-	}
-}
-
-func (w *boundedWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	remaining := w.limit - int64(w.buf.Len())
-	if int64(len(p)) <= remaining {
-		_, _ = w.buf.Write(p)
-		w.mu.Unlock()
-		return len(p), nil
-	}
-	if remaining > 0 {
-		_, _ = w.buf.Write(p[:remaining])
-	}
-	w.overflowed.Store(true)
-	w.mu.Unlock()
-
-	if w.onOverflow != nil {
-		w.once.Do(w.onOverflow)
-	}
-	return len(p), nil
-}
-
-func (w *boundedWriter) Overflowed() bool {
-	return w.overflowed.Load()
-}
-
-func (w *boundedWriter) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.String()
 }

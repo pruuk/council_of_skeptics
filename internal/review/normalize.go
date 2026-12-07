@@ -59,6 +59,19 @@ func cloneStringSlice(in []string) []string {
 	return cp
 }
 
+func cloneEstimateSelection(sel EstimateSelection) EstimateSelection {
+	return EstimateSelection{
+		CharterID:      sel.CharterID,
+		Group:          sel.Group,
+		Source:         sel.Source,
+		Reason:         sel.Reason,
+		MatchedSignals: cloneStringSlice(sel.MatchedSignals),
+		Provider:       sel.Provider,
+		Model:          sel.Model,
+		Access:         sel.Access,
+	}
+}
+
 func cloneEstimateSummary(in *EstimateSummary) *EstimateSummary {
 	if in == nil {
 		return nil
@@ -71,19 +84,17 @@ func cloneEstimateSummary(in *EstimateSummary) *EstimateSummary {
 		MaxReviewers:    in.MaxReviewers,
 		MatchedSignals:  cloneStringSlice(in.MatchedSignals),
 	}
+	if in.Adjudicator != nil {
+		adj := cloneEstimateSelection(*in.Adjudicator)
+		out.Adjudicator = &adj
+	}
 	if len(in.Selected) == 0 {
 		out.Selected = []EstimateSelection{}
 		return out
 	}
 	out.Selected = make([]EstimateSelection, len(in.Selected))
 	for i, sel := range in.Selected {
-		out.Selected[i] = EstimateSelection{
-			CharterID:      sel.CharterID,
-			Group:          sel.Group,
-			Source:         sel.Source,
-			Reason:         sel.Reason,
-			MatchedSignals: cloneStringSlice(sel.MatchedSignals),
-		}
+		out.Selected[i] = cloneEstimateSelection(sel)
 	}
 	return out
 }

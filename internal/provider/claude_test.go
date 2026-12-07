@@ -347,7 +347,65 @@ func TestClaudeProvider_Guards(t *testing.T) {
 		if !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("expected ErrUnavailable for missing binary, got: %v", err)
 		}
+		if IsRetryable(err) {
+			t.Fatalf("expected missing binary to be non-retryable, got true: %v", err)
+		}
 	})
+
+	t.Run("cmd_start_not_found_non_retryable", func(t *testing.T) {
+		p, err := NewClaudeProvider(ClaudeConfig{
+			resolveCmd: func(string) (ResolvedCommand, error) {
+				return ResolvedCommand{Path: filepath.Join(t.TempDir(), "does-not-exist-bin")}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClaudeProvider: %v", err)
+		}
+		_, err = p.Invoke(context.Background(), InvokeRequest{
+			UserPrompt:   "hi",
+			ToolPolicy:   ToolPolicyNone,
+			WorkspaceDir: t.TempDir(),
+		})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("expected ErrUnavailable when cmd.Start fails with not-found, got: %v", err)
+		}
+		if IsRetryable(err) {
+			t.Fatalf("expected cmd.Start not-found to be non-retryable, got true: %v", err)
+		}
+	})
+}
+
+func TestIsRetryable(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"rate_limited", fmt.Errorf("%w: 429", ErrRateLimited), true},
+		{"unavailable", fmt.Errorf("%w: 503", ErrUnavailable), true},
+		{"non_retryable_unavailable", markNonRetryable(fmt.Errorf("%w: missing", ErrUnavailable)), false},
+		{"non_retryable_rate_limited", markNonRetryable(ErrRateLimited), false},
+		{"auth", fmt.Errorf("%w: 401", ErrAuth), false},
+		{"timeout", fmt.Errorf("%w: deadline", ErrTimeout), false},
+		{"validation", fmt.Errorf("%w: bad arg", secerr.ErrValidation), false},
+		{"isolation", fmt.Errorf("%w: empty dir", secerr.ErrIsolation), false},
+		{"schema_validation", &SchemaValidationError{RawOutput: "bad", Cause: errors.New("mismatch")}, false},
+		{"context_canceled", context.Canceled, false},
+		{"context_deadline_exceeded", context.DeadlineExceeded, false},
+		{"trust_boundary", fmt.Errorf("%w: untrusted", secerr.ErrTrustBoundary), false},
+		{"interrupted", fmt.Errorf("%w: sigint", secerr.ErrInterrupted), false},
+		{"joined_unavailable_and_canceled", errors.Join(ErrUnavailable, context.Canceled), false},
+		{"joined_unavailable_and_trust_boundary", errors.Join(ErrUnavailable, secerr.ErrTrustBoundary), false},
+		{"unknown_error", errors.New("random failure"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsRetryable(tc.err); got != tc.want {
+				t.Fatalf("IsRetryable(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestClaudeProvider_EnvelopeAndErrorMapping(t *testing.T) {

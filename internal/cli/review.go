@@ -21,19 +21,21 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 	fs.SetOutput(stderr)
 
 	var (
-		configPath  string
-		sf          stageFlags
-		pf          providerFlags
-		plf         panelFlags
-		outPath     string
-		jsonOutPath string
-		failOnRaw   string
+		configPath     string
+		sf             stageFlags
+		pf             providerFlags
+		plf            panelFlags
+		maxConcurrency int
+		outPath        string
+		jsonOutPath    string
+		failOnRaw      string
 	)
 
 	fs.StringVar(&configPath, "config", "", "Path to explicit trusted YAML config file")
 	sf.register(fs)
 	pf.register(fs)
 	plf.register(fs)
+	fs.IntVar(&maxConcurrency, "max-concurrency", 0, "Maximum concurrent Stage 2/3 reviewers (default: 1 for ollama, 3 otherwise)")
 	fs.StringVar(&outPath, "out", "", "Write Markdown report to file instead of stdout")
 	fs.StringVar(&jsonOutPath, "json-out", "", "Write versioned JSON report artifact (schema_version: 1) to file")
 	fs.StringVar(&failOnRaw, "fail-on", "", "Exit with code 4 if any Tier 1 Finding meets/exceeds severity: critical, high, medium, low")
@@ -59,7 +61,7 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		return err
 	}
 
-	var outSet, jsonOutSet, failOnSet bool
+	var outSet, jsonOutSet, failOnSet, maxConcurrencySet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "out":
@@ -68,8 +70,13 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 			jsonOutSet = true
 		case "fail-on":
 			failOnSet = true
+		case "max-concurrency":
+			maxConcurrencySet = true
 		}
 	})
+	if maxConcurrencySet && maxConcurrency <= 0 {
+		return fmt.Errorf("%w: --max-concurrency must be > 0 (got %d)", secerr.ErrValidation, maxConcurrency)
+	}
 	if outSet && strings.TrimSpace(outPath) == "" {
 		return fmt.Errorf("%w: --out must not be empty or whitespace", secerr.ErrValidation)
 	}
@@ -108,6 +115,8 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		return fmt.Errorf("%w: --out and --json-out must not resolve to the same path (%q)", secerr.ErrValidation, outPath)
 	}
 
+	syncStderr := newSyncWriter(stderr)
+
 	panel, err := prepareReviewPanel(ctx, r, reviewPanelOptions{
 		configPath:      configPath,
 		sf:              sf,
@@ -115,28 +124,34 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		charters:        []string(plf.charters),
 		maxReviewers:    plf.maxReviewers,
 		maxReviewersSet: maxReviewersSet,
+		maxConcurrency:  maxConcurrency,
 		accessPolicy:    accessPolicy,
+		stderr:          syncStderr,
 	})
 	if err != nil {
 		return err
 	}
-	defer panel.cleanup(stderr)
+	defer panel.cleanup(syncStderr)
 
 	if sf.keepStage {
-		fmt.Fprintf(stderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
+		fmt.Fprintf(syncStderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
 	}
 
+	maxRepairRetries := panel.loaded.cfg.MaxRepairRetries
 	res, err := review.Run(ctx, review.Request{
-		Mode:          panel.loaded.effectiveMode,
-		AccessPolicy:  panel.accessPolicy,
-		TargetSummary: buildTargetSummary(sf.targets, sf.diffSpec),
-		Workspace:     panel.ws,
-		Provider:      panel.prov,
-		Model:         panel.provCfg.Model,
-		Timeout:       panel.provCfg.Timeout,
-		Charters:      panel.selectedCharters,
-		Estimate:      toEstimateSummary(panel.estimate),
-		Stderr:        stderr,
+		Mode:             panel.loaded.effectiveMode,
+		AccessPolicy:     panel.accessPolicy,
+		TargetSummary:    buildTargetSummary(sf.targets, sf.diffSpec),
+		Workspace:        panel.ws,
+		Provider:         panel.prov,
+		Model:            panel.provCfg.Model,
+		Timeout:          panel.provCfg.Timeout,
+		RoleProviders:    panel.roleProviders,
+		Charters:         panel.selectedCharters,
+		Estimate:         toEstimateSummary(panel),
+		MaxConcurrency:   panel.maxConcurrency,
+		MaxRepairRetries: &maxRepairRetries,
+		Stderr:           syncStderr,
 	})
 	if err != nil {
 		return err

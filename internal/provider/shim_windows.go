@@ -13,13 +13,16 @@ import (
 
 const maxCmdShimBytes = 64 << 10 // 64 KiB
 
-func resolveClaudeBinary(binary string) (ResolvedCommand, error) {
+func resolveCLIBinary(binary, defaultBinary string) (ResolvedCommand, error) {
 	if binary == "" {
-		binary = "claude"
+		binary = defaultBinary
+	}
+	if binary == "" {
+		return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: CLI binary name is empty", ErrUnavailable))
 	}
 	resolved, err := exec.LookPath(binary)
 	if err != nil {
-		return ResolvedCommand{}, fmt.Errorf("%w: claude binary %q not found: %v", ErrUnavailable, binary, err)
+		return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: CLI binary %q not found: %v", ErrUnavailable, binary, err))
 	}
 
 	ext := strings.ToLower(filepath.Ext(resolved))
@@ -29,19 +32,19 @@ func resolveClaudeBinary(binary string) (ResolvedCommand, error) {
 	case ".cmd", ".bat":
 		f, err := os.Open(resolved)
 		if err != nil {
-			return ResolvedCommand{}, fmt.Errorf("%w: open claude shim %q: %v", ErrUnavailable, resolved, err)
+			return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: open CLI shim %q: %v", ErrUnavailable, resolved, err))
 		}
 		defer f.Close()
 		data, err := io.ReadAll(io.LimitReader(f, maxCmdShimBytes+1))
 		if err != nil {
-			return ResolvedCommand{}, fmt.Errorf("%w: read claude shim %q: %v", ErrUnavailable, resolved, err)
+			return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: read CLI shim %q: %v", ErrUnavailable, resolved, err))
 		}
 		if len(data) > maxCmdShimBytes {
-			return ResolvedCommand{}, fmt.Errorf("%w: claude shim %q exceeds %d byte limit", ErrUnavailable, resolved, maxCmdShimBytes)
+			return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: CLI shim %q exceeds %d byte limit", ErrUnavailable, resolved, maxCmdShimBytes))
 		}
 		return parseCmdShim(filepath.Dir(resolved), string(data), fileExistsOnDisk, exec.LookPath)
 	default:
-		return ResolvedCommand{}, fmt.Errorf("%w: unsupported claude shim %q (extension %q; shell wrappers are forbidden)", ErrUnavailable, resolved, ext)
+		return ResolvedCommand{}, markNonRetryable(fmt.Errorf("%w: unsupported CLI shim %q (extension %q; shell wrappers are forbidden)", ErrUnavailable, resolved, ext))
 	}
 }
 

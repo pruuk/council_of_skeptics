@@ -4,12 +4,14 @@ package provider
 
 import (
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type processReaper struct {
-	cmd *exec.Cmd
+	cmd    *exec.Cmd
+	killed atomic.Bool
 }
 
 func prepareProcessGroup(cmd *exec.Cmd) *processReaper {
@@ -27,7 +29,10 @@ func (r *processReaper) Attach() error {
 }
 
 func (r *processReaper) Kill() error {
-	if r.cmd.Process == nil {
+	if r.cmd == nil || r.cmd.Process == nil || r.cmd.Process.Pid <= 0 {
+		return nil
+	}
+	if !r.killed.CompareAndSwap(false, true) {
 		return nil
 	}
 	_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
@@ -35,5 +40,5 @@ func (r *processReaper) Kill() error {
 }
 
 func (r *processReaper) Close() error {
-	return nil
+	return r.Kill()
 }

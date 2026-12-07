@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,8 @@ type CLIOverrides struct {
 	Model          string
 	Timeout        time.Duration
 	MaxReviewers   int
+	MaxConcurrency int
+	MaxRetries     *int
 	MaxInlineBytes int64
 	Rules          []string
 }
@@ -61,13 +64,22 @@ type repoConfigRaw struct {
 // trustedConfigRaw is used for trusted YAML config files (user config & --config)
 // with pointer fields where needed so explicit zero/negative values are caught by Validate().
 type trustedConfigRaw struct {
-	DefaultProfile    string                 `yaml:"default_profile"`
-	DefaultMode       string                 `yaml:"default_mode"`
-	MaxReviewers      *int                   `yaml:"max_reviewers"`
-	StagingCaps       *stagingCapsRaw        `yaml:"staging_caps"`
-	Profiles          map[string]profileRaw  `yaml:"profiles"`
-	Rules             []string               `yaml:"rules"`
-	ExtraExcludeGlobs []string               `yaml:"extra_exclude_globs"`
+	DefaultProfile    string                `yaml:"default_profile"`
+	DefaultMode       string                `yaml:"default_mode"`
+	MaxReviewers      *int                  `yaml:"max_reviewers"`
+	MaxConcurrency    *int                  `yaml:"max_concurrency"`
+	MaxRepairRetries  *int                  `yaml:"max_repair_retries"`
+	Retry             *retryConfigRaw       `yaml:"retry"`
+	StagingCaps       *stagingCapsRaw       `yaml:"staging_caps"`
+	Profiles          map[string]profileRaw `yaml:"profiles"`
+	Rules             []string              `yaml:"rules"`
+	ExtraExcludeGlobs []string              `yaml:"extra_exclude_globs"`
+}
+
+type retryConfigRaw struct {
+	MaxRetries     *int           `yaml:"max_retries"`
+	InitialBackoff *time.Duration `yaml:"initial_backoff"`
+	MaxBackoff     *time.Duration `yaml:"max_backoff"`
 }
 
 type stagingCapsRaw struct {
@@ -78,13 +90,35 @@ type stagingCapsRaw struct {
 	MaxInlineBytes      *int64 `yaml:"max_inline_bytes"`
 }
 
+type customCLIOptionsRaw struct {
+	Binary                string   `yaml:"binary"`
+	Args                  []string `yaml:"args"`
+	ModelFlag             string   `yaml:"model_flag"`
+	OutputFormat          string   `yaml:"output_format"`
+	EnvelopeField         string   `yaml:"envelope_field"`
+	SupportsReadOnlyTools *bool    `yaml:"supports_read_only_tools"`
+	EnvAllowlist          []string `yaml:"env_allowlist"`
+}
+
+type roleOverrideRaw struct {
+	Provider ProviderType        `yaml:"provider"`
+	Model    string              `yaml:"model"`
+	Timeout  *time.Duration      `yaml:"timeout"`
+	Claude   ClaudeOptions       `yaml:"claude"`
+	Gemini   GeminiOptions       `yaml:"gemini"`
+	Ollama   OllamaOptions       `yaml:"ollama"`
+	CLI      customCLIOptionsRaw `yaml:"cli"`
+}
+
 type profileRaw struct {
-	Provider ProviderType            `yaml:"provider"`
-	Model    string                  `yaml:"model"`
-	Timeout  *time.Duration          `yaml:"timeout"`
-	Claude   ClaudeOptions           `yaml:"claude"`
-	Ollama   OllamaOptions           `yaml:"ollama"`
-	Roles    map[string]RoleOverride `yaml:"roles"`
+	Provider ProviderType               `yaml:"provider"`
+	Model    string                     `yaml:"model"`
+	Timeout  *time.Duration             `yaml:"timeout"`
+	Claude   ClaudeOptions              `yaml:"claude"`
+	Gemini   GeminiOptions              `yaml:"gemini"`
+	Ollama   OllamaOptions              `yaml:"ollama"`
+	CLI      customCLIOptionsRaw        `yaml:"cli"`
+	Roles    map[string]roleOverrideRaw `yaml:"roles"`
 }
 
 // Load merges all 6 configuration layers in strict precedence order and validates the result:
@@ -92,7 +126,7 @@ type profileRaw struct {
 //  2. User config (<os.UserConfigDir()>/skeptics/config.yaml)
 //  3. Repo-local <RepoRoot>/skeptics.yaml (ONLY when AllowRepoConfig == true)
 //  4. Explicit --config <path> (trusted)
-//  5. Environment variables (SKEPTICS_PROFILE, OLLAMA_HOST, SKEPTICS_CLAUDE_BINARY)
+//  5. Environment variables (SKEPTICS_PROFILE, OLLAMA_HOST, SKEPTICS_CLAUDE_BINARY, SKEPTICS_GEMINI_BINARY)
 //  6. CLI overrides
 func Load(opts LoadOptions) (Config, error) {
 	cfg := DefaultConfig()
@@ -111,7 +145,9 @@ func Load(opts LoadOptions) (Config, error) {
 				return Config{}, err
 			}
 			if raw != nil {
-				mergeTrustedConfig(&cfg, raw)
+				if err := mergeTrustedConfig(&cfg, raw); err != nil {
+					return Config{}, err
+				}
 			}
 		}
 	}
@@ -134,7 +170,9 @@ func Load(opts LoadOptions) (Config, error) {
 			return Config{}, err
 		}
 		if raw != nil {
-			mergeTrustedConfig(&cfg, raw)
+			if err := mergeTrustedConfig(&cfg, raw); err != nil {
+				return Config{}, err
+			}
 		}
 	}
 
@@ -178,7 +216,7 @@ func loadTrustedConfigFile(path string, required bool) (*trustedConfigRaw, error
 	return &raw, nil
 }
 
-func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) {
+func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 	if raw.DefaultProfile != "" {
 		cfg.DefaultProfile = raw.DefaultProfile
 	}
@@ -187,6 +225,32 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) {
 	}
 	if raw.MaxReviewers != nil {
 		cfg.MaxReviewers = *raw.MaxReviewers
+	}
+	if raw.MaxConcurrency != nil {
+		if *raw.MaxConcurrency <= 0 {
+			return fmt.Errorf("%w: max_concurrency must be > 0 (got %d)", secerr.ErrValidation, *raw.MaxConcurrency)
+		}
+		cfg.MaxConcurrency = *raw.MaxConcurrency
+	}
+	if raw.MaxRepairRetries != nil {
+		cfg.MaxRepairRetries = *raw.MaxRepairRetries
+	}
+	if raw.Retry != nil {
+		if raw.Retry.MaxRetries != nil {
+			cfg.Retry.MaxRetries = *raw.Retry.MaxRetries
+		}
+		if raw.Retry.InitialBackoff != nil {
+			if *raw.Retry.InitialBackoff <= 0 {
+				return fmt.Errorf("%w: retry.initial_backoff must be > 0 (got %s)", secerr.ErrValidation, *raw.Retry.InitialBackoff)
+			}
+			cfg.Retry.InitialBackoff = *raw.Retry.InitialBackoff
+		}
+		if raw.Retry.MaxBackoff != nil {
+			if *raw.Retry.MaxBackoff <= 0 {
+				return fmt.Errorf("%w: retry.max_backoff must be > 0 (got %s)", secerr.ErrValidation, *raw.Retry.MaxBackoff)
+			}
+			cfg.Retry.MaxBackoff = *raw.Retry.MaxBackoff
+		}
 	}
 	if raw.StagingCaps != nil {
 		if raw.StagingCaps.MaxStagedFiles != nil {
@@ -215,7 +279,14 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) {
 	if cfg.Profiles == nil {
 		cfg.Profiles = make(map[string]Profile)
 	}
-	for name, pr := range raw.Profiles {
+	profileNames := make([]string, 0, len(raw.Profiles))
+	for name := range raw.Profiles {
+		profileNames = append(profileNames, name)
+	}
+	slices.Sort(profileNames)
+
+	for _, name := range profileNames {
+		pr := raw.Profiles[name]
 		existing, exists := cfg.Profiles[name]
 		var merged Profile
 		if !exists {
@@ -230,6 +301,7 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) {
 			}
 		} else {
 			merged = existing
+			merged.CLI = cloneCustomCLIOptions(existing.CLI)
 			if len(existing.Roles) > 0 {
 				merged.Roles = maps.Clone(existing.Roles)
 			}
@@ -250,17 +322,99 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) {
 		if pr.Claude.Effort != "" {
 			merged.Claude.Effort = pr.Claude.Effort
 		}
+		if pr.Gemini.Binary != "" {
+			merged.Gemini.Binary = pr.Gemini.Binary
+		}
 		if pr.Ollama.Host != "" {
 			merged.Ollama.Host = pr.Ollama.Host
 		}
+		mergeCustomCLIOptions(&merged.CLI, pr.CLI)
+
 		if len(pr.Roles) > 0 {
 			if merged.Roles == nil {
 				merged.Roles = make(map[string]RoleOverride, len(pr.Roles))
 			}
-			maps.Copy(merged.Roles, pr.Roles)
+			roleNames := make([]string, 0, len(pr.Roles))
+			for rName := range pr.Roles {
+				roleNames = append(roleNames, rName)
+			}
+			slices.Sort(roleNames)
+
+			for _, rName := range roleNames {
+				rr := pr.Roles[rName]
+				if rr.Timeout != nil && *rr.Timeout <= 0 {
+					return fmt.Errorf("%w: profiles.%s.roles.%s.timeout must be > 0 (got %s)", secerr.ErrValidation, name, rName, *rr.Timeout)
+				}
+				existingRole, roleExists := merged.Roles[rName]
+				existingEffProvider := existingRole.Provider
+				if existingEffProvider == "" {
+					existingEffProvider = merged.Provider
+				}
+				var mergedRole RoleOverride
+				if roleExists && rr.Provider != "" && existingEffProvider != "" && rr.Provider != existingEffProvider {
+					mergedRole = RoleOverride{Provider: rr.Provider}
+				} else if roleExists {
+					mergedRole = existingRole
+					mergedRole.CLI = cloneCustomCLIOptions(existingRole.CLI)
+				}
+				if rr.Provider != "" {
+					mergedRole.Provider = rr.Provider
+				}
+				if rr.Model != "" {
+					mergedRole.Model = rr.Model
+				}
+				if rr.Timeout != nil {
+					mergedRole.Timeout = *rr.Timeout
+				}
+				if rr.Claude.Binary != "" {
+					mergedRole.Claude.Binary = rr.Claude.Binary
+				}
+				if rr.Claude.Effort != "" {
+					mergedRole.Claude.Effort = rr.Claude.Effort
+				}
+				if rr.Gemini.Binary != "" {
+					mergedRole.Gemini.Binary = rr.Gemini.Binary
+				}
+				if rr.Ollama.Host != "" {
+					mergedRole.Ollama.Host = rr.Ollama.Host
+				}
+				if mergeCustomCLIOptions(&mergedRole.CLI, rr.CLI) {
+					mergedRole.cliSupportsReadOnlyToolsSet = true
+				}
+				merged.Roles[rName] = mergedRole
+			}
 		}
 		cfg.Profiles[name] = merged
 	}
+	return nil
+}
+
+// mergeCustomCLIOptions applies non-empty fields from src into dst and reports
+// whether SupportsReadOnlyTools was explicitly specified in src.
+func mergeCustomCLIOptions(dst *CustomCLIOptions, src customCLIOptionsRaw) bool {
+	if src.Binary != "" {
+		dst.Binary = src.Binary
+	}
+	if src.Args != nil {
+		dst.Args = slices.Clone(src.Args)
+	}
+	if src.ModelFlag != "" {
+		dst.ModelFlag = src.ModelFlag
+	}
+	if src.OutputFormat != "" {
+		dst.OutputFormat = src.OutputFormat
+	}
+	if src.EnvelopeField != "" {
+		dst.EnvelopeField = src.EnvelopeField
+	}
+	if src.EnvAllowlist != nil {
+		dst.EnvAllowlist = slices.Clone(src.EnvAllowlist)
+	}
+	if src.SupportsReadOnlyTools != nil {
+		dst.SupportsReadOnlyTools = *src.SupportsReadOnlyTools
+		return true
+	}
+	return false
 }
 
 func mergeRepoConfig(cfg *Config, raw *repoConfigRaw) {
@@ -286,19 +440,47 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) {
 		cfg.DefaultProfile = prof
 	}
 	if host := getenv("OLLAMA_HOST"); host != "" {
-		for name, p := range cfg.Profiles {
-			if p.Provider == ProviderOllama {
-				p.Ollama.Host = host
-				cfg.Profiles[name] = p
-			}
-		}
+		applyProviderEnvOverride(cfg, ProviderOllama,
+			func(p *Profile) { p.Ollama.Host = host },
+			func(r *RoleOverride) { r.Ollama.Host = host },
+		)
 	}
 	if bin := getenv("SKEPTICS_CLAUDE_BINARY"); bin != "" {
-		for name, p := range cfg.Profiles {
-			if p.Provider == ProviderClaude {
-				p.Claude.Binary = bin
-				cfg.Profiles[name] = p
+		applyProviderEnvOverride(cfg, ProviderClaude,
+			func(p *Profile) { p.Claude.Binary = bin },
+			func(r *RoleOverride) { r.Claude.Binary = bin },
+		)
+	}
+	if bin := getenv("SKEPTICS_GEMINI_BINARY"); bin != "" {
+		applyProviderEnvOverride(cfg, ProviderGemini,
+			func(p *Profile) { p.Gemini.Binary = bin },
+			func(r *RoleOverride) { r.Gemini.Binary = bin },
+		)
+	}
+}
+
+func applyProviderEnvOverride(cfg *Config, target ProviderType, setProfile func(*Profile), setRole func(*RoleOverride)) {
+	for name, p := range cfg.Profiles {
+		changed := false
+		if p.Provider == target {
+			setProfile(&p)
+			changed = true
+		}
+		if len(p.Roles) > 0 {
+			for rName, role := range p.Roles {
+				effProvider := role.Provider
+				if effProvider == "" {
+					effProvider = p.Provider
+				}
+				if effProvider == target {
+					setRole(&role)
+					p.Roles[rName] = role
+					changed = true
+				}
 			}
+		}
+		if changed {
+			cfg.Profiles[name] = p
 		}
 	}
 }
@@ -313,6 +495,12 @@ func applyCLIOverrides(cfg *Config, cli CLIOverrides) {
 	if cli.MaxReviewers != 0 {
 		cfg.MaxReviewers = cli.MaxReviewers
 	}
+	if cli.MaxConcurrency != 0 {
+		cfg.MaxConcurrency = cli.MaxConcurrency
+	}
+	if cli.MaxRetries != nil {
+		cfg.Retry.MaxRetries = *cli.MaxRetries
+	}
 	if cli.MaxInlineBytes != 0 {
 		cfg.StagingCaps.MaxInlineBytes = cli.MaxInlineBytes
 	}
@@ -326,6 +514,23 @@ func applyCLIOverrides(cfg *Config, cli CLIOverrides) {
 			}
 			if cli.Timeout != 0 {
 				p.Timeout = cli.Timeout
+			}
+			if len(p.Roles) > 0 {
+				roles := maps.Clone(p.Roles)
+				for rName, role := range roles {
+					effProvider := role.Provider
+					if effProvider == "" {
+						effProvider = p.Provider
+					}
+					if cli.Timeout != 0 {
+						role.Timeout = cli.Timeout
+					}
+					if cli.Model != "" && effProvider == p.Provider {
+						role.Model = cli.Model
+					}
+					roles[rName] = role
+				}
+				p.Roles = roles
 			}
 			cfg.Profiles[cfg.DefaultProfile] = p
 		}

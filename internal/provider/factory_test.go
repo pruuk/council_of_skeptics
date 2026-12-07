@@ -58,6 +58,64 @@ func TestFactory_NewAllProviders(t *testing.T) {
 		}
 	})
 
+	t.Run("gemini", func(t *testing.T) {
+		p, err := New(ProviderConfig{
+			Provider:     "gemini",
+			Model:        "gemini-2.5-pro",
+			GeminiBinary: "gemini",
+			Timeout:      3 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("New(gemini) failed: %v", err)
+		}
+		if p.Name() != "gemini" {
+			t.Fatalf("Name() = %q, want gemini", p.Name())
+		}
+		if !p.Capabilities().SupportsReadOnlyTools {
+			t.Fatal("gemini must report SupportsReadOnlyTools == true")
+		}
+	})
+
+	t.Run("cli", func(t *testing.T) {
+		p, err := New(ProviderConfig{
+			Provider: "cli",
+			Model:    "gpt-5-codex",
+			Timeout:  2 * time.Minute,
+			CLI: &CustomCLIConfig{
+				Binary:                "codex",
+				Args:                  []string{"exec"},
+				ModelFlag:             "--model",
+				SupportsReadOnlyTools: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("New(cli) failed: %v", err)
+		}
+		if p.Name() != "cli" {
+			t.Fatalf("Name() = %q, want cli", p.Name())
+		}
+		if !p.Capabilities().SupportsReadOnlyTools {
+			t.Fatal("cli must report SupportsReadOnlyTools == true when configured")
+		}
+	})
+
+	t.Run("cli_nil_config_rejected", func(t *testing.T) {
+		_, err := New(ProviderConfig{Provider: "cli"})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation for cli with nil CLI config, got: %v", err)
+		}
+	})
+
+	t.Run("cli_invalid_config_rejected", func(t *testing.T) {
+		_, err := New(ProviderConfig{
+			Provider: "cli",
+			CLI:      &CustomCLIConfig{Binary: ""},
+		})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected secerr.ErrValidation for invalid cli config, got: %v", err)
+		}
+	})
+
 	t.Run("unknown", func(t *testing.T) {
 		_, err := New(ProviderConfig{Provider: "bogus"})
 		if !errors.Is(err, secerr.ErrValidation) {

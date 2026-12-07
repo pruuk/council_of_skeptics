@@ -655,3 +655,95 @@ func TestRenderEstimateSummaryMarkdownAndJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderMixedProviderAndEstimateRoleMetadata(t *testing.T) {
+	res := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "diff HEAD~1..HEAD",
+		Provider:      "mixed (claude, ollama)",
+		Model:         "",
+		Charters:      []string{"intent-requirements", "security-abuse"},
+		Duration:      250 * time.Millisecond,
+		Estimate: &review.EstimateSummary{
+			RecommendedMode: "car",
+			EffectiveMode:   "car",
+			TargetKind:      "code",
+			ScopeTier:       "standard",
+			MaxReviewers:    6,
+			MatchedSignals:  []string{"auth/"},
+			Selected: []review.EstimateSelection{
+				{
+					CharterID:      "intent-requirements",
+					Group:          "core",
+					Source:         "builtin",
+					Reason:         "core baseline",
+					MatchedSignals: nil,
+					Provider:       "claude",
+					Model:          "claude-sonnet",
+					Access:         "read-only",
+				},
+				{
+					CharterID:      "security-abuse",
+					Group:          "specialist",
+					Source:         "builtin",
+					Reason:         "matched auth",
+					MatchedSignals: []string{"auth/"},
+					Provider:       "ollama",
+					Model:          "qwen2.5",
+					Access:         "inline",
+				},
+			},
+			Adjudicator: &review.EstimateSelection{
+				CharterID:      "adjudicator",
+				Group:          "adjudicator",
+				Source:         "builtin",
+				Reason:         "stage4 adjudicator",
+				MatchedSignals: nil,
+				Provider:       "claude",
+				Model:          "claude-opus",
+				Access:         "read-only",
+			},
+		},
+	}
+
+	// 1. Markdown renders mixed provider cleanly without empty parens when Model == "".
+	md := RenderMarkdown(res)
+	wantLine := "- **Provider:** `mixed (claude, ollama)`\n"
+	if !strings.Contains(md, wantLine) {
+		t.Fatalf("expected Markdown to contain %q, got:\n%s", wantLine, md)
+	}
+	if strings.Contains(md, "(`") || strings.Contains(md, "()") {
+		t.Fatalf("expected no model parens when Model is empty, got:\n%s", md)
+	}
+
+	// 2. JSON round-trips additive per-selection Provider/Model/Access and Adjudicator under schema_version: 1 with non-nil [].
+	raw, err := RenderJSON(res)
+	if err != nil {
+		t.Fatalf("RenderJSON(mixed): %v", err)
+	}
+	var decoded JSONReport
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded.SchemaVersion != 1 {
+		t.Fatalf("SchemaVersion = %d, want 1", decoded.SchemaVersion)
+	}
+	if decoded.Provider != "mixed (claude, ollama)" || decoded.Model != "" {
+		t.Fatalf("unexpected decoded provider/model: %q / %q", decoded.Provider, decoded.Model)
+	}
+	if decoded.Estimate == nil || decoded.Estimate.Adjudicator == nil {
+		t.Fatalf("expected decoded.Estimate and Adjudicator to be non-nil")
+	}
+	if decoded.Estimate.Selected[0].Provider != "claude" || decoded.Estimate.Selected[0].Model != "claude-sonnet" || decoded.Estimate.Selected[0].Access != "read-only" {
+		t.Fatalf("unexpected Selected[0] role fields: %+v", decoded.Estimate.Selected[0])
+	}
+	if decoded.Estimate.Selected[1].Provider != "ollama" || decoded.Estimate.Selected[1].Model != "qwen2.5" || decoded.Estimate.Selected[1].Access != "inline" {
+		t.Fatalf("unexpected Selected[1] role fields: %+v", decoded.Estimate.Selected[1])
+	}
+	if decoded.Estimate.Adjudicator.Provider != "claude" || decoded.Estimate.Adjudicator.Model != "claude-opus" || decoded.Estimate.Adjudicator.Access != "read-only" {
+		t.Fatalf("unexpected Adjudicator role fields: %+v", decoded.Estimate.Adjudicator)
+	}
+	if strings.Contains(string(raw), ": null") || strings.Contains(string(raw), ":null") {
+		t.Fatalf("JSON output must contain zero null slices, got:\n%s", string(raw))
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -999,4 +1000,467 @@ func TestReviewMaxReviewersAccessAndChartersConflict(t *testing.T) {
 			t.Fatalf("expected zero workspace staged, got %q", observedWS)
 		}
 	})
+}
+
+// namedMockProvider wraps a provider.Provider to report a specific provider name
+// (e.g. "claude", "gemini", "ollama") while delegating Invoke/Capabilities.
+type namedMockProvider struct {
+	name  string
+	inner provider.Provider
+}
+
+func (n *namedMockProvider) Name() string                      { return n.name }
+func (n *namedMockProvider) Capabilities() provider.Capabilities { return n.inner.Capabilities() }
+func (n *namedMockProvider) Invoke(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+	return n.inner.Invoke(ctx, req)
+}
+
+func atomicAddInt32(p *int32, delta int32) int32 {
+	return atomic.AddInt32(p, delta)
+}
+
+func atomicMaxInt32(dst *int32, v int32) {
+	for {
+		cur := atomic.LoadInt32(dst)
+		if v <= cur {
+			return
+		}
+		if atomic.CompareAndSwapInt32(dst, cur, v) {
+			return
+		}
+	}
+}
+
+func TestReviewMixedProfileEndToEndAndRetry(t *testing.T) {
+	dir := t.TempDir()
+	authFile := writeTestFile(t, filepath.Join(dir, "auth.go"), "package auth\n\n// oauth jwt session tls.Config\nfunc Verify(tok string) bool { return tok != \"\" }\n")
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nAll inputs must be validated.\n")
+
+	t.Run("mixed profile routes per-role providers, logs transient retry, and populates json-out estimate", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "mixed-config.yaml"), `retry:
+  max_retries: 2
+  initial_backoff: 1ms
+  max_backoff: 5ms
+profiles:
+  mixed:
+    provider: claude
+    model: claude-sonnet
+    roles:
+      security-abuse:
+        provider: gemini
+        model: gemini-2.5-pro
+      adjudicator:
+        provider: ollama
+        model: qwen3.5:9b
+`)
+		r := newTestRunner(t)
+		baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements", "security-abuse"} })
+		geminiAttempts := 0
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			tools := cfg.Provider == "claude" || cfg.Provider == "gemini"
+			inner := provider.NewMockProvider(provider.MockConfig{
+				Model:                 cfg.Model,
+				SupportsReadOnlyTools: tools,
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					if cfg.Provider == "gemini" {
+						geminiAttempts++
+						if geminiAttempts == 1 {
+							return "", provider.ErrRateLimited
+						}
+					}
+					return baseMock.ResponseFunc(ctx, req)
+				},
+			})
+			return &namedMockProvider{name: cfg.Provider, inner: inner}, nil
+		}
+
+		jsonOut := filepath.Join(t.TempDir(), "mixed.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "mixed",
+			"--mode", "car", "--repo", dir, "--target", authFile,
+			"--charters", "intent-requirements,security-abuse",
+			"--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("mixed review failed: %v (exit=%d)\nstderr:\n%s", err, secerr.ExitCode(err), stderr.String())
+		}
+
+		if geminiAttempts < 2 {
+			t.Errorf("expected gemini role to be retried after ErrRateLimited, got attempts=%d", geminiAttempts)
+		}
+		if !strings.Contains(stderr.String(), "[skeptics] stage=retry") {
+			t.Errorf("expected [skeptics] stage=retry diagnostic on stderr, got:\n%s", stderr.String())
+		}
+
+		rawJSON, err := os.ReadFile(jsonOut)
+		if err != nil {
+			t.Fatalf("read json-out: %v", err)
+		}
+		var jr report.JSONReport
+		if err := json.Unmarshal(rawJSON, &jr); err != nil {
+			t.Fatalf("unmarshal json-out: %v", err)
+		}
+		if jr.Provider != "mixed (claude, gemini, ollama)" {
+			t.Errorf("provider = %q, want %q", jr.Provider, "mixed (claude, gemini, ollama)")
+		}
+		if jr.Model != "" {
+			t.Errorf("model = %q, want empty string for multi-model mixed run", jr.Model)
+		}
+		if jr.Estimate == nil {
+			t.Fatalf("expected non-nil estimate in json-out")
+		}
+		byID := make(map[string]review.EstimateSelection, len(jr.Estimate.Selected))
+		for _, sel := range jr.Estimate.Selected {
+			byID[sel.CharterID] = sel
+		}
+		if got := byID["intent-requirements"]; got.Provider != "claude" || got.Model != "claude-sonnet" || got.Access != "read-only" {
+			t.Errorf("intent-requirements estimate = %+v, want claude/claude-sonnet/read-only", got)
+		}
+		if got := byID["security-abuse"]; got.Provider != "gemini" || got.Model != "gemini-2.5-pro" || got.Access != "read-only" {
+			t.Errorf("security-abuse estimate = %+v, want gemini/gemini-2.5-pro/read-only", got)
+		}
+		if jr.Estimate.Adjudicator == nil {
+			t.Fatalf("expected non-nil estimate.adjudicator in json-out")
+		}
+		if jr.Estimate.Adjudicator.Provider != "ollama" || jr.Estimate.Adjudicator.Model != "qwen3.5:9b" || jr.Estimate.Adjudicator.Access != "inline" {
+			t.Errorf("estimate.adjudicator = %+v, want ollama/qwen3.5:9b/inline", *jr.Estimate.Adjudicator)
+		}
+	})
+
+	t.Run("mock role override receives defaultReviewMockConfig automatically", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "mock-mixed.yaml"), `profiles:
+  mock-mixed:
+    provider: mock
+    roles:
+      adjudicator:
+        provider: mock
+`)
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "mock-mixed",
+			"--mode", "bar", "--target", specFile,
+			"--charters", "intent-requirements",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("mock-mixed review failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "# Skeptics' Council Review Report\n") {
+			t.Fatalf("expected markdown report on stdout, got:\n%s", stdout.String())
+		}
+	})
+}
+
+func TestReviewTwoPointAccessReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	authFile := writeTestFile(t, filepath.Join(dir, "auth.go"), "package auth\n\n// oauth jwt session tls.Config authn authz\nfunc Verify(tok string) bool { return tok != \"\" }\n")
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nSimple spec.\n")
+
+	t.Run("pre-staging failure when adjudicator uses non-tool provider (zero workspace staged)", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "adj-ollama.yaml"), `profiles:
+  mixed:
+    provider: claude
+    roles:
+      adjudicator:
+        provider: ollama
+        model: qwen3.5:9b
+`)
+		r := newTestRunner(t)
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "mixed",
+			"--mode", "car", "--repo", dir, "--target", authFile,
+			"--access", "read-only",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected ErrValidation (exit 2), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS != "" {
+			t.Fatalf("expected zero workspace staged, got %q", observedWS)
+		}
+	})
+
+	t.Run("pre-staging failure when explicit --charters uses non-tool provider (zero workspace staged)", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "charter-ollama.yaml"), `profiles:
+  mixed:
+    provider: claude
+    roles:
+      security-abuse:
+        provider: ollama
+        model: qwen3.5:9b
+`)
+		r := newTestRunner(t)
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "mixed",
+			"--mode", "car", "--repo", dir, "--target", authFile,
+			"--charters", "intent-requirements,security-abuse",
+			"--access", "read-only",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected ErrValidation (exit 2), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS != "" {
+			t.Fatalf("expected zero workspace staged, got %q", observedWS)
+		}
+	})
+
+	t.Run("pre-staging failure in BAR mode (exit 3, zero workspace staged)", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "bar-mixed.yaml"), `profiles:
+  mixed:
+    provider: claude
+    roles:
+      adjudicator:
+        provider: gemini
+`)
+		r := newTestRunner(t)
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "mixed",
+			"--mode", "bar", "--target", specFile,
+			"--access", "read-only",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrIsolation) || secerr.ExitCode(err) != 3 {
+			t.Fatalf("expected ErrIsolation (exit 3), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS != "" {
+			t.Fatalf("expected zero workspace staged, got %q", observedWS)
+		}
+	})
+
+	t.Run("post-estimate failure closes workspace even with --keep-stage when estimator selects non-tool specialist", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "dynamic-ollama.yaml"), `profiles:
+  mixed:
+    provider: claude
+    roles:
+      security-abuse:
+        provider: ollama
+        model: qwen3.5:9b
+`)
+		r := newTestRunner(t)
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "mixed",
+			"--mode", "car", "--repo", dir, "--target", authFile,
+			"--access", "read-only", "--keep-stage",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected ErrValidation (exit 2), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS == "" {
+			t.Fatalf("expected workspace to have been staged before post-estimate validation")
+		}
+		if _, statErr := os.Stat(observedWS); !os.IsNotExist(statErr) {
+			t.Cleanup(func() {
+				_ = makeWritableTree(observedWS)
+				_ = os.RemoveAll(observedWS)
+			})
+			t.Fatalf("expected post-estimate failure to close workspace %q even with --keep-stage, stat err=%v", observedWS, statErr)
+		}
+	})
+}
+
+func TestReviewStage23DefaultConcurrencyAndConfigControls(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nContent.\n")
+	threeCharters := "intent-requirements,ruleset-compliance,hostile-generalist"
+	stage2Schema := review.Stage2Schema()
+
+	measureStage2Concurrency := func(t *testing.T, cfgYAML string, extraArgs ...string) int {
+		t.Helper()
+		cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "cfg.yaml"), cfgYAML)
+		r := newTestRunner(t)
+		baseMock := defaultReviewMockConfig(func() []string {
+			return []string{"intent-requirements", "ruleset-compliance", "hostile-generalist"}
+		})
+
+		var inFlight, maxInFlight int32
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			inner := provider.NewMockProvider(provider.MockConfig{
+				Model:                 cfg.Model,
+				SupportsReadOnlyTools: cfg.Provider == "claude" || cfg.Provider == "gemini",
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					if bytes.Equal(req.JSONSchema, stage2Schema) {
+						cur := atomicAddInt32(&inFlight, 1)
+						atomicMaxInt32(&maxInFlight, cur)
+						time.Sleep(40 * time.Millisecond)
+						atomicAddInt32(&inFlight, -1)
+					}
+					return baseMock.ResponseFunc(ctx, req)
+				},
+			})
+			return &namedMockProvider{name: cfg.Provider, inner: inner}, nil
+		}
+
+		args := []string{
+			"review", "--config", cfgPath, "--profile", "testprof",
+			"--mode", "bar", "--target", specFile, "--charters", threeCharters,
+		}
+		args = append(args, extraArgs...)
+		var stdout, stderr bytes.Buffer
+		if err := r.Run(context.Background(), args, &stdout, &stderr); err != nil {
+			t.Fatalf("review failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		return int(maxInFlight)
+	}
+
+	t.Run("Stage 2/3 ollama role defaults MaxConcurrency to 1", func(t *testing.T) {
+		got := measureStage2Concurrency(t, `profiles:
+  testprof:
+    provider: claude
+    roles:
+      hostile-generalist:
+        provider: ollama
+        model: qwen3.5:9b
+`)
+		if got != 1 {
+			t.Fatalf("maxInFlight = %d, want 1 when Stage 2/3 has ollama", got)
+		}
+	})
+
+	t.Run("Stage 2/3 claude/gemini defaults MaxConcurrency to 3 even if adjudicator is ollama", func(t *testing.T) {
+		got := measureStage2Concurrency(t, `profiles:
+  testprof:
+    provider: claude
+    roles:
+      hostile-generalist:
+        provider: gemini
+      adjudicator:
+        provider: ollama
+        model: qwen3.5:9b
+`)
+		if got < 2 || got > 3 {
+			t.Fatalf("maxInFlight = %d, want 2..3 (default 3) when only adjudicator is ollama", got)
+		}
+	})
+
+	t.Run("--max-concurrency 2 overrides default", func(t *testing.T) {
+		got := measureStage2Concurrency(t, `profiles:
+  testprof:
+    provider: claude
+`, "--max-concurrency", "2")
+		if got != 2 {
+			t.Fatalf("maxInFlight = %d, want 2 with --max-concurrency 2", got)
+		}
+	})
+
+	t.Run("max_repair_retries: 0 from config disables repair in runReview", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "no-repair.yaml"), `max_repair_retries: 0
+profiles:
+  ci:
+    provider: mock
+`)
+		r := newTestRunner(t)
+		baseMock := defaultReviewMockConfig(func() []string { return []string{"intent-requirements"} })
+		stage4Schema := review.Stage4Schema()
+		stage4Calls := 0
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					if bytes.Equal(req.JSONSchema, stage4Schema) {
+						stage4Calls++
+						return `{"invalid":"stage4"}`, nil
+					}
+					return baseMock.ResponseFunc(ctx, req)
+				},
+			}), nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "ci",
+			"--mode", "bar", "--target", specFile, "--charters", "intent-requirements",
+		}, &stdout, &stderr)
+		if err == nil {
+			t.Fatalf("expected stage 4 validation error, got nil")
+		}
+		if stage4Calls != 1 {
+			t.Fatalf("expected 1 Stage 4 call with max_repair_retries: 0, got %d", stage4Calls)
+		}
+		if strings.Contains(stderr.String(), "repair_retry") {
+			t.Errorf("expected zero repair_retry logs when max_repair_retries=0, got:\n%s", stderr.String())
+		}
+	})
+}
+
+func TestReviewReliabilityFlagsAndBareProviderCLI(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nContent.\n")
+
+	t.Run("--max-retries 0 overrides config.yaml retry.max_retries: 3", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "retry3.yaml"), `retry:
+  max_retries: 3
+  initial_backoff: 1ms
+  max_backoff: 5ms
+`)
+		r := newTestRunner(t)
+		calls := 0
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					calls++
+					return "", provider.ErrRateLimited
+				},
+			}), nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--config", cfgPath, "--profile", "ci",
+			"--mode", "bar", "--target", specFile, "--charters", "intent-requirements",
+			"--max-retries", "0",
+		}, &stdout, &stderr)
+		if !errors.Is(err, provider.ErrRateLimited) {
+			t.Fatalf("expected ErrRateLimited, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected exactly 1 provider call with --max-retries 0, got %d", calls)
+		}
+	})
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "--max-retries -1",
+			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--max-retries", "-1"},
+		},
+		{
+			name: "--max-concurrency 0",
+			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--max-concurrency", "0"},
+		},
+		{
+			name: "bare --provider cli",
+			args: []string{"review", "--provider", "cli", "--mode", "bar", "--target", specFile},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRunner(t)
+			var observedWS string
+			r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+			var stdout, stderr bytes.Buffer
+			err := r.Run(context.Background(), tc.args, &stdout, &stderr)
+			if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+				t.Fatalf("expected ErrValidation (exit 2), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+			}
+			if observedWS != "" {
+				t.Fatalf("expected zero workspace staged, got %q", observedWS)
+			}
+		})
+	}
 }

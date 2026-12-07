@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
@@ -18,17 +19,19 @@ type ProviderType string
 
 const (
 	ProviderClaude ProviderType = "claude"
+	ProviderGemini ProviderType = "gemini"
 	ProviderOllama ProviderType = "ollama"
+	ProviderCLI    ProviderType = "cli"
 	ProviderMock   ProviderType = "mock"
 )
 
 // Validate checks that ProviderType is a known supported provider.
 func (p ProviderType) Validate() error {
 	switch p {
-	case ProviderClaude, ProviderOllama, ProviderMock:
+	case ProviderClaude, ProviderGemini, ProviderOllama, ProviderCLI, ProviderMock:
 		return nil
 	default:
-		return fmt.Errorf("%w: invalid provider %q (must be one of: claude, ollama, mock)", secerr.ErrValidation, p)
+		return fmt.Errorf("%w: invalid provider %q (must be one of: claude, gemini, ollama, cli, mock)", secerr.ErrValidation, p)
 	}
 }
 
@@ -59,19 +62,67 @@ type ClaudeOptions struct {
 	Effort Effort `yaml:"effort,omitempty"`
 }
 
+// GeminiOptions holds provider-specific settings for the gemini CLI adapter.
+type GeminiOptions struct {
+	Binary string `yaml:"binary,omitempty"`
+}
+
 // OllamaOptions holds provider-specific settings for the ollama HTTP adapter.
 type OllamaOptions struct {
 	Host string `yaml:"host,omitempty"`
 }
 
+// CustomCLIOptions holds declarative settings for the trusted-only generic cli adapter.
+type CustomCLIOptions struct {
+	Binary                string   `yaml:"binary,omitempty"`
+	Args                  []string `yaml:"args,omitempty"`
+	ModelFlag             string   `yaml:"model_flag,omitempty"`
+	OutputFormat          string   `yaml:"output_format,omitempty"`
+	EnvelopeField         string   `yaml:"envelope_field,omitempty"`
+	SupportsReadOnlyTools bool     `yaml:"supports_read_only_tools,omitempty"`
+	EnvAllowlist          []string `yaml:"env_allowlist,omitempty"`
+}
+
+func cloneCustomCLIOptions(in CustomCLIOptions) CustomCLIOptions {
+	out := in
+	if in.Args != nil {
+		out.Args = slices.Clone(in.Args)
+	}
+	if in.EnvAllowlist != nil {
+		out.EnvAllowlist = slices.Clone(in.EnvAllowlist)
+	}
+	return out
+}
+
+// RetryConfig holds retry/backoff settings for transient provider errors.
+type RetryConfig struct {
+	MaxRetries     int           `yaml:"max_retries,omitempty"`
+	InitialBackoff time.Duration `yaml:"initial_backoff,omitempty"`
+	MaxBackoff     time.Duration `yaml:"max_backoff,omitempty"`
+}
+
+// DefaultRetryConfig returns the built-in transient retry/backoff defaults.
+func DefaultRetryConfig() RetryConfig {
+	return RetryConfig{
+		MaxRetries:     defaultRetryMaxRetries,
+		InitialBackoff: defaultRetryInitialBackoff,
+		MaxBackoff:     defaultRetryMaxBackoff,
+	}
+}
+
 // RoleOverride defines an optional per-charter/role provider override.
-// Parsed and validated in M1; activated by mixed profiles in M4.
 type RoleOverride struct {
-	Provider ProviderType  `yaml:"provider,omitempty"`
-	Model    string        `yaml:"model,omitempty"`
-	Timeout  time.Duration `yaml:"timeout,omitempty"`
-	Claude   ClaudeOptions `yaml:"claude,omitempty"`
-	Ollama   OllamaOptions `yaml:"ollama,omitempty"`
+	Provider ProviderType     `yaml:"provider,omitempty"`
+	Model    string           `yaml:"model,omitempty"`
+	Timeout  time.Duration    `yaml:"timeout,omitempty"`
+	Claude   ClaudeOptions    `yaml:"claude,omitempty"`
+	Gemini   GeminiOptions    `yaml:"gemini,omitempty"`
+	Ollama   OllamaOptions    `yaml:"ollama,omitempty"`
+	CLI      CustomCLIOptions `yaml:"cli,omitempty"`
+
+	// cliSupportsReadOnlyToolsSet tracks whether SupportsReadOnlyTools was explicitly
+	// set in YAML so explicit false overrides parent true while unset inherits parent.
+	cliSupportsReadOnlyToolsSet bool `yaml:"-"`
 }
 
 // Profile defines a named provider configuration.
@@ -80,7 +131,9 @@ type Profile struct {
 	Model    string                  `yaml:"model,omitempty"`
 	Timeout  time.Duration           `yaml:"timeout,omitempty"`
 	Claude   ClaudeOptions           `yaml:"claude,omitempty"`
+	Gemini   GeminiOptions           `yaml:"gemini,omitempty"`
 	Ollama   OllamaOptions           `yaml:"ollama,omitempty"`
+	CLI      CustomCLIOptions        `yaml:"cli,omitempty"`
 	Roles    map[string]RoleOverride `yaml:"roles,omitempty"`
 }
 
@@ -109,6 +162,9 @@ type Config struct {
 	DefaultProfile      string             `yaml:"default_profile,omitempty"`
 	DefaultMode         string             `yaml:"default_mode,omitempty"`
 	MaxReviewers        int                `yaml:"max_reviewers,omitempty"`
+	MaxConcurrency      int                `yaml:"max_concurrency,omitempty"`
+	MaxRepairRetries    int                `yaml:"max_repair_retries,omitempty"`
+	Retry               RetryConfig        `yaml:"retry,omitempty"`
 	StagingCaps         StagingCaps        `yaml:"staging_caps,omitempty"`
 	Profiles            map[string]Profile `yaml:"profiles,omitempty"`
 	Rules               []string           `yaml:"rules,omitempty"`
@@ -117,22 +173,33 @@ type Config struct {
 }
 
 const (
-	defaultProfileTimeout = 3 * time.Minute
-	defaultOllamaHost     = "http://localhost:11434"
-	defaultOllamaModel    = "qwen3.5:9b"
-	defaultMaxReviewers   = 6
+	defaultProfileTimeout      = 3 * time.Minute
+	defaultOllamaHost          = "http://localhost:11434"
+	defaultOllamaModel         = "qwen3.5:9b"
+	defaultMaxReviewers        = 6
+	defaultMaxRepairRetries    = 1
+	defaultRetryMaxRetries     = 3
+	defaultRetryInitialBackoff = 2 * time.Second
+	defaultRetryMaxBackoff     = 30 * time.Second
 )
 
 // DefaultConfig returns the built-in configuration defaults.
 func DefaultConfig() Config {
 	return Config{
-		DefaultProfile: "daytime",
-		DefaultMode:    "auto",
-		MaxReviewers:   defaultMaxReviewers,
-		StagingCaps:    DefaultStagingCaps(),
+		DefaultProfile:   "daytime",
+		DefaultMode:      "auto",
+		MaxReviewers:     defaultMaxReviewers,
+		MaxConcurrency:   0,
+		MaxRepairRetries: defaultMaxRepairRetries,
+		Retry:            DefaultRetryConfig(),
+		StagingCaps:      DefaultStagingCaps(),
 		Profiles: map[string]Profile{
 			"daytime": {
 				Provider: ProviderClaude,
+				Timeout:  3 * time.Minute,
+			},
+			"gemini": {
+				Provider: ProviderGemini,
 				Timeout:  3 * time.Minute,
 			},
 			"overnight": {
@@ -175,8 +242,103 @@ func (c *Config) ResolveProfile(name string) (Profile, error) {
 	if !ok {
 		return Profile{}, fmt.Errorf("%w: unknown profile %q", secerr.ErrValidation, target)
 	}
+	p.CLI = cloneCustomCLIOptions(p.CLI)
 	if len(p.Roles) > 0 {
-		p.Roles = maps.Clone(p.Roles)
+		roles := maps.Clone(p.Roles)
+		for rName, role := range roles {
+			role.CLI = cloneCustomCLIOptions(role.CLI)
+			roles[rName] = role
+		}
+		p.Roles = roles
 	}
 	return p, nil
+}
+
+// ResolveRole resolves the effective Profile for a given role (charter ID or "adjudicator").
+// When the role is absent, returns a copy of p with Roles cleared.
+// When the role keeps the parent's provider (empty or identical), unset fields inherit from p.
+// When the role switches to a different provider, parent Model and provider-specific options
+// do NOT inherit (only Timeout inherits when unset on the role).
+func (p Profile) ResolveRole(role string) Profile {
+	ov, ok := p.Roles[role]
+	if !ok {
+		return Profile{
+			Provider: p.Provider,
+			Model:    p.Model,
+			Timeout:  p.Timeout,
+			Claude:   p.Claude,
+			Gemini:   p.Gemini,
+			Ollama:   p.Ollama,
+			CLI:      cloneCustomCLIOptions(p.CLI),
+		}
+	}
+
+	effProvider := ov.Provider
+	if effProvider == "" {
+		effProvider = p.Provider
+	}
+
+	timeout := p.Timeout
+	if ov.Timeout != 0 {
+		timeout = ov.Timeout
+	}
+
+	if effProvider != p.Provider {
+		return Profile{
+			Provider: effProvider,
+			Model:    ov.Model,
+			Timeout:  timeout,
+			Claude:   ov.Claude,
+			Gemini:   ov.Gemini,
+			Ollama:   ov.Ollama,
+			CLI:      cloneCustomCLIOptions(ov.CLI),
+		}
+	}
+
+	resolved := Profile{
+		Provider: effProvider,
+		Model:    p.Model,
+		Timeout:  timeout,
+		Claude:   p.Claude,
+		Gemini:   p.Gemini,
+		Ollama:   p.Ollama,
+		CLI:      cloneCustomCLIOptions(p.CLI),
+	}
+	if ov.Model != "" {
+		resolved.Model = ov.Model
+	}
+	if ov.Claude.Binary != "" {
+		resolved.Claude.Binary = ov.Claude.Binary
+	}
+	if ov.Claude.Effort != "" {
+		resolved.Claude.Effort = ov.Claude.Effort
+	}
+	if ov.Gemini.Binary != "" {
+		resolved.Gemini.Binary = ov.Gemini.Binary
+	}
+	if ov.Ollama.Host != "" {
+		resolved.Ollama.Host = ov.Ollama.Host
+	}
+	if ov.CLI.Binary != "" {
+		resolved.CLI.Binary = ov.CLI.Binary
+	}
+	if ov.CLI.Args != nil {
+		resolved.CLI.Args = slices.Clone(ov.CLI.Args)
+	}
+	if ov.CLI.ModelFlag != "" {
+		resolved.CLI.ModelFlag = ov.CLI.ModelFlag
+	}
+	if ov.CLI.OutputFormat != "" {
+		resolved.CLI.OutputFormat = ov.CLI.OutputFormat
+	}
+	if ov.CLI.EnvelopeField != "" {
+		resolved.CLI.EnvelopeField = ov.CLI.EnvelopeField
+	}
+	if ov.cliSupportsReadOnlyToolsSet || ov.CLI.SupportsReadOnlyTools {
+		resolved.CLI.SupportsReadOnlyTools = ov.CLI.SupportsReadOnlyTools
+	}
+	if ov.CLI.EnvAllowlist != nil {
+		resolved.CLI.EnvAllowlist = slices.Clone(ov.CLI.EnvAllowlist)
+	}
+	return resolved
 }

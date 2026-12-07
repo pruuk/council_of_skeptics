@@ -1,6 +1,6 @@
 // Package provider defines the pluggable LLM provider abstraction, JSON Schema
-// validation helper, and concrete adapters (claude, ollama, mock) for Council
-// of Skeptics.
+// validation helper, and concrete adapters (claude, gemini, ollama, cli, mock)
+// for Council of Skeptics.
 package provider
 
 import (
@@ -77,6 +77,54 @@ var (
 	ErrTimeout          = errors.New("provider timeout")
 	ErrSchemaValidation = errors.New("schema validation failed")
 )
+
+type nonRetryableError struct {
+	err error
+}
+
+func (e *nonRetryableError) Error() string {
+	return e.err.Error()
+}
+
+func (e *nonRetryableError) Unwrap() error {
+	return e.err
+}
+
+// markNonRetryable wraps a permanent local setup error (such as a missing
+// binary, unrecognized shim, or Ollama HTTP 404 model-not-found) so it still
+// matches errors.Is(err, ErrUnavailable) while failing IsRetryable(err).
+func markNonRetryable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &nonRetryableError{err: err}
+}
+
+// IsRetryable reports whether err represents a transient provider failure that
+// is safe to retry with backoff. Returns true ONLY for ErrRateLimited or
+// retryable ErrUnavailable, and false for permanent local errors, auth,
+// timeout, validation, isolation, schema, trust-boundary, or cancellation errors.
+func IsRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var nr *nonRetryableError
+	if errors.As(err, &nr) {
+		return false
+	}
+	if errors.Is(err, ErrAuth) ||
+		errors.Is(err, ErrTimeout) ||
+		errors.Is(err, ErrSchemaValidation) ||
+		errors.Is(err, secerr.ErrValidation) ||
+		errors.Is(err, secerr.ErrIsolation) ||
+		errors.Is(err, secerr.ErrTrustBoundary) ||
+		errors.Is(err, secerr.ErrInterrupted) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable)
+}
 
 // SchemaValidationError reports a structured-output JSON or schema mismatch
 // while preserving the full raw provider output for repair loops.

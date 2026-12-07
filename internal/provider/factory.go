@@ -14,11 +14,13 @@ type ProviderConfig struct {
 	Timeout      time.Duration
 	ClaudeBinary string
 	ClaudeEffort string
+	GeminiBinary string
 	OllamaHost   string
+	CLI          *CustomCLIConfig
 	Mock         *MockConfig
 }
 
-// New constructs a Provider for cfg.Provider ("claude", "ollama", or "mock").
+// New constructs a Provider for cfg.Provider ("claude", "gemini", "ollama", "cli", or "mock").
 // Returns secerr.ErrValidation for unknown provider names or invalid settings.
 func New(cfg ProviderConfig) (Provider, error) {
 	switch cfg.Provider {
@@ -29,12 +31,30 @@ func New(cfg ProviderConfig) (Provider, error) {
 			Effort:         cfg.ClaudeEffort,
 			DefaultTimeout: cfg.Timeout,
 		})
+	case "gemini":
+		return NewGeminiProvider(GeminiConfig{
+			Binary:         cfg.GeminiBinary,
+			Model:          cfg.Model,
+			DefaultTimeout: cfg.Timeout,
+		})
 	case "ollama":
 		return NewOllamaProvider(OllamaConfig{
 			Host:           cfg.OllamaHost,
 			Model:          cfg.Model,
 			DefaultTimeout: cfg.Timeout,
 		})
+	case "cli":
+		if cfg.CLI == nil {
+			return nil, fmt.Errorf("%w: cli provider requires CLI configuration", secerr.ErrValidation)
+		}
+		cc := *cfg.CLI
+		if cc.Model == "" {
+			cc.Model = cfg.Model
+		}
+		if cc.DefaultTimeout == 0 {
+			cc.DefaultTimeout = cfg.Timeout
+		}
+		return NewCustomCLIProvider(cc)
 	case "mock":
 		mc := MockConfig{
 			Model:          cfg.Model,
@@ -51,6 +71,6 @@ func New(cfg ProviderConfig) (Provider, error) {
 		}
 		return NewMockProvider(mc), nil
 	default:
-		return nil, fmt.Errorf("%w: unknown provider %q (must be one of: claude, ollama, mock)", secerr.ErrValidation, cfg.Provider)
+		return nil, fmt.Errorf("%w: unknown provider %q (must be one of: claude, gemini, ollama, cli, mock)", secerr.ErrValidation, cfg.Provider)
 	}
 }

@@ -1623,3 +1623,881 @@ func TestNormalizeResult_EstimateDeepCloneAndNonNilSlices(t *testing.T) {
 		t.Fatalf("NormalizeResult did not deep-clone EstimateSummary: %+v", out2.Estimate)
 	}
 }
+
+type namedProvider struct {
+	name string
+	provider.Provider
+}
+
+func (n *namedProvider) Name() string { return n.name }
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestRun_Stage4InputGuards(t *testing.T) {
+	wsCAR := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+	wsBAR := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+
+	var calls atomic.Int32
+	toolProv := &namedProvider{
+		name: "claude",
+		Provider: provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: true,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				calls.Add(1)
+				return "", fmt.Errorf("should not be invoked")
+			},
+		}),
+	}
+	inlineProv := &namedProvider{
+		name: "ollama",
+		Provider: provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				calls.Add(1)
+				return "", fmt.Errorf("should not be invoked")
+			},
+		}),
+	}
+
+	tests := []struct {
+		name string
+		req  Request
+	}{
+		{
+			name: "negative RoleProvider timeout",
+			req: Request{
+				Mode:      evidence.ModeBAR,
+				Workspace: wsBAR,
+				Provider:  toolProv,
+				Charters:  charters,
+				RoleProviders: map[string]RoleProvider{
+					"intent-requirements": {Provider: inlineProv, Timeout: -1 * time.Second},
+				},
+			},
+		},
+		{
+			name: "MaxRepairRetries negative",
+			req: Request{
+				Mode:             evidence.ModeBAR,
+				Workspace:        wsBAR,
+				Provider:         toolProv,
+				Charters:         charters,
+				MaxRepairRetries: intPtr(-1),
+			},
+		},
+		{
+			name: "MaxRepairRetries above max 3",
+			req: Request{
+				Mode:             evidence.ModeBAR,
+				Workspace:        wsBAR,
+				Provider:         toolProv,
+				Charters:         charters,
+				MaxRepairRetries: intPtr(4),
+			},
+		},
+		{
+			name: "AccessReadOnly fails when only adjudicator lacks read-only tools",
+			req: Request{
+				Mode:         evidence.ModeCAR,
+				AccessPolicy: AccessReadOnly,
+				Workspace:    wsCAR,
+				Provider:     toolProv,
+				Charters:     charters,
+				RoleProviders: map[string]RoleProvider{
+					"adjudicator": {Provider: inlineProv, Model: "qwen2.5"},
+				},
+			},
+		},
+		{
+			name: "AccessReadOnly fails when only one active charter lacks read-only tools",
+			req: Request{
+				Mode:         evidence.ModeCAR,
+				AccessPolicy: AccessReadOnly,
+				Workspace:    wsCAR,
+				Provider:     toolProv,
+				Charters:     charters,
+				RoleProviders: map[string]RoleProvider{
+					"ruleset-compliance": {Provider: inlineProv, Model: "qwen2.5"},
+				},
+			},
+		},
+		{
+			name: "ValidateCharterPromptBudget remains unconditional across non-claude RoleProviders",
+			req: Request{
+				Mode:      evidence.ModeCAR,
+				Workspace: wsCAR,
+				Provider:  inlineProv,
+				Charters: []charter.Charter{
+					{
+						ID:          "oversized-ollama-charter",
+						Name:        "Oversized Ollama Charter",
+						Group:       charter.GroupSpecialist,
+						Targets:     charter.TargetBoth,
+						Source:      charter.SourceRepo,
+						Mission:     strings.Repeat("M", provider.MaxClaudeFlagBytes),
+						KeyQuestion: "Does budget remain unconditional?",
+						Checklist:   []string{"Check budget"},
+						Exclusions:  []string{"None"},
+					},
+				},
+				RoleProviders: map[string]RoleProvider{
+					"oversized-ollama-charter": {Provider: inlineProv, Model: "qwen2.5"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			_, err := Run(context.Background(), tc.req)
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("expected secerr.ErrValidation, got %v", err)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("expected 0 provider invocations on validation guard, got %d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestRun_RoleProvidersRouting_Stages2_3_4_AndMixedMetadata(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	t.Run("distinct providers per charter and adjudicator across stages 2, 3, 4 plus fallback", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements", "ruleset-compliance", "architecture-anti-sprawl")
+
+		var mu sync.Mutex
+		callsByRole := map[string][]string{}
+		observedModels := map[string]string{}
+		observedTimeouts := map[string]time.Duration{}
+
+		record := func(provName, stage string, req provider.InvokeRequest) {
+			mu.Lock()
+			defer mu.Unlock()
+			callsByRole[provName] = append(callsByRole[provName], stage)
+			observedModels[provName] = req.Model
+			observedTimeouts[provName] = req.Timeout
+		}
+
+		// Default provider ("claude") serves intent-requirements (absent from RoleProviders)
+		// and architecture-anti-sprawl (present with nil Provider -> fallback).
+		claudeProv := &namedProvider{
+			name: "claude",
+			Provider: provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					switch {
+					case bytes.Equal(req.JSONSchema, s2Schema):
+						cid := charterIDFromSystemPrompt(req.SystemPrompt)
+						record("claude", "stage2:"+cid, req)
+						return mustJSONString(t, Stage2Output{
+							NoFindings: false,
+							Findings: []Finding{
+								makeValidFinding("Defect from "+cid, "spec.md:1", SeverityHigh, ConfidenceHigh, "cat"),
+							},
+						}), nil
+					case bytes.Equal(req.JSONSchema, s3Schema):
+						cid := charterIDFromSystemPrompt(req.SystemPrompt)
+						record("claude", "stage3:"+cid, req)
+						return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+					default:
+						return "", fmt.Errorf("claude received unexpected schema")
+					}
+				},
+			}),
+		}
+
+		ollamaProv := &namedProvider{
+			name: "ollama",
+			Provider: provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					switch {
+					case bytes.Equal(req.JSONSchema, s2Schema):
+						cid := charterIDFromSystemPrompt(req.SystemPrompt)
+						record("ollama", "stage2:"+cid, req)
+						return mustJSONString(t, Stage2Output{
+							NoFindings: false,
+							Findings: []Finding{
+								makeValidFinding("Defect from "+cid, "spec.md:2", SeverityMedium, ConfidenceHigh, "cat"),
+							},
+						}), nil
+					case bytes.Equal(req.JSONSchema, s3Schema):
+						cid := charterIDFromSystemPrompt(req.SystemPrompt)
+						record("ollama", "stage3:"+cid, req)
+						return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+					default:
+						return "", fmt.Errorf("ollama received unexpected schema")
+					}
+				},
+			}),
+		}
+
+		geminiProv := &namedProvider{
+			name: "gemini",
+			Provider: provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					if !bytes.Equal(req.JSONSchema, s4Schema) {
+						return "", fmt.Errorf("gemini adjudicator received unexpected schema")
+					}
+					record("gemini", "stage4:adjudicator", req)
+					return mustJSONString(t, Stage4Output{
+						Findings: []AdjudicatedItem{
+							makeAdjudicatedItem("Upheld defects", "spec.md:1", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002", "F-003"}),
+						},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance", "architecture-anti-sprawl"}, nil),
+					}), nil
+				},
+			}),
+		}
+
+		var stderr syncBuffer
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  claudeProv,
+			Model:     "claude-sonnet",
+			Timeout:   2 * time.Minute,
+			Charters:  charters,
+			RoleProviders: map[string]RoleProvider{
+				"ruleset-compliance":       {Provider: ollamaProv, Model: "qwen2.5", Timeout: 5 * time.Minute},
+				"architecture-anti-sprawl": {Provider: nil, Model: "ignored-nil-provider"},
+				"adjudicator":              {Provider: geminiProv, Model: "gemini-2.5-pro", Timeout: 3 * time.Minute},
+			},
+			Stderr: &stderr,
+		})
+		if err != nil {
+			t.Fatalf("Run mixed failed: %v", err)
+		}
+
+		if res.Provider != "mixed (claude, gemini, ollama)" {
+			t.Fatalf("Result.Provider = %q, want %q", res.Provider, "mixed (claude, gemini, ollama)")
+		}
+		if res.Model != "" {
+			t.Fatalf("Result.Model = %q, want empty string on multi-model run", res.Model)
+		}
+
+		if observedModels["claude"] != "claude-sonnet" || observedTimeouts["claude"] != 2*time.Minute {
+			t.Fatalf("claude got model=%q timeout=%v", observedModels["claude"], observedTimeouts["claude"])
+		}
+		if observedModels["ollama"] != "qwen2.5" || observedTimeouts["ollama"] != 5*time.Minute {
+			t.Fatalf("ollama got model=%q timeout=%v", observedModels["ollama"], observedTimeouts["ollama"])
+		}
+		if observedModels["gemini"] != "gemini-2.5-pro" || observedTimeouts["gemini"] != 3*time.Minute {
+			t.Fatalf("gemini got model=%q timeout=%v", observedModels["gemini"], observedTimeouts["gemini"])
+		}
+		// Verify Stage 2 & Stage 3 routed to both claude (2 charters) and ollama (1 charter), and Stage 4 to gemini.
+		if len(callsByRole["claude"]) != 4 {
+			t.Fatalf("expected 4 calls to claude (2 s2 + 2 s3), got %v", callsByRole["claude"])
+		}
+		if len(callsByRole["ollama"]) != 2 {
+			t.Fatalf("expected 2 calls to ollama (1 s2 + 1 s3), got %v", callsByRole["ollama"])
+		}
+		if len(callsByRole["gemini"]) != 1 {
+			t.Fatalf("expected 1 call to gemini (s4), got %v", callsByRole["gemini"])
+		}
+
+		// Verify per-role diagLogger attribution in stderr.
+		diagOut := stderr.String()
+		for _, want := range []string{
+			`charter=intent-requirements provider=claude model="claude-sonnet"`,
+			`charter=ruleset-compliance provider=ollama model="qwen2.5"`,
+			`charter=adjudicator provider=gemini model="gemini-2.5-pro"`,
+		} {
+			if !strings.Contains(diagOut, want) {
+				t.Errorf("expected stderr diagnostics to contain %q, got:\n%s", want, diagOut)
+			}
+		}
+	})
+
+	t.Run("single-provider multi-model clears Result.Model", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+
+		claudeProv := &namedProvider{
+			name: "claude",
+			Provider: provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					switch {
+					case bytes.Equal(req.JSONSchema, s2Schema):
+						return mustJSONString(t, Stage2Output{
+							NoFindings:          true,
+							NoFindingsRationale: "Clean.",
+							Findings:            []Finding{},
+						}), nil
+					case bytes.Equal(req.JSONSchema, s4Schema):
+						return mustJSONString(t, Stage4Output{
+							Findings:      []AdjudicatedItem{},
+							Concerns:      []AdjudicatedItem{},
+							Observations:  []AdjudicatedItem{},
+							Dismissed:     []DismissedItem{},
+							CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance"}, nil),
+						}), nil
+					default:
+						return "", fmt.Errorf("unexpected schema")
+					}
+				},
+			}),
+		}
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  claudeProv,
+			Model:     "claude-sonnet",
+			Charters:  charters,
+			RoleProviders: map[string]RoleProvider{
+				"adjudicator": {Provider: claudeProv, Model: "claude-opus"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run single-provider multi-model failed: %v", err)
+		}
+		if res.Provider != "claude" {
+			t.Fatalf("Result.Provider = %q, want %q", res.Provider, "claude")
+		}
+		if res.Model != "" {
+			t.Fatalf("Result.Model = %q, want empty string for single-provider multi-model run", res.Model)
+		}
+	})
+
+	t.Run("uniform run with empty req.Model preserves runtime-observed resp.Model", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements")
+
+		prov := &namedProvider{
+			name: "claude",
+			Provider: provider.NewMockProvider(provider.MockConfig{
+				Model: "claude-sonnet-4-observed",
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					switch {
+					case bytes.Equal(req.JSONSchema, s2Schema):
+						return mustJSONString(t, Stage2Output{
+							NoFindings:          true,
+							NoFindingsRationale: "Clean.",
+							Findings:            []Finding{},
+						}), nil
+					case bytes.Equal(req.JSONSchema, s4Schema):
+						return mustJSONString(t, Stage4Output{
+							Findings:      []AdjudicatedItem{},
+							Concerns:      []AdjudicatedItem{},
+							Observations:  []AdjudicatedItem{},
+							Dismissed:     []DismissedItem{},
+							CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+						}), nil
+					default:
+						return "", fmt.Errorf("unexpected schema")
+					}
+				},
+			}),
+		}
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Model:     "",
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run uniform empty model failed: %v", err)
+		}
+		if res.Provider != "claude" {
+			t.Fatalf("Result.Provider = %q, want %q", res.Provider, "claude")
+		}
+		if res.Model != "claude-sonnet-4-observed" {
+			t.Fatalf("Result.Model = %q, want %q", res.Model, "claude-sonnet-4-observed")
+		}
+	})
+
+	t.Run("all Stage 2 unrepairable on mixed providers logs aggregate provider summary", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+
+		badClaude := &namedProvider{
+			name: "claude",
+			Provider: provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					return `{"bad":"claude"}`, nil
+				},
+			}),
+		}
+		badOllama := &namedProvider{
+			name: "ollama",
+			Provider: provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					return `{"bad":"ollama"}`, nil
+				},
+			}),
+		}
+
+		var stderr syncBuffer
+		_, err := Run(context.Background(), Request{
+			Mode:             evidence.ModeBAR,
+			Workspace:        ws,
+			Provider:         badClaude,
+			Model:            "sonnet",
+			Charters:         charters,
+			MaxRepairRetries: intPtr(0),
+			RoleProviders: map[string]RoleProvider{
+				"ruleset-compliance": {Provider: badOllama, Model: "qwen2.5"},
+			},
+			Stderr: &stderr,
+		})
+		if err == nil {
+			t.Fatalf("expected all-Stage-2-unrepairable error")
+		}
+		if !strings.Contains(stderr.String(), "provider=mixed (claude, ollama)") {
+			t.Fatalf("expected aggregate provider summary in stderr, got:\n%s", stderr.String())
+		}
+	})
+}
+
+func TestRun_MixedCapabilityCAR_InlinePreCheckAndWarnings(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageCARWorkspace(t, evidence.Caps{
+		MaxInlineBytes: 900,
+	}, map[string]string{
+		"extra1.go": "package main\n// " + strings.Repeat("x", 600) + "\n",
+		"extra2.go": "package main\n// " + strings.Repeat("y", 600) + "\n",
+	})
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+
+	var mu sync.Mutex
+	policies := map[string]provider.ToolPolicy{}
+	var stage4Prompt string
+
+	toolProv := &namedProvider{
+		name: "claude",
+		Provider: provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: true,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					mu.Lock()
+					policies[cid] = req.ToolPolicy
+					mu.Unlock()
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Inspected via tools; clean.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					mu.Lock()
+					policies["adjudicator"] = req.ToolPolicy
+					stage4Prompt = req.UserPrompt
+					mu.Unlock()
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		}),
+	}
+
+	inlineProv := &namedProvider{
+		name: "ollama",
+		Provider: provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				if bytes.Equal(req.JSONSchema, s2Schema) {
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					mu.Lock()
+					policies[cid] = req.ToolPolicy
+					mu.Unlock()
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Inspected inline; clean.",
+						Findings:            []Finding{},
+					}), nil
+				}
+				return "", fmt.Errorf("unexpected schema on inlineProv")
+			},
+		}),
+	}
+
+	var stderr syncBuffer
+	res, err := Run(context.Background(), Request{
+		Mode:         evidence.ModeCAR,
+		AccessPolicy: AccessAuto,
+		Workspace:    ws,
+		Provider:     toolProv,
+		Charters:     charters,
+		RoleProviders: map[string]RoleProvider{
+			"ruleset-compliance": {Provider: inlineProv, Model: "qwen2.5"},
+		},
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run mixed-capability CAR failed: %v", err)
+	}
+
+	if policies["intent-requirements"] != provider.ToolPolicyReadOnly {
+		t.Fatalf("intent-requirements ToolPolicy = %q, want read-only", policies["intent-requirements"])
+	}
+	if policies["ruleset-compliance"] != provider.ToolPolicyNone {
+		t.Fatalf("ruleset-compliance ToolPolicy = %q, want none", policies["ruleset-compliance"])
+	}
+	if policies["adjudicator"] != provider.ToolPolicyReadOnly {
+		t.Fatalf("adjudicator ToolPolicy = %q, want read-only", policies["adjudicator"])
+	}
+
+	foundInlineWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "inline pack truncated") {
+			foundInlineWarn = true
+			break
+		}
+	}
+	if !foundInlineWarn {
+		t.Fatalf("expected upfront InlinePack truncation warning in Result.Warnings, got %v", res.Warnings)
+	}
+	if !strings.Contains(stderr.String(), "inline pack truncated") {
+		t.Fatalf("expected inline truncation warning in stderr, got:\n%s", stderr.String())
+	}
+	if !strings.Contains(stage4Prompt, "inline pack truncated") {
+		t.Fatalf("expected inline truncation warning in Stage 4 prompt")
+	}
+}
+
+func TestRun_MultiAttemptRepairLoop(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	t.Run("MaxRepairRetries=0 skips repair cleanly without repair_retry log or after-repair-retry text", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements")
+
+		var s4Calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				if isRepairPrompt(req.SystemPrompt) {
+					return "", fmt.Errorf("repair must not be invoked when MaxRepairRetries=0")
+				}
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Clean.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					s4Calls.Add(1)
+					return `{"bad":"stage4"}`, nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		var stderr syncBuffer
+		_, err := Run(context.Background(), Request{
+			Mode:             evidence.ModeBAR,
+			Workspace:        ws,
+			Provider:         prov,
+			Charters:         charters,
+			MaxRepairRetries: intPtr(0),
+			Stderr:           &stderr,
+		})
+		if err == nil {
+			t.Fatalf("expected error on invalid Stage 4 output with MaxRepairRetries=0")
+		}
+		if s4Calls.Load() != 1 {
+			t.Fatalf("expected 1 Stage 4 call, got %d", s4Calls.Load())
+		}
+		if strings.Contains(err.Error(), "after repair retry") {
+			t.Fatalf("error must not say 'after repair retry' when MaxRepairRetries=0, got: %v", err)
+		}
+		if strings.Contains(stderr.String(), "repair_retry") {
+			t.Fatalf("stderr must not log repair_retry when MaxRepairRetries=0, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("MaxRepairRetries=2 feeds attempt #1 error and raw output into attempt #2 prompt", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements")
+
+		var s2Calls atomic.Int32
+		var mu sync.Mutex
+		var repairPrompts []string
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					n := s2Calls.Add(1)
+					if isRepairPrompt(req.SystemPrompt) {
+						mu.Lock()
+						repairPrompts = append(repairPrompts, req.UserPrompt)
+						mu.Unlock()
+					}
+					switch n {
+					case 1:
+						// Initial call fails with distinct raw & error.
+						return "", &provider.SchemaValidationError{
+							RawOutput: `{"initial_broken":"marker-attempt-0"}`,
+							Cause:     errors.New("error-from-attempt-0"),
+						}
+					case 2:
+						// Repair #1 fails with DIFFERENT raw & error.
+						return "", &provider.SchemaValidationError{
+							RawOutput: `{"repair1_broken":"marker-attempt-1"}`,
+							Cause:     errors.New("error-from-attempt-1"),
+						}
+					case 3:
+						// Repair #2 succeeds.
+						return mustJSONString(t, Stage2Output{
+							NoFindings:          true,
+							NoFindingsRationale: "Repaired on attempt 2.",
+							Findings:            []Finding{},
+						}), nil
+					default:
+						return "", fmt.Errorf("unexpected call #%d", n)
+					}
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		_, err := Run(context.Background(), Request{
+			Mode:             evidence.ModeBAR,
+			Workspace:        ws,
+			Provider:         prov,
+			Charters:         charters,
+			MaxRepairRetries: intPtr(2),
+		})
+		if err != nil {
+			t.Fatalf("Run with MaxRepairRetries=2 failed: %v", err)
+		}
+		if s2Calls.Load() != 3 {
+			t.Fatalf("expected 3 Stage 2 calls (initial + 2 repairs), got %d", s2Calls.Load())
+		}
+		if len(repairPrompts) != 2 {
+			t.Fatalf("expected 2 repair prompts, got %d", len(repairPrompts))
+		}
+		if !strings.Contains(repairPrompts[0], "error-from-attempt-0") || !strings.Contains(repairPrompts[0], "marker-attempt-0") {
+			t.Fatalf("repair #1 prompt missing attempt 0 error/raw:\n%s", repairPrompts[0])
+		}
+		if !strings.Contains(repairPrompts[1], "error-from-attempt-1") || !strings.Contains(repairPrompts[1], "marker-attempt-1") {
+			t.Fatalf("repair #2 prompt missing attempt 1 error/raw:\n%s", repairPrompts[1])
+		}
+	})
+
+	t.Run("runtime error on repair attempt #2 fails fast immediately", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements")
+
+		var s2Calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				n := s2Calls.Add(1)
+				if n <= 2 {
+					return `{"bad":"still-invalid"}`, nil
+				}
+				return "", fmt.Errorf("%w: transport error on repair #2", provider.ErrTimeout)
+			},
+		})
+
+		_, err := Run(context.Background(), Request{
+			Mode:             evidence.ModeBAR,
+			Workspace:        ws,
+			Provider:         prov,
+			Charters:         charters,
+			MaxRepairRetries: intPtr(2),
+		})
+		if !errors.Is(err, provider.ErrTimeout) {
+			t.Fatalf("expected provider.ErrTimeout, got %v", err)
+		}
+	})
+}
+
+func TestNormalizeResult_EstimateAdjudicatorAndRoleFields(t *testing.T) {
+	// 1. Adjudicator MUST be cloned even when Selected is empty.
+	inEmptySel := Result{
+		Estimate: &EstimateSummary{
+			RecommendedMode: "car",
+			EffectiveMode:   "car",
+			TargetKind:      "code",
+			ScopeTier:       "small",
+			MaxReviewers:    3,
+			Selected:        nil,
+			Adjudicator: &EstimateSelection{
+				CharterID:      "adjudicator",
+				Group:          "adjudicator",
+				Source:         "builtin",
+				Reason:         "stage4 adjudicator",
+				MatchedSignals: nil,
+				Provider:       "claude",
+				Model:          "claude-opus",
+				Access:         "read-only",
+			},
+		},
+	}
+
+	outEmptySel := NormalizeResult(inEmptySel)
+	if outEmptySel.Estimate == nil || outEmptySel.Estimate.Adjudicator == nil {
+		t.Fatalf("expected Adjudicator to be cloned even when Selected is empty")
+	}
+	if outEmptySel.Estimate.Selected == nil || len(outEmptySel.Estimate.Selected) != 0 {
+		t.Fatalf("expected non-nil empty Selected, got %#v", outEmptySel.Estimate.Selected)
+	}
+	adj := outEmptySel.Estimate.Adjudicator
+	if adj.Provider != "claude" || adj.Model != "claude-opus" || adj.Access != "read-only" {
+		t.Fatalf("Adjudicator role fields not copied: %+v", adj)
+	}
+	if adj.MatchedSignals == nil || len(adj.MatchedSignals) != 0 {
+		t.Fatalf("Adjudicator.MatchedSignals must be normalized to non-nil [], got %#v", adj.MatchedSignals)
+	}
+	// Mutating input must not affect cloned output.
+	inEmptySel.Estimate.Adjudicator.Provider = "MUTATED"
+	if outEmptySel.Estimate.Adjudicator.Provider != "claude" {
+		t.Fatalf("Adjudicator was not deep-cloned")
+	}
+
+	// 2. Selected entries copy Provider/Model/Access cleanly.
+	inFull := Result{
+		Estimate: &EstimateSummary{
+			RecommendedMode: "car",
+			EffectiveMode:   "car",
+			TargetKind:      "code",
+			ScopeTier:       "standard",
+			MaxReviewers:    6,
+			Selected: []EstimateSelection{
+				{
+					CharterID:      "security-abuse",
+					Group:          "specialist",
+					Source:         "builtin",
+					Reason:         "matched auth",
+					MatchedSignals: []string{"auth"},
+					Provider:       "ollama",
+					Model:          "qwen2.5",
+					Access:         "inline",
+				},
+			},
+		},
+	}
+	outFull := NormalizeResult(inFull)
+	sel := outFull.Estimate.Selected[0]
+	if sel.Provider != "ollama" || sel.Model != "qwen2.5" || sel.Access != "inline" {
+		t.Fatalf("Selected[0] role fields not copied: %+v", sel)
+	}
+}
+
+func TestRun_ConcurrentRetryProviderWithSharedSyncStderr(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance", "architecture-anti-sprawl")
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	var stderr syncBuffer
+	var s2Attempts sync.Map
+
+	baseProv := &namedProvider{
+		name: "gemini",
+		Provider: provider.NewMockProvider(provider.MockConfig{
+			Model: "gemini-2.5-flash",
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					val, _ := s2Attempts.LoadOrStore(cid, new(atomic.Int32))
+					counter := val.(*atomic.Int32)
+					if counter.Add(1) == 1 {
+						return "", fmt.Errorf("%w: 429 rate limited", provider.ErrRateLimited)
+					}
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Clean after retry.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance", "architecture-anti-sprawl"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		}),
+	}
+
+	retryProv, err := provider.NewRetryProvider(baseProv, provider.RetryConfig{
+		MaxRetries:     2,
+		InitialBackoff: 1 * time.Millisecond,
+		MaxBackoff:     5 * time.Millisecond,
+		OnRetry: func(attempt, maxRetries int, delay time.Duration, err error) {
+			fmt.Fprintf(&stderr, "[skeptics] stage=retry provider=%s attempt=%d/%d delay_ms=%d error=%q\n",
+				baseProv.Name(), attempt, maxRetries, delay.Milliseconds(), err.Error())
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRetryProvider: %v", err)
+	}
+
+	res, err := Run(context.Background(), Request{
+		Mode:           evidence.ModeBAR,
+		Workspace:      ws,
+		Provider:       retryProv,
+		Charters:       charters,
+		MaxConcurrency: 3,
+		Stderr:         &stderr,
+	})
+	if err != nil {
+		t.Fatalf("Run with concurrent RetryProvider failed: %v", err)
+	}
+	if res.Provider != "gemini" || res.Model != "gemini-2.5-flash" {
+		t.Fatalf("unexpected Result provider/model: %q / %q", res.Provider, res.Model)
+	}
+	diagOut := stderr.String()
+	if !strings.Contains(diagOut, "[skeptics] stage=retry provider=gemini") {
+		t.Fatalf("expected retry diagnostic lines in shared stderr, got:\n%s", diagOut)
+	}
+	if !strings.Contains(diagOut, "[skeptics] stage=stage2") {
+		t.Fatalf("expected stage2 diagnostic lines in shared stderr, got:\n%s", diagOut)
+	}
+}

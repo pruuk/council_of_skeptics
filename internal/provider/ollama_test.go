@@ -162,6 +162,9 @@ func TestOllamaProvider_Unreachable(t *testing.T) {
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("expected ErrUnavailable, got: %v", err)
 	}
+	if !IsRetryable(err) {
+		t.Fatalf("expected connection-refused ErrUnavailable to be retryable, got false: %v", err)
+	}
 }
 
 func TestOllamaProvider_ModelNotFound404(t *testing.T) {
@@ -182,8 +185,37 @@ func TestOllamaProvider_ModelNotFound404(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected 404 error")
 	}
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("expected 404 to satisfy errors.Is(err, ErrUnavailable), got: %v", err)
+	}
+	if IsRetryable(err) {
+		t.Fatalf("expected Ollama 404 model-not-found to be non-retryable, got true: %v", err)
+	}
 	if !strings.Contains(err.Error(), "missing:latest") || !strings.Contains(err.Error(), "ollama pull") {
 		t.Fatalf("expected actionable 404 error mentioning model and ollama pull, got: %v", err)
+	}
+}
+
+func TestOllamaProvider_Server503IsRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"server busy"}`))
+	}))
+	defer srv.Close()
+
+	p, err := NewOllamaProvider(OllamaConfig{Host: srv.URL, Model: "qwen3.5:9b"})
+	if err != nil {
+		t.Fatalf("NewOllamaProvider: %v", err)
+	}
+	_, err = p.Invoke(context.Background(), InvokeRequest{
+		UserPrompt: "hi",
+		ToolPolicy: ToolPolicyNone,
+	})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("expected ErrUnavailable for 503, got: %v", err)
+	}
+	if !IsRetryable(err) {
+		t.Fatalf("expected Ollama HTTP 503 to be retryable, got false: %v", err)
 	}
 }
 

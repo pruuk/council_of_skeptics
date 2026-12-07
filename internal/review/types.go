@@ -301,6 +301,9 @@ type EstimateSelection struct {
 	Source         string   `json:"source"`
 	Reason         string   `json:"reason"`
 	MatchedSignals []string `json:"matched_signals"`
+	Provider       string   `json:"provider,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	Access         string   `json:"access,omitempty"`
 }
 
 // EstimateSummary captures the Estimator's routing and panel selection metadata
@@ -313,21 +316,32 @@ type EstimateSummary struct {
 	MaxReviewers    int                 `json:"max_reviewers"`
 	MatchedSignals  []string            `json:"matched_signals"`
 	Selected        []EstimateSelection `json:"selected"`
+	Adjudicator     *EstimateSelection  `json:"adjudicator,omitempty"`
+}
+
+// RoleProvider configures a per-role (charter ID or "adjudicator") provider,
+// model, and timeout override for Stages 2–4 execution.
+type RoleProvider struct {
+	Provider provider.Provider
+	Model    string
+	Timeout  time.Duration
 }
 
 // Request configures an end-to-end Stages 2–4 review execution.
 type Request struct {
-	Mode           evidence.Mode
-	AccessPolicy   AccessPolicy
-	TargetSummary  string
-	Workspace      *evidence.StagedWorkspace
-	Provider       provider.Provider
-	Model          string
-	Timeout        time.Duration
-	Charters       []charter.Charter
-	Estimate       *EstimateSummary
-	MaxConcurrency int // 0 = all selected charters (reserved for M4)
-	Stderr         io.Writer
+	Mode             evidence.Mode
+	AccessPolicy     AccessPolicy
+	TargetSummary    string
+	Workspace        *evidence.StagedWorkspace
+	Provider         provider.Provider
+	Model            string
+	Timeout          time.Duration
+	RoleProviders    map[string]RoleProvider
+	Charters         []charter.Charter
+	Estimate         *EstimateSummary
+	MaxConcurrency   int  // 0 = all selected charters
+	MaxRepairRetries *int // nil defaults to 1; valid range [0, 3]
+	Stderr           io.Writer
 }
 
 // Result is the canonical normalized output of a completed review run.

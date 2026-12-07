@@ -388,6 +388,12 @@ func TestProbeMockBARAndCAR(t *testing.T) {
 		if gotReq.WorkspaceDir == "" {
 			t.Fatalf("expected non-empty WorkspaceDir")
 		}
+		if !strings.Contains(gotReq.SystemPrompt, "Use your file-reading tool") {
+			t.Errorf("expected CAR probe SystemPrompt to contain %q, got %q", "Use your file-reading tool", gotReq.SystemPrompt)
+		}
+		if strings.Contains(gotReq.SystemPrompt, "Use your Read tool") {
+			t.Errorf("CAR probe SystemPrompt must not hardcode %q: %q", "Use your Read tool", gotReq.SystemPrompt)
+		}
 		if _, statErr := os.Stat(observedWS); !os.IsNotExist(statErr) {
 			t.Fatalf("expected workspace %q to be cleaned up", observedWS)
 		}
@@ -458,6 +464,178 @@ func TestInterruptionCleansUpWorkspaceAndMapsExit130(t *testing.T) {
 	if got := secerr.ExitCode(translated); got != 130 {
 		t.Fatalf("expected exit code 130, got %d", got)
 	}
+}
+
+func TestProbeMultiCLIAndRetry(t *testing.T) {
+	t.Run("--provider gemini resolves gemini config and SKEPTICS_GEMINI_BINARY", func(t *testing.T) {
+		r := DefaultRunner()
+		r.LoadOptionsHook = func(opts *config.LoadOptions) {
+			opts.DisableUserConfig = true
+			opts.Getenv = func(k string) string {
+				if k == "SKEPTICS_GEMINI_BINARY" {
+					return "/custom/bin/gemini"
+				}
+				return ""
+			}
+		}
+		var gotCfg provider.ProviderConfig
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			gotCfg = cfg
+			return &namedMockProvider{
+				name: "gemini",
+				inner: provider.NewMockProvider(provider.MockConfig{
+					Response: `{"status":"ok","provider":"gemini"}`,
+				}),
+			}, nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"probe", "--provider", "gemini", "--mode", "bar",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("probe --provider gemini failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if gotCfg.Provider != "gemini" || gotCfg.GeminiBinary != "/custom/bin/gemini" || gotCfg.Timeout == 0 {
+			t.Errorf("unexpected ProviderConfig for gemini: %+v", gotCfg)
+		}
+		if !strings.Contains(stdout.String(), "Provider: gemini") {
+			t.Errorf("expected Provider: gemini in stdout, got:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("--profile custom-cli wires CustomCLIConfig through ProviderFactory", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := writeTestFile(t, filepath.Join(dir, "cli-profile.yaml"), `profiles:
+  codex:
+    provider: cli
+    cli:
+      binary: /opt/bin/codex
+      args: ["exec", "--json"]
+      output_format: raw_json
+`)
+		r := newTestRunner(t)
+		var gotCfg provider.ProviderConfig
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			gotCfg = cfg
+			return &namedMockProvider{
+				name: "cli",
+				inner: provider.NewMockProvider(provider.MockConfig{
+					Response: `{"status":"ok","provider":"cli"}`,
+				}),
+			}, nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"probe", "--config", cfgPath, "--profile", "codex", "--mode", "bar",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("probe --profile codex failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if gotCfg.Provider != "cli" || gotCfg.CLI == nil || gotCfg.CLI.Binary != "/opt/bin/codex" {
+			t.Errorf("unexpected ProviderConfig for cli profile: %+v", gotCfg)
+		}
+	})
+
+	t.Run("--profile mixed probes the default profile provider", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := writeTestFile(t, filepath.Join(dir, "mixed.yaml"), `profiles:
+  mixed:
+    provider: gemini
+    roles:
+      adjudicator:
+        provider: ollama
+        model: qwen3.5:9b
+`)
+		r := newTestRunner(t)
+		var gotCfg provider.ProviderConfig
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			gotCfg = cfg
+			return &namedMockProvider{
+				name: cfg.Provider,
+				inner: provider.NewMockProvider(provider.MockConfig{
+					Response: `{"status":"ok","provider":"gemini"}`,
+				}),
+			}, nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"probe", "--config", cfgPath, "--profile", "mixed", "--mode", "bar",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("probe --profile mixed failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if gotCfg.Provider != "gemini" {
+			t.Errorf("expected probe to use default provider gemini, got %q", gotCfg.Provider)
+		}
+	})
+
+	t.Run("RetryProvider retries transient ErrRateLimited by default and --max-retries 0 disables retries", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := writeTestFile(t, filepath.Join(dir, "retry.yaml"), `retry:
+  max_retries: 2
+  initial_backoff: 1ms
+  max_backoff: 5ms
+`)
+		// Default retries succeed on 2nd attempt.
+		r := newTestRunner(t)
+		attempts := 0
+		r.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					attempts++
+					if attempts == 1 {
+						return "", provider.ErrRateLimited
+					}
+					return `{"status":"ok","provider":"mock"}`, nil
+				},
+			}), nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"probe", "--config", cfgPath, "--profile", "ci", "--mode", "bar",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("expected probe retry to succeed, got: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if attempts != 2 {
+			t.Errorf("attempts = %d, want 2", attempts)
+		}
+		if !strings.Contains(stderr.String(), "[skeptics] stage=retry") {
+			t.Errorf("expected [skeptics] stage=retry on stderr, got:\n%s", stderr.String())
+		}
+
+		// --max-retries 0 fails immediately on 1st attempt.
+		attempts = 0
+		stdout.Reset()
+		stderr.Reset()
+		err = r.Run(context.Background(), []string{
+			"probe", "--config", cfgPath, "--profile", "ci", "--mode", "bar", "--max-retries", "0",
+		}, &stdout, &stderr)
+		if !errors.Is(err, provider.ErrRateLimited) {
+			t.Fatalf("expected ErrRateLimited with --max-retries 0, got %v", err)
+		}
+		if attempts != 1 {
+			t.Errorf("attempts with --max-retries 0 = %d, want 1", attempts)
+		}
+	})
+
+	t.Run("bare --provider cli and --max-retries -1 fail with ErrValidation", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"probe", "--provider", "cli", "--mode", "bar"},
+			{"probe", "--provider", "mock", "--mode", "bar", "--max-retries", "-1"},
+		} {
+			r := newTestRunner(t)
+			var stdout, stderr bytes.Buffer
+			err := r.Run(context.Background(), args, &stdout, &stderr)
+			if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+				t.Fatalf("args %v: expected ErrValidation (exit 2), got err=%v (exit=%d)", args, err, secerr.ExitCode(err))
+			}
+		}
+	})
 }
 
 func makeWritableTree(root string) error {

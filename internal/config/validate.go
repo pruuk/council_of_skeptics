@@ -4,13 +4,19 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
 // modelPattern restricts model names to safe identifier characters and forbids
 // leading '-' to prevent CLI flag injection (e.g. "--bare").
-var modelPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$`)
+var (
+	modelPattern        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$`)
+	roleKeyPattern      = regexp.MustCompile(`^[a-z0-9-]+$`)
+	cliModelFlagPattern = regexp.MustCompile(`^--?[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	envVarNamePattern   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
 
 // ValidateModel verifies that a non-empty model string matches modelPattern.
 func ValidateModel(model string) error {
@@ -37,6 +43,15 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxReviewers <= 0 {
 		return fmt.Errorf("%w: max_reviewers must be > 0 (got %d)", secerr.ErrValidation, c.MaxReviewers)
+	}
+	if c.MaxConcurrency < 0 {
+		return fmt.Errorf("%w: max_concurrency must be > 0 (got %d)", secerr.ErrValidation, c.MaxConcurrency)
+	}
+	if c.MaxRepairRetries < 0 || c.MaxRepairRetries > 3 {
+		return fmt.Errorf("%w: max_repair_retries must be in [0, 3] (got %d)", secerr.ErrValidation, c.MaxRepairRetries)
+	}
+	if err := c.Retry.Validate(); err != nil {
+		return err
 	}
 
 	if err := c.StagingCaps.Validate(); err != nil {
@@ -91,24 +106,61 @@ func (s StagingCaps) Validate() error {
 	return nil
 }
 
-// Validate checks a single named profile and all of its role overrides.
-func (p Profile) Validate(name string) error {
-	if err := p.Provider.Validate(); err != nil {
-		return fmt.Errorf("profiles.%s.provider: %w", name, err)
+// Validate checks that retry limits and backoff durations are valid.
+func (r RetryConfig) Validate() error {
+	if r.MaxRetries < 0 || r.MaxRetries > 10 {
+		return fmt.Errorf("%w: retry.max_retries must be in [0, 10] (got %d)", secerr.ErrValidation, r.MaxRetries)
 	}
-	if p.Timeout <= 0 {
-		return fmt.Errorf("%w: profiles.%s.timeout must be > 0 (got %s)", secerr.ErrValidation, name, p.Timeout)
+	if r.InitialBackoff <= 0 {
+		return fmt.Errorf("%w: retry.initial_backoff must be > 0 (got %s)", secerr.ErrValidation, r.InitialBackoff)
 	}
-	if p.Provider == ProviderOllama && p.Model == "" {
-		return fmt.Errorf("%w: profiles.%s.model is required for ollama provider", secerr.ErrValidation, name)
+	if r.MaxBackoff <= 0 {
+		return fmt.Errorf("%w: retry.max_backoff must be > 0 (got %s)", secerr.ErrValidation, r.MaxBackoff)
 	}
-	if p.Model != "" {
-		if err := ValidateModel(p.Model); err != nil {
-			return fmt.Errorf("profiles.%s.model: %w", name, err)
+	if r.InitialBackoff > r.MaxBackoff {
+		return fmt.Errorf("%w: retry.initial_backoff (%s) must be <= retry.max_backoff (%s)", secerr.ErrValidation, r.InitialBackoff, r.MaxBackoff)
+	}
+	return nil
+}
+
+// Validate checks declarative CustomCLIOptions for a profile or resolved role.
+func (c CustomCLIOptions) Validate(prefix, model string) error {
+	if strings.TrimSpace(c.Binary) == "" {
+		return fmt.Errorf("%w: %s.binary is required for cli provider", secerr.ErrValidation, prefix)
+	}
+	if strings.ContainsAny(c.Binary, "\x00\r\n") {
+		return fmt.Errorf("%w: %s.binary must not contain NUL or newline characters", secerr.ErrValidation, prefix)
+	}
+	if c.ModelFlag != "" && !cliModelFlagPattern.MatchString(c.ModelFlag) {
+		return fmt.Errorf("%w: %s.model_flag %q is invalid (must match %s)", secerr.ErrValidation, prefix, c.ModelFlag, cliModelFlagPattern.String())
+	}
+	if model != "" && c.ModelFlag == "" {
+		return fmt.Errorf("%w: %s.model_flag is required when model %q is set for cli provider", secerr.ErrValidation, prefix, model)
+	}
+	switch c.OutputFormat {
+	case "", "raw_json":
+		if c.EnvelopeField != "" {
+			return fmt.Errorf("%w: %s.envelope_field is only valid when output_format is \"json_envelope\"", secerr.ErrValidation, prefix)
+		}
+	case "json_envelope":
+		if strings.TrimSpace(c.EnvelopeField) == "" {
+			return fmt.Errorf("%w: %s.envelope_field is required when output_format is \"json_envelope\"", secerr.ErrValidation, prefix)
+		}
+	default:
+		return fmt.Errorf("%w: %s.output_format %q is invalid (must be \"raw_json\" or \"json_envelope\")", secerr.ErrValidation, prefix, c.OutputFormat)
+	}
+	for _, envName := range c.EnvAllowlist {
+		if !envVarNamePattern.MatchString(envName) {
+			return fmt.Errorf("%w: %s.env_allowlist contains invalid variable name %q (must match %s)", secerr.ErrValidation, prefix, envName, envVarNamePattern.String())
 		}
 	}
-	if err := p.Claude.Effort.Validate(); err != nil {
-		return fmt.Errorf("profiles.%s.claude.effort: %w", name, err)
+	return nil
+}
+
+// Validate checks a single named profile and all of its role overrides.
+func (p Profile) Validate(name string) error {
+	if err := p.validateSelf("profiles." + name); err != nil {
+		return err
 	}
 
 	if len(p.Roles) > 0 {
@@ -119,35 +171,54 @@ func (p Profile) Validate(name string) error {
 		slices.Sort(roleNames)
 
 		for _, rName := range roleNames {
-			if rName == "" {
-				return fmt.Errorf("%w: profiles.%s.roles contains empty role name", secerr.ErrValidation, name)
+			if !roleKeyPattern.MatchString(rName) {
+				return fmt.Errorf("%w: profiles.%s.roles contains invalid role key %q (must match %s)", secerr.ErrValidation, name, rName, roleKeyPattern.String())
 			}
 			role := p.Roles[rName]
+			rolePrefix := fmt.Sprintf("profiles.%s.roles.%s", name, rName)
 			if role.Provider != "" {
 				if err := role.Provider.Validate(); err != nil {
-					return fmt.Errorf("profiles.%s.roles.%s.provider: %w", name, rName, err)
+					return fmt.Errorf("%s.provider: %w", rolePrefix, err)
 				}
-			}
-			effProvider := role.Provider
-			if effProvider == "" {
-				effProvider = p.Provider
-			}
-			if role.Model != "" {
-				if err := ValidateModel(role.Model); err != nil {
-					return fmt.Errorf("profiles.%s.roles.%s.model: %w", name, rName, err)
-				}
-			}
-			if effProvider == ProviderOllama && role.Model == "" && p.Model == "" {
-				return fmt.Errorf("%w: profiles.%s.roles.%s.model is required when role provider is ollama", secerr.ErrValidation, name, rName)
 			}
 			if role.Timeout < 0 {
-				return fmt.Errorf("%w: profiles.%s.roles.%s.timeout must be >= 0 (got %s)", secerr.ErrValidation, name, rName, role.Timeout)
+				return fmt.Errorf("%w: %s.timeout must be > 0 (got %s)", secerr.ErrValidation, rolePrefix, role.Timeout)
 			}
 			if err := role.Claude.Effort.Validate(); err != nil {
-				return fmt.Errorf("profiles.%s.roles.%s.claude.effort: %w", name, rName, err)
+				return fmt.Errorf("%s.claude.effort: %w", rolePrefix, err)
+			}
+			resolved := p.ResolveRole(rName)
+			if err := resolved.validateSelf(rolePrefix); err != nil {
+				return err
 			}
 		}
 	}
 
+	return nil
+}
+
+func (p Profile) validateSelf(prefix string) error {
+	if err := p.Provider.Validate(); err != nil {
+		return fmt.Errorf("%s.provider: %w", prefix, err)
+	}
+	if p.Timeout <= 0 {
+		return fmt.Errorf("%w: %s.timeout must be > 0 (got %s)", secerr.ErrValidation, prefix, p.Timeout)
+	}
+	if p.Provider == ProviderOllama && p.Model == "" {
+		return fmt.Errorf("%w: %s.model is required for ollama provider", secerr.ErrValidation, prefix)
+	}
+	if p.Model != "" {
+		if err := ValidateModel(p.Model); err != nil {
+			return fmt.Errorf("%s.model: %w", prefix, err)
+		}
+	}
+	if err := p.Claude.Effort.Validate(); err != nil {
+		return fmt.Errorf("%s.claude.effort: %w", prefix, err)
+	}
+	if p.Provider == ProviderCLI {
+		if err := p.CLI.Validate(prefix+".cli", p.Model); err != nil {
+			return err
+		}
+	}
 	return nil
 }

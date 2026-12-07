@@ -470,3 +470,118 @@ checklist:
 		}
 	})
 }
+
+func TestEstimateMixedProfileTextAndJSON(t *testing.T) {
+	dir := t.TempDir()
+	authFile := writeTestFile(t, filepath.Join(dir, "auth.go"), "package auth\n\n// oauth jwt session tls.Config authn authz\nfunc Verify(tok string) bool { return tok != \"\" }\n")
+	cfgPath := writeTestFile(t, filepath.Join(dir, "mixed.yaml"), `profiles:
+  mixed:
+    provider: claude
+    model: claude-sonnet
+    roles:
+      security-abuse:
+        provider: ollama
+        model: qwen3.5:9b
+      adjudicator:
+        provider: gemini
+        model: gemini-2.5-pro
+      concurrency-state:
+        provider: mock
+`)
+
+	t.Run("JSON output computes mixed provider from Selected+Adjudicator only and mixed resolved_access", func(t *testing.T) {
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--config", cfgPath, "--profile", "mixed",
+			"--repo", dir, "--target", authFile, "--json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("estimate mixed --json failed: %v (exit=%d)\nstderr:\n%s", err, secerr.ExitCode(err), stderr.String())
+		}
+
+		var got EstimateJSON
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal estimate JSON: %v\n%s", err, stdout.String())
+		}
+		if got.Mode != "car" {
+			t.Errorf("mode = %q, want car", got.Mode)
+		}
+		if got.Provider != "mixed (claude, gemini, ollama)" {
+			t.Errorf("provider = %q, want %q", got.Provider, "mixed (claude, gemini, ollama)")
+		}
+		if got.ResolvedAccess != "mixed" {
+			t.Errorf("resolved_access = %q, want mixed", got.ResolvedAccess)
+		}
+		if got.Adjudicator == nil {
+			t.Fatalf("expected non-nil adjudicator in EstimateJSON")
+		}
+		if got.Adjudicator.Provider != "gemini" || got.Adjudicator.Model != "gemini-2.5-pro" || got.Adjudicator.Access != "read-only" {
+			t.Errorf("adjudicator = %+v, want gemini/gemini-2.5-pro/read-only", *got.Adjudicator)
+		}
+
+		foundSecurity := false
+		foundClaude := false
+		for _, sel := range got.Selected {
+			if sel.CharterID == "security-abuse" {
+				foundSecurity = true
+				if sel.Provider != "ollama" || sel.Model != "qwen3.5:9b" || sel.Access != "inline" {
+					t.Errorf("security-abuse = %+v, want ollama/qwen3.5:9b/inline", sel)
+				}
+			} else {
+				foundClaude = true
+				if sel.Provider != "claude" || sel.Model != "claude-sonnet" || sel.Access != "read-only" {
+					t.Errorf("%s = %+v, want claude/claude-sonnet/read-only", sel.CharterID, sel)
+				}
+			}
+		}
+		if !foundSecurity || !foundClaude {
+			t.Errorf("expected both security-abuse (ollama) and claude charters selected, got %+v", got.Selected)
+		}
+	})
+
+	t.Run("text output formats mixed provider, mixed access, per-role metadata, and adjudicator", func(t *testing.T) {
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--config", cfgPath, "--profile", "mixed",
+			"--repo", dir, "--target", authFile,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("estimate mixed text failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"Resolved Access: mixed (provider=mixed (claude, gemini, ollama))",
+			"provider=ollama",
+			"model=qwen3.5:9b",
+			"access=inline",
+			"provider=claude",
+			"model=claude-sonnet",
+			"access=read-only",
+			"Adjudicator:",
+			"provider=gemini",
+			"model=gemini-2.5-pro",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("estimate text output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("bare --provider cli rejected upfront with exit 2", func(t *testing.T) {
+		r := newTestRunner(t)
+		var observedWS string
+		r.OnWorkspace = func(wsDir string) { observedWS = wsDir }
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--provider", "cli", "--target", authFile,
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected ErrValidation (exit 2), got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if observedWS != "" {
+			t.Fatalf("expected zero workspace staged, got %q", observedWS)
+		}
+	})
+}

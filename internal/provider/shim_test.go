@@ -92,4 +92,7 @@ powershell -Command "echo pwned"
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("expected ErrUnavailable for unrecognized .cmd shim, got: %v", err)
 	}
+	if IsRetryable(err) {
+		t.Fatalf("expected unrecognized .cmd shim to be non-retryable, got true: %v", err)
+	}
 }

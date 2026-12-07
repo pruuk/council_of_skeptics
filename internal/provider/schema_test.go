@@ -93,3 +93,61 @@ func TestValidateJSON_InvalidSchema(t *testing.T) {
 		t.Fatalf("expected secerr.ErrValidation for invalid schema, got: %v", err)
 	}
 }
+
+func TestExtractJSONPayload(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain_json",
+			in:   `  {"status":"ok","count":2}  `,
+			want: `{"status":"ok","count":2}`,
+		},
+		{
+			name: "plain_json_with_inner_triple_backticks_preserved",
+			in:   "{\"snippet\":\"```go\\nfmt.Println(\\\"hi\\\")\\n```\",\"ok\":true}",
+			want: "{\"snippet\":\"```go\\nfmt.Println(\\\"hi\\\")\\n```\",\"ok\":true}",
+		},
+		{
+			name: "lowercase_json_fence",
+			in:   "```json\n{\"status\":\"ok\"}\n```",
+			want: `{"status":"ok"}`,
+		},
+		{
+			name: "uppercase_JSON_fence",
+			in:   "```JSON\n{\"status\":\"ok\"}\n```",
+			want: `{"status":"ok"}`,
+		},
+		{
+			name: "untagged_fence",
+			in:   "```\n{\"status\":\"ok\"}\n```",
+			want: `{"status":"ok"}`,
+		},
+		{
+			name: "crlf_fence",
+			in:   "```json\r\n{\"status\":\"ok\"}\r\n```\r\n",
+			want: `{"status":"ok"}`,
+		},
+		{
+			name: "prose_around_single_fenced_json",
+			in:   "Here is the structured output:\n\n```json\n{\"status\":\"ok\",\"items\":[1,2]}\n```\n\nLet me know if you need more details.",
+			want: `{"status":"ok","items":[1,2]}`,
+		},
+		{
+			name: "invalid_text_fallback",
+			in:   "  not valid json at all  ",
+			want: "not valid json at all",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := string(ExtractJSONPayload(tc.in))
+			if got != tc.want {
+				t.Fatalf("ExtractJSONPayload(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

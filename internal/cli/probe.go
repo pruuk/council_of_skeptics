@@ -82,6 +82,7 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 		providerName: pf.provider,
 		modelFlag:    pf.model,
 		timeoutFlag:  pf.timeout,
+		maxRetries:   pf.maxRetriesOverride(),
 	})
 	if err != nil {
 		return err
@@ -98,15 +99,21 @@ func (r *Runner) runProbe(ctx context.Context, args []string, stdout, stderr io.
 		provCfg.Mock = defaultProbeMockConfig(mode)
 	}
 
-	prov, err := r.ProviderFactory(provCfg)
+	syncStderr := newSyncWriter(stderr)
+
+	rawProv, err := r.ProviderFactory(provCfg)
+	if err != nil {
+		return err
+	}
+	prov, err := wrapWithRetry(rawProv, loaded.cfg.Retry, syncStderr, "probe")
 	if err != nil {
 		return err
 	}
 
 	if mode == evidence.ModeBAR {
-		return r.runProbeBAR(ctx, prov, provCfg, stdout, stderr)
+		return r.runProbeBAR(ctx, prov, provCfg, stdout, syncStderr)
 	}
-	return r.runProbeCAR(ctx, prov, provCfg, loaded.cfg.StagingCaps.MaxInlineBytes, stdout, stderr)
+	return r.runProbeCAR(ctx, prov, provCfg, loaded.cfg.StagingCaps.MaxInlineBytes, stdout, syncStderr)
 }
 
 func (r *Runner) runProbeBAR(ctx context.Context, prov provider.Provider, provCfg provider.ProviderConfig, stdout, stderr io.Writer) error {
@@ -190,7 +197,7 @@ func (r *Runner) runProbeCAR(ctx context.Context, prov provider.Provider, provCf
 	// Select delivery purely via Capabilities().SupportsReadOnlyTools (never branch on prov.Name()).
 	if prov.Capabilities().SupportsReadOnlyTools {
 		invokeReq = provider.InvokeRequest{
-			SystemPrompt: "You are responding to a read-only workspace probe. Use your Read tool to read targets/01-probe_token.txt and return ONLY valid JSON matching the schema.",
+			SystemPrompt: "You are responding to a read-only workspace probe. Use your file-reading tool to read targets/01-probe_token.txt and return ONLY valid JSON matching the schema.",
 			UserPrompt:   "Read the file targets/01-probe_token.txt in your workspace, extract the exact value after PROBE_TOKEN=, and return JSON {\"status\":\"ok\",\"token\":\"<exact value>\"}.",
 			JSONSchema:   probeCARSchema,
 			ToolPolicy:   provider.ToolPolicyReadOnly,
