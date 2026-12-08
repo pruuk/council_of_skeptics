@@ -23,26 +23,30 @@ const (
 	maxFinishedJobs          = 32
 	finishedJobTTL           = time.Hour
 	maxActiveAsyncJobs       = 16
-	defaultWaitSeconds       = 30
-	maxWaitSeconds           = 60
+	defaultWaitSeconds       = 45
+	maxWaitSeconds           = 120
 	defaultCancelWaitTimeout = 5 * time.Second
+	runningNextAction        = "Poll skeptics_get_review again with wait_seconds=45 (or up to 120 if your host timeout allows)."
 )
 
 type reviewJob struct {
-	id              string
-	status          string // "running" | "canceling" | "completed" | "failed" | "canceled"
-	cancelRequested bool
-	stage           string // "starting" | "stage1" | "stage2" | "stage3" | "stage4"
-	message         string
-	startedAt       time.Time
-	finishedAt      time.Time
-	finishSeq       uint64
-	includeJSON     bool
-	markdown        string
-	jsonReport      string
-	err             error
-	cancel          context.CancelFunc
-	done            chan struct{}
+	id                 string
+	status             string // "running" | "canceling" | "completed" | "failed" | "canceled"
+	cancelRequested    bool
+	stage              string // "starting" | "stage1" | "stage2" | "stage3" | "stage4"
+	message            string
+	completedReviewers int
+	totalReviewers     int
+	timedOutReviewers  int
+	startedAt          time.Time
+	finishedAt         time.Time
+	finishSeq          uint64
+	includeJSON        bool
+	markdown           string
+	jsonReport         string
+	err                error
+	cancel             context.CancelFunc
+	done               chan struct{}
 }
 
 type jobStore struct {
@@ -51,6 +55,7 @@ type jobStore struct {
 	shuttingDown      bool
 	finishSeq         uint64
 	cancelWaitTimeout time.Duration
+	waitUnit          time.Duration
 	renderJSON        func(review.Result) ([]byte, error)
 }
 
@@ -58,6 +63,7 @@ func newJobStore() *jobStore {
 	return &jobStore{
 		jobs:              make(map[string]*reviewJob),
 		cancelWaitTimeout: defaultCancelWaitTimeout,
+		waitUnit:          time.Second,
 		renderJSON:        report.RenderJSON,
 	}
 }
@@ -117,8 +123,8 @@ func (js *jobStore) pruneLocked(now time.Time) {
 	}
 }
 
-func (js *jobStore) updateProgress(job *reviewJob, stage, message string) {
-	if strings.TrimSpace(stage) == "" {
+func (js *jobStore) updateProgress(job *reviewJob, ev review.ProgressEvent) {
+	if strings.TrimSpace(ev.Stage) == "" {
 		return
 	}
 	js.mu.Lock()
@@ -126,8 +132,18 @@ func (js *jobStore) updateProgress(job *reviewJob, stage, message string) {
 	if job.status != "running" {
 		return
 	}
-	job.stage = stage
-	job.message = message
+	if ev.Stage != job.stage {
+		job.stage = ev.Stage
+		job.completedReviewers = 0
+		job.totalReviewers = 0
+		job.timedOutReviewers = 0
+	}
+	job.message = ev.Message
+	if ev.Total > 0 || ev.Completed > 0 || ev.TimedOut > 0 {
+		job.completedReviewers = ev.Completed
+		job.totalReviewers = ev.Total
+		job.timedOutReviewers = ev.TimedOut
+	}
 }
 
 func (js *jobStore) finishJob(job *reviewJob, jobCtx context.Context, markdown, jsonReport string, runErr error) {
@@ -172,11 +188,15 @@ type startReviewResponse struct {
 }
 
 type getReviewStatusResponse struct {
-	JobID     string `json:"job_id"`
-	Status    string `json:"status"`
-	Stage     string `json:"stage"`
-	Message   string `json:"message"`
-	ElapsedMS int64  `json:"elapsed_ms"`
+	JobID              string `json:"job_id"`
+	Status             string `json:"status"`
+	Stage              string `json:"stage"`
+	Message            string `json:"message"`
+	ElapsedMS          int64  `json:"elapsed_ms"`
+	CompletedReviewers int    `json:"completed_reviewers,omitempty"`
+	TotalReviewers     int    `json:"total_reviewers,omitempty"`
+	TimedOutReviewers  int    `json:"timed_out_reviewers,omitempty"`
+	NextAction         string `json:"next_action,omitempty"`
 }
 
 type cancelReviewResponse struct {
@@ -203,8 +223,8 @@ func (s *Server) executeAsyncReviewSafe(jobCtx context.Context, prep preparedRev
 	}()
 
 	req := prep.req
-	req.OnProgress = func(stage, message string) {
-		s.jobs.updateProgress(job, stage, message)
+	req.OnProgress = func(ev review.ProgressEvent) {
+		s.jobs.updateProgress(job, ev)
 	}
 
 	out, err := s.backend.Review(jobCtx, req, s.stderr)
@@ -323,6 +343,10 @@ func (s *Server) handleGetReview(ctx context.Context, _ *mcp.CallToolRequest, in
 	job, ok := s.jobs.jobs[in.JobID]
 	var status string
 	var doneCh chan struct{}
+	waitUnit := s.jobs.waitUnit
+	if waitUnit <= 0 {
+		waitUnit = time.Second
+	}
 	if ok {
 		status = job.status
 		doneCh = job.done
@@ -334,7 +358,7 @@ func (s *Server) handleGetReview(ctx context.Context, _ *mcp.CallToolRequest, in
 	}
 
 	if !isTerminalStatus(status) && waitSec > 0 {
-		timer := time.NewTimer(time.Duration(waitSec) * time.Second)
+		timer := time.NewTimer(time.Duration(waitSec) * waitUnit)
 		defer timer.Stop()
 		select {
 		case <-doneCh:
@@ -348,6 +372,9 @@ func (s *Server) handleGetReview(ctx context.Context, _ *mcp.CallToolRequest, in
 	status = job.status
 	stage := job.stage
 	message := job.message
+	completedReviewers := job.completedReviewers
+	totalReviewers := job.totalReviewers
+	timedOutReviewers := job.timedOutReviewers
 	startedAt := job.startedAt
 	includeJSON := job.includeJSON
 	md := job.markdown
@@ -357,12 +384,20 @@ func (s *Server) handleGetReview(ctx context.Context, _ *mcp.CallToolRequest, in
 
 	switch status {
 	case "running", "canceling":
+		nextAction := ""
+		if status == "running" {
+			nextAction = runningNextAction
+		}
 		return marshalJSONToolResult(getReviewStatusResponse{
-			JobID:     in.JobID,
-			Status:    status,
-			Stage:     stage,
-			Message:   message,
-			ElapsedMS: time.Since(startedAt).Milliseconds(),
+			JobID:              in.JobID,
+			Status:             status,
+			Stage:              stage,
+			Message:            message,
+			ElapsedMS:          time.Since(startedAt).Milliseconds(),
+			CompletedReviewers: completedReviewers,
+			TotalReviewers:     totalReviewers,
+			TimedOutReviewers:  timedOutReviewers,
+			NextAction:         nextAction,
 		})
 	case "completed":
 		return &mcp.CallToolResult{

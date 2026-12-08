@@ -56,9 +56,9 @@ func TestAsyncReviewLifecycleAndIncludeJSON(t *testing.T) {
 	fb := &fakeBackend{
 		reviewFn: func(ctx context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
 			if req.OnProgress != nil {
-				req.OnProgress("stage1", "Staged evidence")
-				req.OnProgress("stage2", "Running reviewers")
-				req.OnProgress("", "ignored empty stage")
+				req.OnProgress(review.ProgressEvent{Stage: "stage1", Message: "Staged evidence"})
+				req.OnProgress(review.ProgressEvent{Stage: "stage2", Message: "Running reviewers"})
+				req.OnProgress(review.ProgressEvent{Stage: "", Message: "ignored empty stage"})
 			}
 			close(stage2Reached)
 			select {
@@ -67,7 +67,7 @@ func TestAsyncReviewLifecycleAndIncludeJSON(t *testing.T) {
 				return service.ReviewOutput{}, ctx.Err()
 			}
 			if req.OnProgress != nil {
-				req.OnProgress("stage4", "Adjudicating")
+				req.OnProgress(review.ProgressEvent{Stage: "stage4", Message: "Adjudicating"})
 			}
 			return service.ReviewOutput{
 				Result: review.Result{
@@ -828,7 +828,7 @@ func TestAsyncValidationGuards(t *testing.T) {
 		{"get_ws_id", "skeptics_get_review", map[string]any{"job_id": "   "}},
 		{"get_unknown_id", "skeptics_get_review", map[string]any{"job_id": "rev_does_not_exist"}},
 		{"get_wait_neg", "skeptics_get_review", map[string]any{"job_id": "rev_x", "wait_seconds": -1}},
-		{"get_wait_61", "skeptics_get_review", map[string]any{"job_id": "rev_x", "wait_seconds": 61}},
+		{"get_wait_121", "skeptics_get_review", map[string]any{"job_id": "rev_x", "wait_seconds": 121}},
 		{"cancel_empty_id", "skeptics_cancel_review", map[string]any{"job_id": ""}},
 		{"cancel_ws_id", "skeptics_cancel_review", map[string]any{"job_id": " \t "}},
 		{"cancel_unknown_id", "skeptics_cancel_review", map[string]any{"job_id": "rev_missing"}},
@@ -847,6 +847,21 @@ func TestAsyncValidationGuards(t *testing.T) {
 			}
 		})
 	}
+
+	// wait_seconds: 120 is accepted at the upper bound.
+	t.Run("get_wait_120_accepted", func(t *testing.T) {
+		job := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": job.JobID, "wait_seconds": 120},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("expected wait_seconds=120 to succeed, got err=%v res=%+v", err, res)
+		}
+		if !strings.Contains(firstText(t, res), "# Skeptics' Council Review Report") {
+			t.Fatalf("expected Markdown report, got: %s", firstText(t, res))
+		}
+	})
 
 	// Direct NewServer without Server.Run works cleanly without nil-baseCtx panic.
 	t.Run("direct_new_server_without_run", func(t *testing.T) {
@@ -1035,4 +1050,334 @@ func TestSaveReviewReport(t *testing.T) {
 			t.Fatalf("unexpected on-disk content: %s", string(diskContent))
 		}
 	})
+
+	t.Run("multi_target_files", func(t *testing.T) {
+		dir := t.TempDir()
+		f1 := filepath.Join(dir, "my-plan.md")
+		f2 := filepath.Join(dir, "my-spec.md")
+		if err := os.WriteFile(f1, []byte("# Plan\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f2, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := saveReviewReportAt("", []string{f1, f2}, "# Multi Report\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt multi files failed: %v", err)
+		}
+		want := filepath.Join(dir, reviewReportsSubdir, "my-plan-plus-1-"+expectedTS+".md")
+		if p != want {
+			t.Fatalf("got %q, want %q", p, want)
+		}
+	})
+
+	t.Run("multi_target_dir_first", func(t *testing.T) {
+		parent := t.TempDir()
+		targetDir := filepath.Join(parent, "mcpserver")
+		if err := os.Mkdir(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f2 := filepath.Join(parent, "extra1.md")
+		f3 := filepath.Join(parent, "extra2.md")
+		p, err := saveReviewReportAt("", []string{targetDir, f2, f3}, "# Multi Dir Report\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt multi dir failed: %v", err)
+		}
+		want := filepath.Join(targetDir, reviewReportsSubdir, "mcpserver-plus-2-"+expectedTS+".md")
+		if p != want {
+			t.Fatalf("got %q, want %q", p, want)
+		}
+	})
+
+	t.Run("multi_target_long_stem_truncation_no_double_dash", func(t *testing.T) {
+		dir := t.TempDir()
+		// 72 'a' + '-' + 17 'b' = 90 chars before .md.
+		// With suffix "-plus-1" (len 7), maxFirst = 80 - 7 = 73, which lands right on '-'.
+		longName := strings.Repeat("a", 72) + "-" + strings.Repeat("b", 17) + ".md"
+		f1 := filepath.Join(dir, longName)
+		f2 := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(f1, []byte("# Long\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f2, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := saveReviewReportAt("", []string{f1, f2}, "# Long Multi Report\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt long multi failed: %v", err)
+		}
+		base := filepath.Base(p)
+		if strings.Contains(base, "--plus-1") {
+			t.Fatalf("truncated stem left trailing dash before suffix: %q", base)
+		}
+		wantBase := strings.Repeat("a", 72) + "-plus-1-" + expectedTS + ".md"
+		if base != wantBase {
+			t.Fatalf("got %q, want %q", base, wantBase)
+		}
+		stem := strings.TrimSuffix(base, "-"+expectedTS+".md")
+		if len(stem) > maxReportStemLen {
+			t.Fatalf("stem length %d exceeds maxReportStemLen %d: %q", len(stem), maxReportStemLen, stem)
+		}
+	})
+
+	t.Run("multi_target_empty_sanitizing_stem", func(t *testing.T) {
+		dir := t.TempDir()
+		f1 := filepath.Join(dir, "!!!.md")
+		f2 := filepath.Join(dir, "spec.md")
+		p, err := saveReviewReportAt("", []string{f1, f2}, "# Empty Stem Multi\n", fixedTime)
+		if err != nil {
+			t.Fatalf("saveReviewReportAt empty-sanitizing multi failed: %v", err)
+		}
+		want := filepath.Join(dir, reviewReportsSubdir, "review-plus-1-"+expectedTS+".md")
+		if p != want {
+			t.Fatalf("got %q, want %q", p, want)
+		}
+	})
+}
+
+func TestAsyncGetReviewStructuredProgressAndNextAction(t *testing.T) {
+	stage2Updated := make(chan struct{})
+	proceedToStage3 := make(chan struct{})
+	stage3Transitioned := make(chan struct{})
+	proceedToStage3Progress := make(chan struct{})
+	stage3Updated := make(chan struct{})
+	release := make(chan struct{})
+
+	fb := &fakeBackend{
+		reviewFn: func(ctx context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			req.OnProgress(review.ProgressEvent{Stage: "stage2", Message: "Stage 2 started"})
+			req.OnProgress(review.ProgressEvent{
+				Stage:     "stage2",
+				Message:   "Stage 2: 2/3 reviewers done (1 timed out)",
+				Completed: 2,
+				Total:     3,
+				TimedOut:  1,
+			})
+			close(stage2Updated)
+
+			select {
+			case <-proceedToStage3:
+			case <-ctx.Done():
+				return service.ReviewOutput{}, ctx.Err()
+			}
+
+			// Transitioning to stage3 must reset per-stage reviewer counters.
+			req.OnProgress(review.ProgressEvent{Stage: "stage3", Message: "Stage 3 started"})
+			close(stage3Transitioned)
+
+			select {
+			case <-proceedToStage3Progress:
+			case <-ctx.Done():
+				return service.ReviewOutput{}, ctx.Err()
+			}
+
+			req.OnProgress(review.ProgressEvent{
+				Stage:     "stage3",
+				Message:   "Stage 3: 1/2 challengers done",
+				Completed: 1,
+				Total:     2,
+				TimedOut:  0,
+			})
+			close(stage3Updated)
+
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return service.ReviewOutput{}, ctx.Err()
+			}
+			return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+	started := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+
+	pollOnce := func() (getReviewStatusResponse, string) {
+		t.Helper()
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": started.JobID, "wait_seconds": 0},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_get_review failed: err=%v res=%+v", err, res)
+		}
+		raw := firstText(t, res)
+		var st getReviewStatusResponse
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			t.Fatalf("unmarshal status: %v", err)
+		}
+		return st, raw
+	}
+
+	<-stage2Updated
+	st2, _ := pollOnce()
+	if st2.Status != "running" || st2.Stage != "stage2" {
+		t.Fatalf("unexpected stage2 status: %+v", st2)
+	}
+	if st2.CompletedReviewers != 2 || st2.TotalReviewers != 3 || st2.TimedOutReviewers != 1 {
+		t.Fatalf("stage2 counts = (%d, %d, %d), want (2, 3, 1)", st2.CompletedReviewers, st2.TotalReviewers, st2.TimedOutReviewers)
+	}
+	wantNextAction := "Poll skeptics_get_review again with wait_seconds=45 (or up to 120 if your host timeout allows)."
+	if st2.NextAction != wantNextAction {
+		t.Fatalf("next_action = %q, want %q", st2.NextAction, wantNextAction)
+	}
+
+	close(proceedToStage3)
+	<-stage3Transitioned
+	st3Reset, raw3Reset := pollOnce()
+	if st3Reset.Stage != "stage3" {
+		t.Fatalf("expected stage3, got %+v", st3Reset)
+	}
+	if st3Reset.CompletedReviewers != 0 || st3Reset.TotalReviewers != 0 || st3Reset.TimedOutReviewers != 0 {
+		t.Fatalf("expected counts reset to 0 on stage transition, got (%d, %d, %d)", st3Reset.CompletedReviewers, st3Reset.TotalReviewers, st3Reset.TimedOutReviewers)
+	}
+	if strings.Contains(raw3Reset, "completed_reviewers") || strings.Contains(raw3Reset, "total_reviewers") || strings.Contains(raw3Reset, "timed_out_reviewers") {
+		t.Fatalf("expected zero counts to be omitted via omitempty, got JSON: %s", raw3Reset)
+	}
+
+	close(proceedToStage3Progress)
+	<-stage3Updated
+	st3, raw3 := pollOnce()
+	if st3.CompletedReviewers != 1 || st3.TotalReviewers != 2 || st3.TimedOutReviewers != 0 {
+		t.Fatalf("stage3 counts = (%d, %d, %d), want (1, 2, 0)", st3.CompletedReviewers, st3.TotalReviewers, st3.TimedOutReviewers)
+	}
+	if strings.Contains(raw3, "timed_out_reviewers") {
+		t.Fatalf("expected timed_out_reviewers=0 to be omitted, got JSON: %s", raw3)
+	}
+
+	close(release)
+	finalRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_get_review",
+		Arguments: map[string]any{"job_id": started.JobID, "wait_seconds": 5},
+	})
+	if err != nil || finalRes.IsError {
+		t.Fatalf("final get failed: err=%v res=%+v", err, finalRes)
+	}
+}
+
+func TestABRealLongPollReduction(t *testing.T) {
+	const simulatedTotalUnits = 400 // 400 simulated seconds -> 400ms with waitUnit = 1ms
+	const unit = time.Millisecond
+
+	runScenario := func(t *testing.T, waitSec *int) (polls int) {
+		t.Helper()
+		fb := &fakeBackend{
+			reviewFn: func(ctx context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				start := time.Now()
+				totalDur := time.Duration(simulatedTotalUnits) * unit
+				// Emit 6 ProgressEvents during Stage 2 and 6 during Stage 3 across the 400ms run.
+				req.OnProgress(review.ProgressEvent{Stage: "stage2", Message: "Stage 2 started"})
+				for i := 1; i <= 6; i++ {
+					select {
+					case <-time.After(30 * unit):
+					case <-ctx.Done():
+						return service.ReviewOutput{}, ctx.Err()
+					}
+					req.OnProgress(review.ProgressEvent{
+						Stage:     "stage2",
+						Message:   fmt.Sprintf("Stage 2: %d/6 reviewers done", i),
+						Completed: i,
+						Total:     6,
+					})
+				}
+				req.OnProgress(review.ProgressEvent{Stage: "stage3", Message: "Stage 3 started"})
+				for i := 1; i <= 6; i++ {
+					select {
+					case <-time.After(30 * unit):
+					case <-ctx.Done():
+						return service.ReviewOutput{}, ctx.Err()
+					}
+					req.OnProgress(review.ProgressEvent{
+						Stage:     "stage3",
+						Message:   fmt.Sprintf("Stage 3: %d/6 challengers done", i),
+						Completed: i,
+						Total:     6,
+					})
+				}
+				if rem := totalDur - time.Since(start); rem > 0 {
+					select {
+					case <-time.After(rem):
+					case <-ctx.Done():
+						return service.ReviewOutput{}, ctx.Err()
+					}
+				}
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+			},
+		}
+
+		env := startInMemoryTestServer(t, Config{}, fb)
+		env.srv.jobs.mu.Lock()
+		env.srv.jobs.waitUnit = unit
+		env.srv.jobs.mu.Unlock()
+
+		ctx := context.Background()
+		started := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+
+		for {
+			args := map[string]any{"job_id": started.JobID}
+			if waitSec != nil {
+				args["wait_seconds"] = *waitSec
+			}
+			res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "skeptics_get_review",
+				Arguments: args,
+			})
+			if err != nil || res.IsError {
+				t.Fatalf("skeptics_get_review poll #%d failed: err=%v res=%+v", polls+1, err, res)
+			}
+			polls++
+			txt := firstText(t, res)
+			if strings.Contains(txt, "# Skeptics' Council Review Report") {
+				return polls
+			}
+			var st getReviewStatusResponse
+			if err := json.Unmarshal([]byte(txt), &st); err != nil {
+				t.Fatalf("unmarshal running status on poll #%d: %v", polls, err)
+			}
+			if st.Status != "running" {
+				t.Fatalf("expected running status on poll #%d, got %+v", polls, st)
+			}
+			if st.NextAction == "" {
+				t.Fatalf("expected non-empty next_action on poll #%d", polls)
+			}
+			if polls > 30 {
+				t.Fatalf("exceeded 30 polls without completion")
+			}
+		}
+	}
+
+	w30 := 30
+	w90 := 90
+	w120 := 120
+
+	pollsBaseline30 := runScenario(t, &w30)
+	pollsDefault45 := runScenario(t, nil)
+	pollsLong90 := runScenario(t, &w90)
+	pollsMax120 := runScenario(t, &w120)
+
+	red45 := float64(pollsBaseline30-pollsDefault45) / float64(pollsBaseline30) * 100
+	red90 := float64(pollsBaseline30-pollsLong90) / float64(pollsBaseline30) * 100
+	red120 := float64(pollsBaseline30-pollsMax120) / float64(pollsBaseline30) * 100
+
+	t.Logf("A/B Real Long-Poll RPCs over 400s simulated run (12 ProgressEvents): baseline(30s)=%d, default(45s)=%d (-%.1f%%), long(90s)=%d (-%.1f%%), max(120s)=%d (-%.1f%%)",
+		pollsBaseline30, pollsDefault45, red45, pollsLong90, red90, pollsMax120, red120)
+
+	// Verify progress updates (12 events) did NOT cause premature poll wakeups.
+	if pollsLong90 >= 8 {
+		t.Fatalf("progress events appear to have caused premature poll wakeups: wait_seconds=90 took %d polls (expected <= 6)", pollsLong90)
+	}
+	if pollsMax120 >= 6 {
+		t.Fatalf("progress events appear to have caused premature poll wakeups: wait_seconds=120 took %d polls (expected <= 5)", pollsMax120)
+	}
+
+	if red45 < 30.0 {
+		t.Fatalf("expected >= 30%% poll reduction at default 45s vs baseline 30s, got %.1f%% (%d vs %d)", red45, pollsDefault45, pollsBaseline30)
+	}
+	if red90 < 50.0 {
+		t.Fatalf("expected >= 50%% poll reduction at wait_seconds=90 vs baseline 30s, got %.1f%% (%d vs %d)", red90, pollsLong90, pollsBaseline30)
+	}
+	if red120 < 50.0 {
+		t.Fatalf("expected >= 50%% poll reduction at wait_seconds=120 vs baseline 30s, got %.1f%% (%d vs %d)", red120, pollsMax120, pollsBaseline30)
+	}
 }

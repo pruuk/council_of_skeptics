@@ -996,14 +996,75 @@ func TestRun_RepairMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("runtime timeout during repair fails fast and is never swallowed as FlaggedOutput", func(t *testing.T) {
+	t.Run("timeout during Stage 2 repair degrades to FlaggedOutput preserving RawExcerpt", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+		s4Schema := Stage4Schema()
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				if isRepairPrompt(req.SystemPrompt) {
+					return "", fmt.Errorf("%w: repair timed out", provider.ErrTimeout)
+				}
+				if bytes.Equal(req.JSONSchema, s4Schema) {
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance"}, nil),
+					}), nil
+				}
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "intent-requirements" {
+					return `{"bad":"json"}`, nil
+				}
+				return mustJSONString(t, Stage2Output{
+					NoFindings:          true,
+					NoFindingsRationale: "Clean.",
+					Findings:            []Finding{},
+				}), nil
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			Timeout:   2 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("expected repair timeout to degrade gracefully, got error: %v", err)
+		}
+		if len(res.Flagged) != 1 {
+			t.Fatalf("expected 1 FlaggedOutput, got %+v", res.Flagged)
+		}
+		f := res.Flagged[0]
+		if f.Stage != "stage2" || f.CharterID != "intent-requirements" {
+			t.Fatalf("unexpected flagged metadata: %+v", f)
+		}
+		if !strings.Contains(f.Error, "provider timeout") || !strings.Contains(f.Error, "2m0s") {
+			t.Fatalf("expected timeout details in FlaggedOutput.Error, got %q", f.Error)
+		}
+		if !strings.Contains(f.RawExcerpt, `{"bad":"json"}`) {
+			t.Fatalf("expected repair timeout to preserve RawExcerpt, got %q", f.RawExcerpt)
+		}
+		for _, cc := range res.CoverageAudit.CharterCoverage {
+			if cc.CharterID == "intent-requirements" && cc.Status != CoverageGap {
+				t.Fatalf("expected intent-requirements coverage status gap, got %q", cc.Status)
+			}
+		}
+	})
+
+	t.Run("fatal ErrAuth during repair fails fast and is never swallowed as FlaggedOutput", func(t *testing.T) {
 		ws := stageBARWorkspace(t)
 		charters := testCharters(t, "intent-requirements", "ruleset-compliance")
 
 		prov := provider.NewMockProvider(provider.MockConfig{
 			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
 				if isRepairPrompt(req.SystemPrompt) {
-					return "", fmt.Errorf("%w: repair timed out", provider.ErrTimeout)
+					return "", fmt.Errorf("%w: invalid api key during repair", provider.ErrAuth)
 				}
 				cid := charterIDFromSystemPrompt(req.SystemPrompt)
 				if cid == "intent-requirements" {
@@ -1023,8 +1084,8 @@ func TestRun_RepairMatrix(t *testing.T) {
 			Provider:  prov,
 			Charters:  charters,
 		})
-		if !errors.Is(err, provider.ErrTimeout) {
-			t.Fatalf("expected provider.ErrTimeout from repair failure, got %v", err)
+		if !errors.Is(err, provider.ErrAuth) {
+			t.Fatalf("expected provider.ErrAuth from repair failure, got %v", err)
 		}
 	})
 
@@ -1070,14 +1131,14 @@ func TestRun_FailFastConcurrencyAndSiblingJoin(t *testing.T) {
 			defer activeWorkers.Add(-1)
 			n := launchedCount.Add(1)
 
-			// First launched worker waits briefly for a sibling to enter, then fails with ErrTimeout.
+			// First launched worker waits briefly for a sibling to enter, then fails with fatal ErrAuth.
 			// Siblings block on <-ctx.Done() so we can prove they cancel and join before Run returns.
 			if n == 1 {
 				select {
 				case <-blockerStarted:
 				case <-time.After(2 * time.Second):
 				}
-				return "", fmt.Errorf("%w: simulated provider timeout", provider.ErrTimeout)
+				return "", fmt.Errorf("%w: simulated provider auth failure", provider.ErrAuth)
 			}
 
 			blockerStarted <- struct{}{}
@@ -1102,11 +1163,11 @@ func TestRun_FailFastConcurrencyAndSiblingJoin(t *testing.T) {
 	if rem := activeWorkers.Load(); rem != 0 {
 		t.Fatalf("leaked %d active sibling goroutine(s) after Run() returned", rem)
 	}
-	if !errors.Is(err, provider.ErrTimeout) {
-		t.Fatalf("expected root-cause provider.ErrTimeout, got %v", err)
+	if !errors.Is(err, provider.ErrAuth) {
+		t.Fatalf("expected root-cause provider.ErrAuth, got %v", err)
 	}
 	if errors.Is(err, context.Canceled) {
-		t.Fatalf("returned error must be root cause ErrTimeout, not context.Canceled: %v", err)
+		t.Fatalf("returned error must be root cause ErrAuth, not context.Canceled: %v", err)
 	}
 	// With MaxConcurrency: 2 and 4 charters, the 2 queued charters should never launch after cancellation.
 	if launched := launchedCount.Load(); launched > 2 {
@@ -2562,17 +2623,21 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 			},
 		})
 
+		var events []ProgressEvent
 		var stages []string
 		_, err := Run(context.Background(), Request{
 			Mode:      evidence.ModeBAR,
 			Workspace: ws,
 			Provider:  prov,
 			Charters:  charters,
-			OnProgress: func(stage, message string) {
-				if strings.TrimSpace(message) == "" {
-					t.Errorf("empty progress message for stage %q", stage)
+			OnProgress: func(ev ProgressEvent) {
+				if strings.TrimSpace(ev.Message) == "" {
+					t.Errorf("empty progress message for stage %q", ev.Stage)
 				}
-				stages = append(stages, stage)
+				events = append(events, ev)
+				if len(stages) == 0 || stages[len(stages)-1] != ev.Stage {
+					stages = append(stages, ev.Stage)
+				}
 			},
 		})
 		if err != nil {
@@ -2580,7 +2645,29 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 		}
 		want := []string{"stage2", "stage3", "stage4"}
 		if !reflect.DeepEqual(stages, want) {
-			t.Fatalf("OnProgress stages = %v, want %v", stages, want)
+			t.Fatalf("deduplicated OnProgress stages = %v, want %v", stages, want)
+		}
+		// Verify per-reviewer monotonic counts in stage2 and stage3.
+		var s2Completed, s3Completed []int
+		for _, ev := range events {
+			if ev.Total == 0 {
+				continue
+			}
+			if ev.Total != 2 || ev.TimedOut != 0 {
+				t.Fatalf("unexpected event counts: %+v", ev)
+			}
+			switch ev.Stage {
+			case "stage2":
+				s2Completed = append(s2Completed, ev.Completed)
+			case "stage3":
+				s3Completed = append(s3Completed, ev.Completed)
+			}
+		}
+		if !reflect.DeepEqual(s2Completed, []int{1, 2}) {
+			t.Fatalf("stage2 completed sequence = %v, want [1 2]", s2Completed)
+		}
+		if !reflect.DeepEqual(s3Completed, []int{1, 2}) {
+			t.Fatalf("stage3 completed sequence = %v, want [1 2]", s3Completed)
 		}
 	})
 
@@ -2616,8 +2703,10 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 			Workspace: ws,
 			Provider:  prov,
 			Charters:  charters,
-			OnProgress: func(stage, message string) {
-				stages = append(stages, stage)
+			OnProgress: func(ev ProgressEvent) {
+				if len(stages) == 0 || stages[len(stages)-1] != ev.Stage {
+					stages = append(stages, ev.Stage)
+				}
 			},
 		})
 		if err != nil {
@@ -2676,8 +2765,10 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 			Workspace: ws,
 			Provider:  prov,
 			Charters:  charters,
-			OnProgress: func(stage, message string) {
-				stages = append(stages, stage)
+			OnProgress: func(ev ProgressEvent) {
+				if len(stages) == 0 || stages[len(stages)-1] != ev.Stage {
+					stages = append(stages, ev.Stage)
+				}
 			},
 		})
 		if err != nil {
@@ -2725,4 +2816,592 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 			t.Fatalf("Run with nil OnProgress failed: %v", err)
 		}
 	})
+}
+
+func TestRun_SingleStage2TimeoutDegradesAndEnforcesCoverageGap(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance", "hostile-generalist")
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	var stage4UserPrompt string
+	prov := provider.NewMockProvider(provider.MockConfig{
+		Model: "mock-degrade",
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "ruleset-compliance" {
+					return "", fmt.Errorf("%w: reviewer timed out", provider.ErrTimeout)
+				}
+				return mustJSONString(t, Stage2Output{
+					NoFindings: false,
+					Findings: []Finding{
+						makeValidFinding("Defect from "+cid, "spec.md:1", SeverityHigh, ConfidenceHigh, "requirements"),
+					},
+				}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				stage4UserPrompt = req.UserPrompt
+				// Mock Adjudicator intentionally mislabels timed-out charter as "covered".
+				return mustJSONString(t, Stage4Output{
+					Findings: []AdjudicatedItem{
+						{
+							Finding:               "Consolidated defect from surviving reviewers",
+							Location:              "spec.md:1",
+							Severity:              SeverityHigh,
+							Category:              "requirements",
+							Evidence:              "Observed concrete defect at spec.md:1 in staged artifact.",
+							FailureScenario:       "Under load at spec.md:1, invalid state causes silent data corruption.",
+							Impact:                "Users experience silent corruption and failed audit checks.",
+							Recommendation:        "Validate input strictly and fail closed before persisting.",
+							Confidence:            ConfidenceHigh,
+							SourceFindingIDs:      []string{"F-001", "F-002"},
+							AdjudicationRationale: "Supported by both surviving Stage 2 reviewers.",
+						},
+					},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance", "hostile-generalist"}, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	var events []ProgressEvent
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+		Timeout:   5 * time.Minute,
+		OnProgress: func(ev ProgressEvent) {
+			events = append(events, ev)
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected degraded Stage 2 run to succeed, got error: %v", err)
+	}
+	if len(res.Findings) != 1 {
+		t.Fatalf("expected 1 surviving adjudicated finding, got %d", len(res.Findings))
+	}
+	if len(res.Flagged) != 1 {
+		t.Fatalf("expected 1 FlaggedOutput, got %+v", res.Flagged)
+	}
+	if res.Flagged[0].Stage != "stage2" || res.Flagged[0].CharterID != "ruleset-compliance" {
+		t.Fatalf("unexpected FlaggedOutput: %+v", res.Flagged[0])
+	}
+	if res.Flagged[0].RawExcerpt != "" {
+		t.Fatalf("initial-call timeout must have empty RawExcerpt, got %q", res.Flagged[0].RawExcerpt)
+	}
+	if !strings.Contains(res.Flagged[0].Error, "5m0s") || !strings.Contains(res.Flagged[0].Error, "raise timeout to allow more time") {
+		t.Fatalf("unexpected FlaggedOutput.Error: %q", res.Flagged[0].Error)
+	}
+	if !strings.Contains(stage4UserPrompt, `"stage2_timed_out":["ruleset-compliance"]`) {
+		t.Fatalf("expected stage2_timed_out in Stage 4 user prompt, got:\n%s", stage4UserPrompt)
+	}
+
+	// Deterministic overwrite: ruleset-compliance MUST be "gap" despite Adjudicator returning "covered".
+	foundGap := false
+	for _, cc := range res.CoverageAudit.CharterCoverage {
+		if cc.CharterID == "ruleset-compliance" {
+			foundGap = true
+			if cc.Status != CoverageGap {
+				t.Fatalf("expected ruleset-compliance status to be overwritten to gap, got %q", cc.Status)
+			}
+		}
+	}
+	if !foundGap {
+		t.Fatalf("ruleset-compliance missing from CharterCoverage: %+v", res.CoverageAudit.CharterCoverage)
+	}
+
+	foundBlindSpot := false
+	for _, bs := range res.CoverageAudit.BlindSpots {
+		if bs == "Charter ruleset-compliance timed out in Stage 2" {
+			foundBlindSpot = true
+		}
+	}
+	if !foundBlindSpot {
+		t.Fatalf("expected Stage 2 timeout blind spot, got %+v", res.CoverageAudit.BlindSpots)
+	}
+
+	// Verify ProgressEvent.TimedOut == 1 and Completed == 2 at end of Stage 2.
+	var lastS2 ProgressEvent
+	for _, ev := range events {
+		if ev.Stage == "stage2" && ev.Total > 0 {
+			lastS2 = ev
+		}
+	}
+	if lastS2.Completed != 2 || lastS2.TimedOut != 1 || lastS2.Total != 3 {
+		t.Fatalf("last stage2 progress event = %+v, want Completed=2 TimedOut=1 Total=3", lastS2)
+	}
+
+	// Direct unit check of enforceDegradationAudit when Adjudicator omits the charter entry or audit is nil.
+	t.Run("enforceDegradationAudit_inserts_missing_and_nil_safe", func(t *testing.T) {
+		enforceDegradationAudit(nil, []string{"x"}, []string{"y"}) // must not panic
+
+		audit := CoverageAudit{
+			OverallAssessment: "Partial.",
+			CharterCoverage: []CharterCoverage{
+				{CharterID: "intent-requirements", Status: CoverageCovered, Notes: "Complete."},
+			},
+		}
+		enforceDegradationAudit(&audit, []string{"ruleset-compliance"}, []string{"hostile-generalist"})
+		if len(audit.CharterCoverage) != 2 {
+			t.Fatalf("expected missing charter entry to be inserted, got %+v", audit.CharterCoverage)
+		}
+		inserted := audit.CharterCoverage[1]
+		if inserted.CharterID != "ruleset-compliance" || inserted.Status != CoverageGap || strings.TrimSpace(inserted.Notes) == "" {
+			t.Fatalf("unexpected inserted CharterCoverage: %+v", inserted)
+		}
+		wantBS := []string{
+			"Charter ruleset-compliance timed out in Stage 2",
+			"Charter hostile-generalist timed out in Stage 3",
+		}
+		if !reflect.DeepEqual(audit.BlindSpots, wantBS) {
+			t.Fatalf("BlindSpots = %v, want %v", audit.BlindSpots, wantBS)
+		}
+	})
+}
+
+func TestRun_Stage2QuorumFailure(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	s2Schema := Stage2Schema()
+
+	cases := []struct {
+		name           string
+		charterIDs     []string
+		timedOutIDs    map[string]bool
+		wantMinQuorum  int
+		wantValidCount int
+	}{
+		{
+			name: "5_of_6_stage2_timeouts_fails_quorum",
+			charterIDs: []string{
+				"intent-requirements",
+				"ruleset-compliance",
+				"architecture-anti-sprawl",
+				"hostile-generalist",
+				"security-abuse",
+				"concurrency-distributed",
+			},
+			timedOutIDs: map[string]bool{
+				"ruleset-compliance":       true,
+				"architecture-anti-sprawl": true,
+				"hostile-generalist":       true,
+				"security-abuse":           true,
+				"concurrency-distributed":        true,
+			},
+			wantMinQuorum:  3,
+			wantValidCount: 1,
+		},
+		{
+			name:       "2_of_3_stage2_timeouts_fails_quorum",
+			charterIDs: []string{"intent-requirements", "ruleset-compliance", "hostile-generalist"},
+			timedOutIDs: map[string]bool{
+				"ruleset-compliance": true,
+				"hostile-generalist": true,
+			},
+			wantMinQuorum:  2,
+			wantValidCount: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			charters := testCharters(t, tc.charterIDs...)
+			prov := provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					if !bytes.Equal(req.JSONSchema, s2Schema) {
+						return "", fmt.Errorf("unexpected non-stage2 call when quorum failed")
+					}
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if tc.timedOutIDs[cid] {
+						return "", fmt.Errorf("%w: simulated timeout for %s", provider.ErrTimeout, cid)
+					}
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Clean.",
+						Findings:            []Finding{},
+					}), nil
+				},
+			})
+
+			_, err := Run(context.Background(), Request{
+				Mode:      evidence.ModeBAR,
+				Workspace: ws,
+				Provider:  prov,
+				Charters:  charters,
+				Timeout:   3 * time.Minute,
+			})
+			if !errors.Is(err, provider.ErrTimeout) {
+				t.Fatalf("expected wrapped provider.ErrTimeout on quorum failure, got %v", err)
+			}
+			msg := err.Error()
+			wantQuorumStr := fmt.Sprintf("(%d/%d valid, need >= %d)", tc.wantValidCount, len(tc.charterIDs), tc.wantMinQuorum)
+			for _, substr := range []string{"stage2", wantQuorumStr, "timed_out=[", "3m0s", "raise timeout to allow more time"} {
+				if !strings.Contains(msg, substr) {
+					t.Errorf("quorum error missing %q: %s", substr, msg)
+				}
+			}
+			for id := range tc.timedOutIDs {
+				if !strings.Contains(msg, id) {
+					t.Errorf("quorum error missing timed-out charter %q: %s", id, msg)
+				}
+			}
+		})
+	}
+}
+
+func TestRun_Stage2AllFailedMixed(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+	zeroRetries := 0
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			cid := charterIDFromSystemPrompt(req.SystemPrompt)
+			if cid == "intent-requirements" {
+				return "", fmt.Errorf("%w: timed out", provider.ErrTimeout)
+			}
+			return `{"broken":"output"}`, nil
+		},
+	})
+
+	_, err := Run(context.Background(), Request{
+		Mode:             evidence.ModeBAR,
+		Workspace:        ws,
+		Provider:         prov,
+		Charters:         charters,
+		Timeout:          4 * time.Minute,
+		MaxRepairRetries: &zeroRetries,
+	})
+	if !errors.Is(err, provider.ErrTimeout) {
+		t.Fatalf("expected mixed all-failed Stage 2 to wrap provider.ErrTimeout, got %v", err)
+	}
+	msg := err.Error()
+	for _, substr := range []string{
+		"stage2",
+		"(0/2 valid, need >= 1)",
+		"timed_out=[intent-requirements]",
+		"unrepairable=[ruleset-compliance]",
+		"4m0s",
+		"raise timeout to allow more time",
+	} {
+		if !strings.Contains(msg, substr) {
+			t.Errorf("mixed Stage 2 error missing %q: %s", substr, msg)
+		}
+	}
+}
+
+func TestRun_Stage3SingleAndAllTimeoutsCompleteStage4(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance", "hostile-generalist")
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	runCase := func(t *testing.T, s3Timeouts map[string]bool) Result {
+		t.Helper()
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Issue from "+cid, "spec.md:1", SeverityHigh, ConfidenceHigh, "requirements"),
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if s3Timeouts[cid] {
+						return "", fmt.Errorf("%w: stage3 timeout for %s", provider.ErrTimeout, cid)
+					}
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings: []AdjudicatedItem{
+							{
+								Finding:               "Consolidated Stage 2 findings",
+								Location:              "spec.md:1",
+								Severity:              SeverityHigh,
+								Category:              "requirements",
+								Evidence:              "Observed concrete defect at spec.md:1 in staged artifact.",
+								FailureScenario:       "Under load at spec.md:1, invalid state causes silent data corruption.",
+								Impact:                "Users experience silent corruption and failed audit checks.",
+								Recommendation:        "Validate input strictly and fail closed before persisting.",
+								Confidence:            ConfidenceHigh,
+								SourceFindingIDs:      []string{"F-001", "F-002", "F-003"},
+								AdjudicationRationale: "Preserved from Stage 2.",
+							},
+						},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance", "hostile-generalist"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			Timeout:   3 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("expected Stage 3 timeout(s) to still complete Stage 4, got error: %v", err)
+		}
+		return res
+	}
+
+	t.Run("single_stage3_timeout", func(t *testing.T) {
+		res := runCase(t, map[string]bool{"hostile-generalist": true})
+		if len(res.Findings) != 1 {
+			t.Fatalf("expected 1 finding preserved, got %d", len(res.Findings))
+		}
+		if len(res.Flagged) != 1 || res.Flagged[0].Stage != "stage3" || res.Flagged[0].CharterID != "hostile-generalist" {
+			t.Fatalf("unexpected Flagged: %+v", res.Flagged)
+		}
+		foundBS := false
+		for _, bs := range res.CoverageAudit.BlindSpots {
+			if bs == "Charter hostile-generalist timed out in Stage 3" {
+				foundBS = true
+			}
+		}
+		if !foundBS {
+			t.Fatalf("expected Stage 3 blind spot, got %+v", res.CoverageAudit.BlindSpots)
+		}
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "all Stage 3 challengers timed out") {
+				t.Fatalf("unexpected all-timed-out warning on single timeout: %v", res.Warnings)
+			}
+		}
+	})
+
+	t.Run("all_stage3_timeouts", func(t *testing.T) {
+		res := runCase(t, map[string]bool{
+			"intent-requirements": true,
+			"ruleset-compliance":  true,
+			"hostile-generalist":  true,
+		})
+		if len(res.Findings) != 1 {
+			t.Fatalf("expected Stage 2 findings preserved when all Stage 3 time out, got %d", len(res.Findings))
+		}
+		if len(res.Flagged) != 3 {
+			t.Fatalf("expected 3 Stage 3 FlaggedOutputs, got %d", len(res.Flagged))
+		}
+		foundWarn := false
+		for _, w := range res.Warnings {
+			if w == "all Stage 3 challengers timed out; challenge round skipped" {
+				foundWarn = true
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected prominent all-Stage-3-timed-out warning, got %+v", res.Warnings)
+		}
+		foundAllBS := false
+		for _, bs := range res.CoverageAudit.BlindSpots {
+			if bs == "All Stage 3 challengers timed out" {
+				foundAllBS = true
+			}
+		}
+		if !foundAllBS {
+			t.Fatalf("expected 'All Stage 3 challengers timed out' in BlindSpots, got %+v", res.CoverageAudit.BlindSpots)
+		}
+	})
+}
+
+func TestRun_Stage4TimeoutRichError(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements")
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				return mustJSONString(t, Stage2Output{
+					NoFindings:          true,
+					NoFindingsRationale: "Clean.",
+					Findings:            []Finding{},
+				}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				return "", fmt.Errorf("%w: adjudicator deadline exceeded", provider.ErrTimeout)
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	_, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+		Timeout:   6 * time.Minute,
+	})
+	if !errors.Is(err, provider.ErrTimeout) {
+		t.Fatalf("expected wrapped provider.ErrTimeout from Stage 4, got %v", err)
+	}
+	msg := err.Error()
+	for _, substr := range []string{"stage=stage4", "charter=adjudicator", "6m0s", "raise timeout to allow more time"} {
+		if !strings.Contains(msg, substr) {
+			t.Errorf("Stage 4 timeout error missing %q: %s", substr, msg)
+		}
+	}
+}
+
+func TestRun_OuterCancelDoesNotDegrade(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance", "hostile-generalist")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		ResponseFunc: func(reqCtx context.Context, req provider.InvokeRequest) (string, error) {
+			cid := charterIDFromSystemPrompt(req.SystemPrompt)
+			if cid == "intent-requirements" {
+				// Cancel outer ctx right before returning ErrTimeout; must fail fast, never degrade.
+				cancel()
+				return "", fmt.Errorf("%w: canceled by outer context", provider.ErrTimeout)
+			}
+			<-reqCtx.Done()
+			return "", reqCtx.Err()
+		},
+	})
+
+	_, err := Run(ctx, Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when outer ctx is canceled, got %v", err)
+	}
+}
+
+func TestABDegradedPanelWorkRetention(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charterIDs := []string{
+		"intent-requirements",
+		"ruleset-compliance",
+		"architecture-anti-sprawl",
+		"hostile-generalist",
+		"security-abuse",
+		"concurrency-distributed",
+	}
+	charters := testCharters(t, charterIDs...)
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	buildProvider := func(failErr error) provider.Provider {
+		return provider.NewMockProvider(provider.MockConfig{
+			Model: "mock-ab",
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == "concurrency-distributed" {
+						return "", failErr
+					}
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Defect from "+cid, "spec.md:"+cid, SeverityHigh, ConfidenceHigh, "requirements"),
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					items := make([]AdjudicatedItem, 0, 5)
+					for idx := 1; idx <= 5; idx++ {
+						fid := fmt.Sprintf("F-%03d", idx)
+						items = append(items, AdjudicatedItem{
+							Finding:               "Retained finding " + fid,
+							Location:              fmt.Sprintf("spec.md:%d", idx),
+							Severity:              SeverityHigh,
+							Category:              "requirements",
+							Evidence:              "Observed concrete defect at spec.md in staged artifact.",
+							FailureScenario:       "Under load, invalid state causes silent data corruption.",
+							Impact:                "Users experience silent corruption and failed audit checks.",
+							Recommendation:        "Validate input strictly and fail closed before persisting.",
+							Confidence:            ConfidenceHigh,
+							SourceFindingIDs:      []string{fid},
+							AdjudicationRationale: "Confirmed by surviving reviewer.",
+						})
+					}
+					return mustJSONString(t, Stage4Output{
+						Findings:      items,
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+	}
+
+	// Arm A (Degraded single timeout): 5/6 (83.3%) findings retained + deterministic gap.
+	resTimeout, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  buildProvider(fmt.Errorf("%w: single reviewer timeout", provider.ErrTimeout)),
+		Charters:  charters,
+		Timeout:   3 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Arm A (single timeout) should succeed with degraded panel, got error: %v", err)
+	}
+	retainedTimeout := len(resTimeout.Findings)
+	if retainedTimeout != 5 {
+		t.Fatalf("Arm A retained %d/6 findings, want 5/6", retainedTimeout)
+	}
+	gapRecorded := false
+	for _, cc := range resTimeout.CoverageAudit.CharterCoverage {
+		if cc.CharterID == "concurrency-distributed" && cc.Status == CoverageGap {
+			gapRecorded = true
+		}
+	}
+	if !gapRecorded {
+		t.Fatalf("Arm A expected deterministic gap for concurrency-distributed, got %+v", resTimeout.CoverageAudit.CharterCoverage)
+	}
+
+	// Arm B (Fatal ErrAuth): fail-fast, 0/6 retained.
+	resAuth, errAuth := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  buildProvider(fmt.Errorf("%w: invalid credentials", provider.ErrAuth)),
+		Charters:  charters,
+		Timeout:   3 * time.Minute,
+	})
+	if !errors.Is(errAuth, provider.ErrAuth) {
+		t.Fatalf("Arm B (fatal ErrAuth) expected provider.ErrAuth, got %v", errAuth)
+	}
+	retainedAuth := len(resAuth.Findings)
+	if retainedAuth != 0 {
+		t.Fatalf("Arm B retained %d/6 findings, want 0/6", retainedAuth)
+	}
+
+	t.Logf("A/B Work Retention (6-reviewer panel): timeout_degraded=%d/6 (%.1f%%, gap=%v) vs fatal_auth=%d/6 (%.1f%%)",
+		retainedTimeout, float64(retainedTimeout)/6.0*100.0, gapRecorded,
+		retainedAuth, float64(retainedAuth)/6.0*100.0)
 }

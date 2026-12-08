@@ -132,7 +132,7 @@ func (pf *providerFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&pf.profile, "profile", "", "Named provider profile from config (mutually exclusive with --provider)")
 	fs.StringVar(&pf.provider, "provider", "", "Direct provider: claude, gemini, ollama, or mock (mutually exclusive with --profile)")
 	fs.StringVar(&pf.model, "model", "", "Override provider model")
-	fs.DurationVar(&pf.timeout, "timeout", 0, "Override provider timeout (e.g. 30s, 2m)")
+	fs.DurationVar(&pf.timeout, "timeout", 0, "Per-provider-call timeout (per reviewer per stage, e.g. 5m, 10m; default scales by scope tier: 3m small, 5m standard, 10m large)")
 	fs.IntVar(&pf.maxRetries, "max-retries", 0, "Maximum transient provider retry attempts (default from config: 3; 0 disables retries)")
 }
 

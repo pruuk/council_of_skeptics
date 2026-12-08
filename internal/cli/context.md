@@ -5,9 +5,9 @@ Implements the thin `skeptics` CLI transport layer (`review`, `estimate`, `stage
 
 ## Key Files & Entry Points
 - `root.go`: `Run(ctx, args, stdout, stderr) error`, injectable `Runner` (`Stdin`, `ProviderFactory`, `LoadOptionsHook`, concurrency-safe `OnWorkspace`), `r.service() *service.Service`, subcommand dispatch (`review`, `estimate`, `stage`, `probe`, `mcp`, `version`), `stringSliceFlag`, and `TranslateSignalError`.
-- `bootstrap.go`: CLI flag structs and flag-level validation (`charterListFlag`, `panelFlags`, `stageFlags`, `providerFlags`).
+- `bootstrap.go`: CLI flag structs and flag-level validation (`charterListFlag`, `panelFlags`, `stageFlags`, `providerFlags`, including per-provider-call `--timeout` help documenting scope-scaled defaults).
 - `review.go`: `skeptics review` subcommand — parses CLI flags, validates `--out`/`--json-out`/`--fail-on` upfront (`validateOutputPath`), delegates to `r.service().Review`, writes `--json-out` before `--out`/`stdout`, and evaluates `report.CheckFailOn` last.
-- `estimate.go`: `skeptics estimate` subcommand — re-exports `EstimateJSON`, `EstimateMetricsJSON`, `EstimateSelectionJSON` as type aliases of `internal/service`, delegates to `r.service().Estimate`, and formats `--json` or text output to `stdout`.
+- `estimate.go`: `skeptics estimate` subcommand — re-exports `EstimateJSON`, `EstimateMetricsJSON`, `EstimateSelectionJSON` as type aliases of `internal/service`, delegates to `r.service().Estimate`, and formats `--json` or text output (including `Timeout:` and `Warnings:`) to `stdout`.
 - `probe.go`: `skeptics probe` subcommand — parses flags, rejects explicit `--mode ""` / invalid modes, delegates to `r.service().Probe`, and writes human-readable probe output to `stdout`.
 - `stage.go`: `skeptics stage` subcommand — parses flags, delegates to `r.service().Stage`, and writes the staged manifest summary to `stdout`.
 - `mcp.go`: `skeptics mcp` subcommand — parses `--config`, repeatable `--root` (`stringSliceFlag`), `--max-concurrent-reviews` (rejecting negative values and positional args with `secerr.ErrValidation`), and `--save-reports` (default `true`, wired to `mcpserver.Config.SaveReports`), falls back `Runner.Stdin` to `os.Stdin`, wraps `stderr` in `service.NewSyncWriter`, and delegates to `mcpserver.Serve`.

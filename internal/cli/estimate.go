@@ -126,6 +126,15 @@ func writeEstimateText(w io.Writer, e EstimateJSON) {
 	fmt.Fprintf(w, "Scope Tier: %s (files=%d, target_files=%d, diff_files=%d, bytes=%d, rules=%t, diff=%t)\n",
 		e.ScopeTier, e.Metrics.TotalFiles, e.Metrics.TargetFiles, e.Metrics.DiffFiles,
 		e.Metrics.TotalBytes, e.Metrics.HasRules, e.Metrics.HasDiff)
+	if e.EffectiveTimeout != "" {
+		fmt.Fprintf(w, "Timeout: %s\n", e.EffectiveTimeout)
+	}
+	if len(e.Warnings) > 0 {
+		fmt.Fprintln(w, "Warnings:")
+		for _, warn := range e.Warnings {
+			fmt.Fprintf(w, "  - %s\n", warn)
+		}
+	}
 	fmt.Fprintf(w, "Max Reviewers: %d\n", e.MaxReviewers)
 	if len(e.MatchedSignals) > 0 {
 		fmt.Fprintf(w, "Matched Signals: %s\n", strings.Join(e.MatchedSignals, ", "))

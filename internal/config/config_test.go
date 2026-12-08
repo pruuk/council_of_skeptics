@@ -1364,6 +1364,148 @@ profiles:
 	}
 }
 
+func TestTimeoutExplicitlySetProvenance(t *testing.T) {
+	t.Run("built-in defaults have TimeoutExplicitlySet false", func(t *testing.T) {
+		cfg := DefaultConfig()
+		for _, name := range []string{"daytime", "gemini", "overnight", "ci"} {
+			p, err := cfg.ResolveProfile(name)
+			if err != nil {
+				t.Fatalf("ResolveProfile(%q): %v", name, err)
+			}
+			if p.TimeoutExplicitlySet() {
+				t.Errorf("built-in profile %q TimeoutExplicitlySet() = true, want false", name)
+			}
+			if r := p.ResolveRole("security"); r.TimeoutExplicitlySet() {
+				t.Errorf("built-in profile %q ResolveRole(security).TimeoutExplicitlySet() = true, want false", name)
+			}
+		}
+	})
+
+	t.Run("explicit YAML timeout sets provenance on profile and same-provider roles but not cross-provider roles", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeTestFile(t, cfgPath, `
+profiles:
+  explicit-parent:
+    provider: claude
+    timeout: 2m
+    roles:
+      same-inherited:
+        model: claude-opus-4-6
+      same-explicit:
+        provider: claude
+        timeout: 90s
+      cross-inherited:
+        provider: ollama
+        model: qwen3.5:9b
+      cross-explicit:
+        provider: gemini
+        timeout: 4m
+  implicit-parent:
+    provider: claude
+    roles:
+      same-no-timeout:
+        model: claude-opus-4-6
+      same-with-timeout:
+        timeout: 75s
+`)
+		cfg, err := Load(LoadOptions{
+			DisableUserConfig:  true,
+			ExplicitConfigPath: cfgPath,
+			Getenv:             emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("Load unexpected error: %v", err)
+		}
+
+		ep := cfg.Profiles["explicit-parent"]
+		if !ep.TimeoutExplicitlySet() || ep.Timeout != 2*time.Minute {
+			t.Fatalf("explicit-parent = (timeout=%v, explicit=%t), want (2m, true)", ep.Timeout, ep.TimeoutExplicitlySet())
+		}
+		if ep.Roles["same-inherited"].TimeoutExplicitlySet() {
+			t.Errorf("RoleOverride same-inherited.TimeoutExplicitlySet() = true, want false before ResolveRole")
+		}
+		if !ep.Roles["same-explicit"].TimeoutExplicitlySet() {
+			t.Errorf("RoleOverride same-explicit.TimeoutExplicitlySet() = false, want true")
+		}
+		if !ep.Roles["cross-explicit"].TimeoutExplicitlySet() {
+			t.Errorf("RoleOverride cross-explicit.TimeoutExplicitlySet() = false, want true")
+		}
+
+		// Unconfigured role inherits parent timeout and provenance.
+		if r := ep.ResolveRole("unconfigured"); !r.TimeoutExplicitlySet() || r.Timeout != 2*time.Minute {
+			t.Errorf("unconfigured = (timeout=%v, explicit=%t), want (2m, true)", r.Timeout, r.TimeoutExplicitlySet())
+		}
+		// Same-provider role inherits parent timeout and provenance.
+		if r := ep.ResolveRole("same-inherited"); !r.TimeoutExplicitlySet() || r.Timeout != 2*time.Minute {
+			t.Errorf("same-inherited = (timeout=%v, explicit=%t), want (2m, true)", r.Timeout, r.TimeoutExplicitlySet())
+		}
+		// Same-provider role with explicit timeout keeps its own timeout and provenance.
+		if r := ep.ResolveRole("same-explicit"); !r.TimeoutExplicitlySet() || r.Timeout != 90*time.Second {
+			t.Errorf("same-explicit = (timeout=%v, explicit=%t), want (90s, true)", r.Timeout, r.TimeoutExplicitlySet())
+		}
+		// Cross-provider role without timeout does NOT inherit parent timeout or provenance.
+		if r := ep.ResolveRole("cross-inherited"); r.TimeoutExplicitlySet() || r.Timeout != defaultProfileTimeout {
+			t.Errorf("cross-inherited = (timeout=%v, explicit=%t), want (%v, false)", r.Timeout, r.TimeoutExplicitlySet(), defaultProfileTimeout)
+		}
+		// Cross-provider role with explicit timeout keeps its own timeout and provenance.
+		if r := ep.ResolveRole("cross-explicit"); !r.TimeoutExplicitlySet() || r.Timeout != 4*time.Minute {
+			t.Errorf("cross-explicit = (timeout=%v, explicit=%t), want (4m, true)", r.Timeout, r.TimeoutExplicitlySet())
+		}
+
+		// Implicit parent (no timeout: in YAML) has timeoutSet=false.
+		ip := cfg.Profiles["implicit-parent"]
+		if ip.TimeoutExplicitlySet() {
+			t.Errorf("implicit-parent.TimeoutExplicitlySet() = true, want false")
+		}
+		if r := ip.ResolveRole("same-no-timeout"); r.TimeoutExplicitlySet() {
+			t.Errorf("same-no-timeout.TimeoutExplicitlySet() = true, want false")
+		}
+		if r := ip.ResolveRole("same-with-timeout"); !r.TimeoutExplicitlySet() || r.Timeout != 75*time.Second {
+			t.Errorf("same-with-timeout = (timeout=%v, explicit=%t), want (75s, true)", r.Timeout, r.TimeoutExplicitlySet())
+		}
+	})
+
+	t.Run("CLI timeout override marks profile and ALL roles including cross-provider as explicitly set", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeTestFile(t, cfgPath, `
+default_profile: mixed
+profiles:
+  mixed:
+    provider: claude
+    roles:
+      same-role:
+        model: claude-opus-4-6
+      cross-ollama:
+        provider: ollama
+        model: qwen3.5:9b
+      cross-gemini:
+        provider: gemini
+`)
+		cfg, err := Load(LoadOptions{
+			DisableUserConfig:  true,
+			ExplicitConfigPath: cfgPath,
+			Getenv:             emptyGetenv,
+			CLI: CLIOverrides{
+				Timeout: 2 * time.Minute,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Load unexpected error: %v", err)
+		}
+
+		p := cfg.Profiles["mixed"]
+		if !p.TimeoutExplicitlySet() || p.Timeout != 2*time.Minute {
+			t.Fatalf("mixed = (timeout=%v, explicit=%t), want (2m, true)", p.Timeout, p.TimeoutExplicitlySet())
+		}
+		for _, roleName := range []string{"same-role", "cross-ollama", "cross-gemini", "unconfigured"} {
+			r := p.ResolveRole(roleName)
+			if !r.TimeoutExplicitlySet() || r.Timeout != 2*time.Minute {
+				t.Errorf("ResolveRole(%q) = (timeout=%v, explicit=%t), want (2m, true)", roleName, r.Timeout, r.TimeoutExplicitlySet())
+			}
+		}
+	})
+}
+
 func emptyGetenv(string) string { return "" }
 
 func writeTestFile(t *testing.T, path, content string) {

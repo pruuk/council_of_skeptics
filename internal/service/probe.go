@@ -56,6 +56,7 @@ type ProbeResult struct {
 	Model         string        `json:"model"`
 	Delivery      string        `json:"delivery"`
 	NonceVerified bool          `json:"nonce_verified"`
+	IsolationNote string        `json:"isolation_note,omitempty"`
 	DurationMs    int64         `json:"duration_ms"`
 	Duration      time.Duration `json:"-"`
 	Output        string        `json:"-"`
@@ -173,6 +174,7 @@ func (s *Service) runProbeBAR(ctx context.Context, prov provider.Provider, provC
 		Model:         model,
 		Delivery:      "none",
 		NonceVerified: false,
+		IsolationNote: "BAR probe verifies provider connectivity and isolation flags with an empty workspace; nonce verification applies to CAR mode only.",
 		DurationMs:    resp.Duration.Milliseconds(),
 		Duration:      resp.Duration,
 		Output:        strings.TrimSpace(resp.Content),
@@ -273,6 +275,7 @@ func (s *Service) runProbeCAR(ctx context.Context, prov provider.Provider, provC
 		Model:         model,
 		Delivery:      delivery,
 		NonceVerified: true,
+		IsolationNote: "CAR probe verified staged nonce readback via " + delivery + ".",
 		DurationMs:    resp.Duration.Milliseconds(),
 		Duration:      resp.Duration,
 		Output:        strings.TrimSpace(resp.Content),

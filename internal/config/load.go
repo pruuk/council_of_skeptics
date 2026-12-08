@@ -315,6 +315,7 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 		}
 		if pr.Timeout != nil {
 			merged.Timeout = *pr.Timeout
+			merged.timeoutSet = true
 		}
 		if pr.Claude.Binary != "" {
 			merged.Claude.Binary = pr.Claude.Binary
@@ -365,6 +366,7 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 				}
 				if rr.Timeout != nil {
 					mergedRole.Timeout = *rr.Timeout
+					mergedRole.timeoutSet = true
 				}
 				if rr.Claude.Binary != "" {
 					mergedRole.Claude.Binary = rr.Claude.Binary
@@ -514,6 +516,7 @@ func applyCLIOverrides(cfg *Config, cli CLIOverrides) {
 			}
 			if cli.Timeout != 0 {
 				p.Timeout = cli.Timeout
+				p.timeoutSet = true
 			}
 			if len(p.Roles) > 0 {
 				roles := maps.Clone(p.Roles)
@@ -524,6 +527,7 @@ func applyCLIOverrides(cfg *Config, cli CLIOverrides) {
 					}
 					if cli.Timeout != 0 {
 						role.Timeout = cli.Timeout
+						role.timeoutSet = true
 					}
 					if cli.Model != "" && effProvider == p.Provider {
 						role.Model = cli.Model

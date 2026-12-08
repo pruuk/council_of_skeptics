@@ -30,7 +30,7 @@ type ReviewRequest struct {
 	MaxReviewers   *int
 	MaxConcurrency *int
 	AccessPolicy   review.AccessPolicy
-	OnProgress     func(stage, message string)
+	OnProgress     func(review.ProgressEvent)
 }
 
 // ReviewOutput holds the completed review result.
@@ -92,7 +92,10 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 	}
 
 	if req.OnProgress != nil {
-		req.OnProgress("stage1", fmt.Sprintf("Staged workspace and selected %d reviewers", len(panel.selectedCharters)))
+		req.OnProgress(review.ProgressEvent{
+			Stage:   "stage1",
+			Message: fmt.Sprintf("Staged workspace and selected %d reviewers", len(panel.selectedCharters)),
+		})
 	}
 
 	maxRepairRetries := panel.loaded.cfg.MaxRepairRetries
@@ -109,6 +112,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 		Estimate:         toEstimateSummary(panel),
 		MaxConcurrency:   panel.maxConcurrency,
 		MaxRepairRetries: &maxRepairRetries,
+		InitialWarnings:  panel.timeoutWarnings,
 		Stderr:           syncStderr,
 		OnProgress:       req.OnProgress,
 	})

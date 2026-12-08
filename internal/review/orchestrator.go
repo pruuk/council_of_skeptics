@@ -201,9 +201,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		selectedCharterIDs[i] = c.ID
 	}
 
-	// Always seed warnings with Stage 1 manifest truncations so CAR tool-capable
-	// staging truncations are never silent.
-	warnings := make([]string, 0, len(req.Workspace.Manifest.Truncations))
+	// Always seed warnings with caller-supplied initial warnings (e.g. explicit
+	// timeout warnings) and Stage 1 manifest truncations so they are never silent.
+	warnings := make([]string, 0, len(req.InitialWarnings)+len(req.Workspace.Manifest.Truncations))
+	for _, w := range req.InitialWarnings {
+		warnings = append(warnings, w)
+		diag.logWarning("stage1", w)
+	}
 	for _, tr := range req.Workspace.Manifest.Truncations {
 		warnings = append(warnings, tr)
 		diag.logWarning("stage1", tr)
@@ -229,19 +233,28 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Stage 2: Parallel Independent Investigation.
-	emitProgress(req.OnProgress, "stage2", fmt.Sprintf("Running Stage 2 independent investigation (%d reviewers)", len(req.Charters)))
-	stage2Results, stage2Flagged, observedModels, err := runStage2(ctx, req, diag, roleConfigs, maxRepairRetries)
+	emitProgress(req.OnProgress, ProgressEvent{
+		Stage:   "stage2",
+		Message: fmt.Sprintf("Running Stage 2 independent investigation (%d reviewers)", len(req.Charters)),
+	})
+	s2, err := runStage2(ctx, req, diag, roleConfigs, maxRepairRetries)
 	if err != nil {
 		return Result{}, err
 	}
 
-	flagged := make([]FlaggedOutput, 0, len(stage2Flagged))
-	flagged = append(flagged, stage2Flagged...)
+	observedModels := s2.observedModels
+	for _, w := range s2.warnings {
+		warnings = append(warnings, w)
+		diag.logWarning("stage2", w)
+	}
+
+	flagged := make([]FlaggedOutput, 0, len(s2.flagged))
+	flagged = append(flagged, s2.flagged...)
 
 	validStage2Charters := make([]charter.Charter, 0, len(req.Charters))
 	var rawFindings []IndexedFinding
 	for _, c := range req.Charters {
-		out, ok := stage2Results[c.ID]
+		out, ok := s2.valid[c.ID]
 		if !ok {
 			continue
 		}
@@ -254,16 +267,46 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
-	if len(validStage2Charters) == 0 {
-		err := fmt.Errorf("stage2: all %d selected reviewer(s) produced unrepairable output", len(req.Charters))
+	minQuorum := (len(req.Charters) + 1) / 2
+	if len(validStage2Charters) < minQuorum {
+		var quorumErr error
+		if len(s2.timedOut) > 0 {
+			cfgTimeout := summarizeTimeouts(s2.timedOutConfigs)
+			if len(s2.unrepairable) > 0 {
+				quorumErr = fmt.Errorf(
+					"stage2: insufficient quorum (%d/%d valid, need >= %d): timed_out=[%s], unrepairable=[%s] (configured timeout %s); raise timeout to allow more time: %w",
+					len(validStage2Charters), len(req.Charters), minQuorum,
+					strings.Join(s2.timedOut, ", "),
+					strings.Join(s2.unrepairable, ", "),
+					cfgTimeout,
+					provider.ErrTimeout,
+				)
+			} else {
+				quorumErr = fmt.Errorf(
+					"stage2: insufficient quorum (%d/%d valid, need >= %d): timed_out=[%s] (configured timeout %s); raise timeout to allow more time: %w",
+					len(validStage2Charters), len(req.Charters), minQuorum,
+					strings.Join(s2.timedOut, ", "),
+					cfgTimeout,
+					provider.ErrTimeout,
+				)
+			}
+		} else if len(validStage2Charters) == 0 {
+			quorumErr = fmt.Errorf("stage2: all %d selected reviewer(s) produced unrepairable output", len(req.Charters))
+		} else {
+			quorumErr = fmt.Errorf(
+				"stage2: insufficient quorum (%d/%d valid, need >= %d): unrepairable=[%s]",
+				len(validStage2Charters), len(req.Charters), minQuorum,
+				strings.Join(s2.unrepairable, ", "),
+			)
+		}
 		diag.log(diagEvent{
 			Stage:    "stage2",
 			Provider: summarizeProviders(selectedCharterIDs, roleConfigs),
 			Model:    summarizeModels(selectedCharterIDs, roleConfigs, observedModels),
 			Status:   "error",
-			Err:      err,
+			Err:      quorumErr,
 		})
-		return Result{}, err
+		return Result{}, quorumErr
 	}
 
 	indexedFindings := sortAndIndexFindings(rawFindings)
@@ -274,6 +317,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 	// Stage 3: Parallel Anonymized Challenge Round (or clean short-circuit).
 	var stage3Challenges []CharterChallenges
+	var stage3TimedOut []string
+	var allStage3TimedOut bool
 	if len(indexedFindings) == 0 || len(validStage2Charters) < 2 {
 		reason := "no Stage 2 findings to challenge"
 		if len(indexedFindings) > 0 {
@@ -285,14 +330,28 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			Note:   reason,
 		})
 	} else {
-		emitProgress(req.OnProgress, "stage3", fmt.Sprintf("Running Stage 3 anonymized challenge round (%d findings, %d reviewers)", len(indexedFindings), len(validStage2Charters)))
-		challenges, stage3Flagged, stage3Models, err := runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
+		emitProgress(req.OnProgress, ProgressEvent{
+			Stage:   "stage3",
+			Message: fmt.Sprintf("Running Stage 3 anonymized challenge round (%d findings, %d reviewers)", len(indexedFindings), len(validStage2Charters)),
+		})
+		s3, err := runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		if err != nil {
 			return Result{}, err
 		}
-		stage3Challenges = challenges
-		flagged = append(flagged, stage3Flagged...)
-		for id, m := range stage3Models {
+		stage3Challenges = s3.challenges
+		stage3TimedOut = s3.timedOut
+		flagged = append(flagged, s3.flagged...)
+		for _, w := range s3.warnings {
+			warnings = append(warnings, w)
+			diag.logWarning("stage3", w)
+		}
+		if len(stage3TimedOut) > 0 && len(stage3TimedOut) == len(validStage2Charters) {
+			allStage3TimedOut = true
+			msg := "all Stage 3 challengers timed out; challenge round skipped"
+			warnings = append(warnings, msg)
+			diag.logWarning("stage3", msg)
+		}
+		for id, m := range s3.observedModels {
 			if m != "" && observedModels[id] == "" {
 				observedModels[id] = m
 			}
@@ -300,13 +359,20 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Stage 4: Single-Pass Adjudication & Coverage Audit.
-	emitProgress(req.OnProgress, "stage4", "Running Stage 4 adjudication and coverage audit")
-	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, validFindingIDs, stage3Challenges, flagged, warnings, roleConfigs[adjudicatorRoleID], maxRepairRetries)
+	emitProgress(req.OnProgress, ProgressEvent{
+		Stage:   "stage4",
+		Message: "Running Stage 4 adjudication and coverage audit",
+	})
+	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 	if err != nil {
 		return Result{}, err
 	}
 	if stage4Model != "" {
 		observedModels[adjudicatorRoleID] = stage4Model
+	}
+	enforceDegradationAudit(&stage4Out.CoverageAudit, s2.timedOut, stage3TimedOut)
+	if allStage3TimedOut {
+		appendUniqueString(&stage4Out.CoverageAudit.BlindSpots, "All Stage 3 challengers timed out")
 	}
 
 	activeRoleIDs := make([]string, 0, len(selectedCharterIDs)+1)
@@ -332,9 +398,84 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	return NormalizeResult(res), nil
 }
 
-func emitProgress(fn func(stage, message string), stage, message string) {
+func emitProgress(fn func(ProgressEvent), ev ProgressEvent) {
 	if fn != nil {
-		fn(stage, message)
+		fn(ev)
+	}
+}
+
+func formatConfiguredTimeout(d time.Duration) string {
+	if d > 0 {
+		return d.String()
+	}
+	return "default"
+}
+
+func summarizeTimeouts(vals []string) string {
+	seen := make(map[string]struct{}, len(vals))
+	unique := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		unique = append(unique, v)
+	}
+	if len(unique) == 0 {
+		return "default"
+	}
+	return strings.Join(unique, ", ")
+}
+
+func appendUniqueString(slice *[]string, entry string) {
+	for _, existing := range *slice {
+		if existing == entry {
+			return
+		}
+	}
+	*slice = append(*slice, entry)
+}
+
+// enforceDegradationAudit deterministically reconciles Stage 4's CoverageAudit
+// with Stage 2 and Stage 3 reviewer timeouts so timed-out charters are never
+// misreported as "covered" and timeout blind spots are always surfaced.
+func enforceDegradationAudit(audit *CoverageAudit, s2TimedOut, s3TimedOut []string) {
+	if audit == nil {
+		return
+	}
+	if len(s2TimedOut) == 0 && len(s3TimedOut) == 0 {
+		return
+	}
+
+	idxByCharter := make(map[string]int, len(audit.CharterCoverage))
+	for i, cc := range audit.CharterCoverage {
+		idxByCharter[cc.CharterID] = i
+	}
+
+	for _, id := range s2TimedOut {
+		if i, ok := idxByCharter[id]; ok {
+			audit.CharterCoverage[i].Status = CoverageGap
+			if strings.TrimSpace(audit.CharterCoverage[i].Notes) == "" {
+				audit.CharterCoverage[i].Notes = fmt.Sprintf("Charter %s timed out during Stage 2 independent investigation.", id)
+			} else if !strings.Contains(strings.ToLower(audit.CharterCoverage[i].Notes), "timed out") {
+				audit.CharterCoverage[i].Notes = strings.TrimSpace(audit.CharterCoverage[i].Notes) + " (Timed out in Stage 2; coverage enforced as gap.)"
+			}
+		} else {
+			idxByCharter[id] = len(audit.CharterCoverage)
+			audit.CharterCoverage = append(audit.CharterCoverage, CharterCoverage{
+				CharterID: id,
+				Status:    CoverageGap,
+				Notes:     fmt.Sprintf("Charter %s timed out during Stage 2 independent investigation.", id),
+			})
+		}
+		appendUniqueString(&audit.BlindSpots, fmt.Sprintf("Charter %s timed out in Stage 2", id))
+	}
+
+	for _, id := range s3TimedOut {
+		appendUniqueString(&audit.BlindSpots, fmt.Sprintf("Charter %s timed out in Stage 3", id))
 	}
 }
 
@@ -429,13 +570,23 @@ func sortAndIndexFindings(in []IndexedFinding) []IndexedFinding {
 	return out
 }
 
+type stage2Outcome struct {
+	valid           map[string]Stage2Output
+	flagged         []FlaggedOutput
+	timedOut        []string
+	timedOutConfigs []string
+	unrepairable    []string
+	warnings        []string
+	observedModels  map[string]string
+}
+
 func runStage2(
 	ctx context.Context,
 	req Request,
 	diag *diagLogger,
 	roleConfigs map[string]resolvedRole,
 	maxRepairRetries int,
-) (map[string]Stage2Output, []FlaggedOutput, map[string]string, error) {
+) (stage2Outcome, error) {
 	stageCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -445,13 +596,48 @@ func runStage2(
 	}
 
 	type slot struct {
-		ok      bool
-		output  Stage2Output
-		flagged *FlaggedOutput
-		model   string
+		ok         bool
+		output     Stage2Output
+		flagged    *FlaggedOutput
+		model      string
+		timedOut   bool
+		elapsed    time.Duration
+		cfgTimeout string
 	}
 	slots := make([]slot, len(req.Charters))
 	schema := Stage2Schema()
+
+	var progressMu sync.Mutex
+	completedCount := 0
+	timedOutCount := 0
+	total := len(req.Charters)
+	recordProgress := func(timedOut bool) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		if stageCtx.Err() != nil {
+			return
+		}
+		if timedOut {
+			timedOutCount++
+		} else {
+			completedCount++
+		}
+		if req.OnProgress != nil {
+			var msg string
+			if timedOutCount > 0 {
+				msg = fmt.Sprintf("Stage 2: %d/%d reviewers done (%d timed out)", completedCount, total, timedOutCount)
+			} else {
+				msg = fmt.Sprintf("Stage 2: %d/%d reviewers done", completedCount, total)
+			}
+			req.OnProgress(ProgressEvent{
+				Stage:     "stage2",
+				Message:   msg,
+				Completed: completedCount,
+				Total:     total,
+				TimedOut:  timedOutCount,
+			})
+		}
+	}
 
 	var wg sync.WaitGroup
 	for i, c := range req.Charters {
@@ -484,7 +670,8 @@ func runStage2(
 				Timeout:      rc.Timeout,
 			}
 
-			val, model, flagged, err := invokeWithRepair(
+			callStart := time.Now()
+			val, model, flagged, rawForRepair, err := invokeWithRepair(
 				stageCtx,
 				rc.Provider,
 				diag,
@@ -495,39 +682,93 @@ func runStage2(
 				"",
 				maxRepairRetries,
 			)
+			elapsed := time.Since(callStart)
 			if err != nil {
-				handleWorkerError(ctx, stageCtx, cancel, diag, "stage2", c.ID, rc.Provider.Name(), rc.Model, 0, err)
+				if errors.Is(err, provider.ErrTimeout) && ctx.Err() == nil && stageCtx.Err() == nil {
+					cfgTimeout := formatConfiguredTimeout(rc.Timeout)
+					var rawExcerpt string
+					if rawForRepair != "" {
+						rawExcerpt = ExtractRepairPayload(rawForRepair, ExcerptMaxBytes)
+					}
+					fo := &FlaggedOutput{
+						Stage:      "stage2",
+						CharterID:  c.ID,
+						Error:      fmt.Sprintf("provider timeout after %s (configured timeout %s); raise timeout to allow more time", elapsed.Round(time.Millisecond), cfgTimeout),
+						RawExcerpt: rawExcerpt,
+					}
+					slots[i] = slot{
+						flagged:    fo,
+						model:      model,
+						timedOut:   true,
+						elapsed:    elapsed,
+						cfgTimeout: cfgTimeout,
+					}
+					diag.log(diagEvent{
+						Stage:    "stage2",
+						Charter:  c.ID,
+						Provider: rc.Provider.Name(),
+						Model:    model,
+						Duration: elapsed,
+						Status:   "timeout",
+						Err:      err,
+						Excerpt:  rawExcerpt,
+					})
+					recordProgress(true)
+					return
+				}
+				handleWorkerError(ctx, stageCtx, cancel, diag, "stage2", c.ID, rc.Provider.Name(), rc.Model, elapsed, err)
 				return
 			}
 			if flagged != nil {
 				slots[i] = slot{flagged: flagged, model: model}
+				recordProgress(false)
 				return
 			}
 			slots[i] = slot{ok: true, output: val, model: model}
+			recordProgress(false)
 		}()
 	}
 
 	wg.Wait()
 
 	if stageCtx.Err() != nil {
-		return nil, nil, nil, resolveStageError(ctx, stageCtx)
+		return stage2Outcome{}, resolveStageError(ctx, stageCtx)
 	}
 
-	valid := make(map[string]Stage2Output, len(req.Charters))
-	var flagged []FlaggedOutput
-	observedModels := make(map[string]string, len(req.Charters))
+	out := stage2Outcome{
+		valid:          make(map[string]Stage2Output, len(req.Charters)),
+		observedModels: make(map[string]string, len(req.Charters)),
+	}
 	for i, c := range req.Charters {
 		s := slots[i]
 		if s.model != "" {
-			observedModels[c.ID] = s.model
+			out.observedModels[c.ID] = s.model
 		}
 		if s.ok {
-			valid[c.ID] = s.output
+			out.valid[c.ID] = s.output
 		} else if s.flagged != nil {
-			flagged = append(flagged, *s.flagged)
+			out.flagged = append(out.flagged, *s.flagged)
+			if s.timedOut {
+				out.timedOut = append(out.timedOut, c.ID)
+				out.timedOutConfigs = append(out.timedOutConfigs, s.cfgTimeout)
+				out.warnings = append(out.warnings, fmt.Sprintf(
+					"stage2 charter %s timed out after %s (configured timeout %s); review continued without it",
+					c.ID, s.elapsed.Round(time.Millisecond), s.cfgTimeout,
+				))
+			} else {
+				out.unrepairable = append(out.unrepairable, c.ID)
+			}
 		}
 	}
-	return valid, flagged, observedModels, nil
+	return out, nil
+}
+
+type stage3Outcome struct {
+	challenges     []CharterChallenges
+	flagged        []FlaggedOutput
+	timedOut       []string
+	warnings       []string
+	observedModels map[string]string
 }
 
 func runStage3(
@@ -539,10 +780,10 @@ func runStage3(
 	validFindingIDs map[string]struct{},
 	roleConfigs map[string]resolvedRole,
 	maxRepairRetries int,
-) ([]CharterChallenges, []FlaggedOutput, map[string]string, error) {
+) (stage3Outcome, error) {
 	anonJSON, err := json.Marshal(AnonymizeFindings(indexedFindings))
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("stage3: marshal anonymized findings for repair context: %w", err)
+		return stage3Outcome{}, fmt.Errorf("stage3: marshal anonymized findings for repair context: %w", err)
 	}
 	repairContext := string(anonJSON)
 
@@ -555,13 +796,48 @@ func runStage3(
 	}
 
 	type slot struct {
-		ok      bool
-		output  Stage3Output
-		flagged *FlaggedOutput
-		model   string
+		ok         bool
+		output     Stage3Output
+		flagged    *FlaggedOutput
+		model      string
+		timedOut   bool
+		elapsed    time.Duration
+		cfgTimeout string
 	}
 	slots := make([]slot, len(participants))
 	schema := Stage3Schema()
+
+	var progressMu sync.Mutex
+	completedCount := 0
+	timedOutCount := 0
+	total := len(participants)
+	recordProgress := func(timedOut bool) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		if stageCtx.Err() != nil {
+			return
+		}
+		if timedOut {
+			timedOutCount++
+		} else {
+			completedCount++
+		}
+		if req.OnProgress != nil {
+			var msg string
+			if timedOutCount > 0 {
+				msg = fmt.Sprintf("Stage 3: %d/%d reviewers done (%d timed out)", completedCount, total, timedOutCount)
+			} else {
+				msg = fmt.Sprintf("Stage 3: %d/%d reviewers done", completedCount, total)
+			}
+			req.OnProgress(ProgressEvent{
+				Stage:     "stage3",
+				Message:   msg,
+				Completed: completedCount,
+				Total:     total,
+				TimedOut:  timedOutCount,
+			})
+		}
+	}
 
 	var wg sync.WaitGroup
 	for i, c := range participants {
@@ -599,7 +875,8 @@ func runStage3(
 				Timeout:      rc.Timeout,
 			}
 
-			val, model, flagged, err := invokeWithRepair(
+			callStart := time.Now()
+			val, model, flagged, rawForRepair, err := invokeWithRepair(
 				stageCtx,
 				rc.Provider,
 				diag,
@@ -612,42 +889,85 @@ func runStage3(
 				repairContext,
 				maxRepairRetries,
 			)
+			elapsed := time.Since(callStart)
 			if err != nil {
-				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, rc.Provider.Name(), rc.Model, 0, err)
+				if errors.Is(err, provider.ErrTimeout) && ctx.Err() == nil && stageCtx.Err() == nil {
+					cfgTimeout := formatConfiguredTimeout(rc.Timeout)
+					var rawExcerpt string
+					if rawForRepair != "" {
+						rawExcerpt = ExtractRepairPayload(rawForRepair, ExcerptMaxBytes)
+					}
+					fo := &FlaggedOutput{
+						Stage:      "stage3",
+						CharterID:  c.ID,
+						Error:      fmt.Sprintf("provider timeout after %s (configured timeout %s); raise timeout to allow more time", elapsed.Round(time.Millisecond), cfgTimeout),
+						RawExcerpt: rawExcerpt,
+					}
+					slots[i] = slot{
+						flagged:    fo,
+						model:      model,
+						timedOut:   true,
+						elapsed:    elapsed,
+						cfgTimeout: cfgTimeout,
+					}
+					diag.log(diagEvent{
+						Stage:    "stage3",
+						Charter:  c.ID,
+						Provider: rc.Provider.Name(),
+						Model:    model,
+						Duration: elapsed,
+						Status:   "timeout",
+						Err:      err,
+						Excerpt:  rawExcerpt,
+					})
+					recordProgress(true)
+					return
+				}
+				handleWorkerError(ctx, stageCtx, cancel, diag, "stage3", c.ID, rc.Provider.Name(), rc.Model, elapsed, err)
 				return
 			}
 			if flagged != nil {
 				slots[i] = slot{flagged: flagged, model: model}
+				recordProgress(false)
 				return
 			}
 			slots[i] = slot{ok: true, output: val, model: model}
+			recordProgress(false)
 		}()
 	}
 
 	wg.Wait()
 
 	if stageCtx.Err() != nil {
-		return nil, nil, nil, resolveStageError(ctx, stageCtx)
+		return stage3Outcome{}, resolveStageError(ctx, stageCtx)
 	}
 
-	challenges := make([]CharterChallenges, 0, len(participants))
-	var flagged []FlaggedOutput
-	observedModels := make(map[string]string, len(participants))
+	out := stage3Outcome{
+		challenges:     make([]CharterChallenges, 0, len(participants)),
+		observedModels: make(map[string]string, len(participants)),
+	}
 	for i, c := range participants {
 		s := slots[i]
 		if s.model != "" {
-			observedModels[c.ID] = s.model
+			out.observedModels[c.ID] = s.model
 		}
 		if s.ok {
-			challenges = append(challenges, CharterChallenges{
+			out.challenges = append(out.challenges, CharterChallenges{
 				CharterID:  c.ID,
 				Challenges: nonNilSlice(s.output.Challenges),
 			})
 		} else if s.flagged != nil {
-			flagged = append(flagged, *s.flagged)
+			out.flagged = append(out.flagged, *s.flagged)
+			if s.timedOut {
+				out.timedOut = append(out.timedOut, c.ID)
+				out.warnings = append(out.warnings, fmt.Sprintf(
+					"stage3 charter %s timed out after %s (configured timeout %s); challenge round continued without it",
+					c.ID, s.elapsed.Round(time.Millisecond), s.cfgTimeout,
+				))
+			}
 		}
 	}
-	return challenges, flagged, observedModels, nil
+	return out, nil
 }
 
 func runStage4(
@@ -660,6 +980,8 @@ func runStage4(
 	stage3Challenges []CharterChallenges,
 	flagged []FlaggedOutput,
 	warnings []string,
+	stage2TimedOut []string,
+	stage3TimedOut []string,
 	rc resolvedRole,
 	maxRepairRetries int,
 ) (Stage4Output, string, error) {
@@ -676,6 +998,8 @@ func runStage4(
 		Stage3Challenges: stage3Challenges,
 		FlaggedOutputs:   flagged,
 		Warnings:         warnings,
+		Stage2TimedOut:   stage2TimedOut,
+		Stage3TimedOut:   stage3TimedOut,
 	})
 	if err != nil {
 		return Stage4Output{}, "", err
@@ -707,7 +1031,8 @@ func runStage4(
 		Timeout:      rc.Timeout,
 	}
 
-	val, model, flaggedOut, err := invokeWithRepair(
+	callStart := time.Now()
+	val, model, flaggedOut, _, err := invokeWithRepair(
 		ctx,
 		rc.Provider,
 		diag,
@@ -720,12 +1045,21 @@ func runStage4(
 		string(repairCtxJSON),
 		maxRepairRetries,
 	)
+	elapsed := time.Since(callStart)
 	if err != nil {
+		if errors.Is(err, provider.ErrTimeout) && ctx.Err() == nil {
+			cfgTimeout := formatConfiguredTimeout(rc.Timeout)
+			err = fmt.Errorf(
+				"stage=stage4 charter=%s: provider timeout after %s (configured timeout %s); raise timeout to allow more time: %w",
+				adjudicatorRoleID, elapsed.Round(time.Millisecond), cfgTimeout, err,
+			)
+		}
 		diag.log(diagEvent{
 			Stage:    "stage4",
 			Charter:  adjudicatorRoleID,
 			Provider: rc.Provider.Name(),
 			Model:    rc.Model,
+			Duration: elapsed,
 			Status:   "error",
 			Err:      err,
 		})
@@ -860,7 +1194,7 @@ func invokeWithRepair[T any](
 	validate func(raw []byte) (T, error),
 	repairStageContext string,
 	maxRepairRetries int,
-) (T, string, *FlaggedOutput, error) {
+) (T, string, *FlaggedOutput, string, error) {
 	var zero T
 	start := time.Now()
 	resp, err := prov.Invoke(ctx, invokeReq)
@@ -884,13 +1218,13 @@ func invokeWithRepair[T any](
 				Duration: lastDur,
 				Status:   "ok",
 			})
-			return val, model, nil, nil
+			return val, model, nil, "", nil
 		}
 		validationErr = verr
 		rawForRepair = resp.Content
 	} else {
 		if !isRepairableValidationError(err) {
-			return zero, model, nil, err
+			return zero, model, nil, "", err
 		}
 		validationErr = err
 		rawForRepair = extractRawFromValidationError(err, "")
@@ -911,7 +1245,7 @@ func invokeWithRepair[T any](
 
 		repairUser, berr := BuildRepairUserPrompt(stage, validationErr, rawForRepair, repairStageContext)
 		if berr != nil {
-			return zero, model, nil, berr
+			return zero, model, nil, rawForRepair, berr
 		}
 
 		repairReq := provider.InvokeRequest{
@@ -942,14 +1276,16 @@ func invokeWithRepair[T any](
 					Duration: lastDur,
 					Status:   "repaired",
 				})
-				return val, model, nil, nil
+				return val, model, nil, "", nil
 			}
 			validationErr = verr
 			rawForRepair = repairResp.Content
 		} else {
-			// Runtime/transport/timeout/cancellation error during repair MUST fail fast.
+			// Runtime/transport/timeout/cancellation error during repair returns
+			// rawForRepair so callers can degrade timeouts with the prior excerpt
+			// while still failing fast on fatal errors.
 			if !isRepairableValidationError(rerr) {
-				return zero, model, nil, rerr
+				return zero, model, nil, rawForRepair, rerr
 			}
 			validationErr = rerr
 			rawForRepair = extractRawFromValidationError(rerr, "")
@@ -973,5 +1309,5 @@ func invokeWithRepair[T any](
 		Err:      validationErr,
 		Excerpt:  excerpt,
 	})
-	return zero, model, flagged, nil
+	return zero, model, flagged, "", nil
 }

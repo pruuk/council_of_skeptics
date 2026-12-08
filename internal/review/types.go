@@ -327,6 +327,16 @@ type RoleProvider struct {
 	Timeout  time.Duration
 }
 
+// ProgressEvent describes a stage transition or per-reviewer completion update
+// emitted via Request.OnProgress.
+type ProgressEvent struct {
+	Stage     string
+	Message   string
+	Completed int // reviewers completed cleanly (valid or flagged, excluding timed-out)
+	Total     int // total reviewers in current stage (0 for stage transitions)
+	TimedOut  int // reviewers timed out in current stage
+}
+
 // Request configures an end-to-end Stages 2–4 review execution.
 type Request struct {
 	Mode             evidence.Mode
@@ -341,11 +351,12 @@ type Request struct {
 	Estimate         *EstimateSummary
 	MaxConcurrency   int  // 0 = all selected charters
 	MaxRepairRetries *int // nil defaults to 1; valid range [0, 3]
+	InitialWarnings  []string
 	Stderr           io.Writer
-	// OnProgress is an optional callback invoked synchronously from Run's
-	// orchestrator goroutine at stage transitions ("stage2", "stage3" when not
-	// skipped, and "stage4").
-	OnProgress func(stage, message string)
+	// OnProgress is an optional callback invoked with mutex-serialized stage
+	// transitions ("stage2", "stage3" when not skipped, and "stage4") and
+	// per-reviewer completion updates during Stage 2 and Stage 3.
+	OnProgress func(ProgressEvent)
 }
 
 // Result is the canonical normalized output of a completed review run.

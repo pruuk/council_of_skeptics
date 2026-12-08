@@ -364,13 +364,13 @@ func TestSkepticsReviewProgressMonotonicStage3Skip(t *testing.T) {
 	fb := &fakeBackend{
 		reviewFn: func(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
 			if req.OnProgress != nil {
-				req.OnProgress("stage1", "staged")
-				req.OnProgress("stage2", "stage 2")
+				req.OnProgress(review.ProgressEvent{Stage: "stage1", Message: "staged"})
+				req.OnProgress(review.ProgressEvent{Stage: "stage2", Message: "stage 2"})
 				// Simulate duplicate/out-of-order emission (must be ignored by monotonic guard)
-				req.OnProgress("stage2", "duplicate")
-				req.OnProgress("stage1", "out of order")
+				req.OnProgress(review.ProgressEvent{Stage: "stage2", Message: "duplicate"})
+				req.OnProgress(review.ProgressEvent{Stage: "stage1", Message: "out of order"})
 				// Skip stage3 intentionally (0 findings / 1 charter)
-				req.OnProgress("stage4", "adjudication")
+				req.OnProgress(review.ProgressEvent{Stage: "stage4", Message: "adjudication"})
 			}
 			return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
 		},

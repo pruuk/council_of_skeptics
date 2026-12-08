@@ -31,6 +31,7 @@ type EstimateSelectionJSON struct {
 	Provider       string   `json:"provider,omitempty"`
 	Model          string   `json:"model,omitempty"`
 	Access         string   `json:"access,omitempty"`
+	Timeout        string   `json:"timeout,omitempty"`
 }
 
 // EstimateJSON is the structured JSON output contract for `skeptics estimate --json`
@@ -42,6 +43,8 @@ type EstimateJSON struct {
 	ResolvedAccess     string                  `json:"resolved_access"`
 	Provider           string                  `json:"provider"`
 	ScopeTier          string                  `json:"scope_tier"`
+	EffectiveTimeout   string                  `json:"effective_timeout,omitempty"`
+	Warnings           []string                `json:"warnings,omitempty"`
 	MaxReviewers       int                     `json:"max_reviewers"`
 	Metrics            EstimateMetricsJSON     `json:"metrics"`
 	MatchedSignals     []string                `json:"matched_signals"`
@@ -148,6 +151,9 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 			}
 			if withRoleMeta {
 				item.Provider, item.Model, item.Access = panel.resolveRoleInfo(s.CharterID)
+				if _, rc := panel.resolveRole(s.CharterID); rc.Timeout > 0 {
+					item.Timeout = rc.Timeout.String()
+				}
 			}
 			out[i] = item
 		}
@@ -163,6 +169,10 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 		repoCharters = []string{}
 	}
 	adjProv, adjModel, adjAccess := panel.resolveRoleInfo(adjudicatorRoleID)
+	var adjTimeout string
+	if _, adjCfg := panel.resolveRole(adjudicatorRoleID); adjCfg.Timeout > 0 {
+		adjTimeout = adjCfg.Timeout.String()
+	}
 	adjudicator := &EstimateSelectionJSON{
 		CharterID:      adjudicatorRoleID,
 		Group:          adjudicatorRoleID,
@@ -172,16 +182,28 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 		Provider:       adjProv,
 		Model:          adjModel,
 		Access:         adjAccess,
+		Timeout:        adjTimeout,
+	}
+
+	var effTimeout string
+	if panel.provCfg.Timeout > 0 {
+		effTimeout = panel.provCfg.Timeout.String()
+	}
+	var warnings []string
+	if len(panel.timeoutWarnings) > 0 {
+		warnings = append([]string(nil), panel.timeoutWarnings...)
 	}
 
 	return EstimateJSON{
-		Mode:            string(est.EffectiveMode),
-		RecommendedMode: string(est.RecommendedMode),
-		TargetKind:      string(est.TargetKind),
-		ResolvedAccess:  resolvedAccess,
-		Provider:        panel.aggregateProviderSummary(),
-		ScopeTier:       string(est.ScopeTier),
-		MaxReviewers:    est.MaxReviewers,
+		Mode:             string(est.EffectiveMode),
+		RecommendedMode:  string(est.RecommendedMode),
+		TargetKind:       string(est.TargetKind),
+		ResolvedAccess:   resolvedAccess,
+		Provider:         panel.aggregateProviderSummary(),
+		ScopeTier:        string(est.ScopeTier),
+		EffectiveTimeout: effTimeout,
+		Warnings:         warnings,
+		MaxReviewers:     est.MaxReviewers,
 		Metrics: EstimateMetricsJSON{
 			TargetFiles: est.Metrics.TargetFiles,
 			DiffFiles:   est.Metrics.DiffFiles,

@@ -111,28 +111,38 @@ func deriveReportLocation(resolvedRepo string, resolvedTargets []string) (baseDi
 		return baseDir, "diff", nil
 
 	case 1:
-		target := filepath.Clean(resolvedTargets[0])
-		info, statErr := os.Stat(target)
-		if statErr == nil && info.IsDir() {
-			return target, sanitizeReportStem(filepath.Base(target)), nil
-		}
-		base := filepath.Base(target)
-		ext := filepath.Ext(base)
-		if ext != "" && len(ext) < len(base) {
-			base = strings.TrimSuffix(base, ext)
-		}
-		return filepath.Dir(target), sanitizeReportStem(base), nil
+		baseDir, stem = targetDirAndStem(resolvedTargets[0])
+		return baseDir, stem, nil
 
 	default:
-		first := filepath.Clean(resolvedTargets[0])
-		info, statErr := os.Stat(first)
-		if statErr == nil && info.IsDir() {
-			baseDir = first
-		} else {
-			baseDir = filepath.Dir(first)
+		baseDir, firstStem := targetDirAndStem(resolvedTargets[0])
+		suffix := fmt.Sprintf("-plus-%d", len(resolvedTargets)-1)
+		maxFirst := maxReportStemLen - len(suffix)
+		if maxFirst < 1 {
+			return baseDir, "review", nil
 		}
-		return baseDir, "review", nil
+		if len(firstStem) > maxFirst {
+			firstStem = strings.TrimRight(firstStem[:maxFirst], ".-")
+		}
+		if firstStem == "" {
+			firstStem = "review"
+		}
+		return baseDir, firstStem + suffix, nil
 	}
+}
+
+func targetDirAndStem(rawTarget string) (baseDir, stem string) {
+	target := filepath.Clean(rawTarget)
+	info, statErr := os.Stat(target)
+	if statErr == nil && info.IsDir() {
+		return target, sanitizeReportStem(filepath.Base(target))
+	}
+	base := filepath.Base(target)
+	ext := filepath.Ext(base)
+	if ext != "" && len(ext) < len(base) {
+		base = strings.TrimSuffix(base, ext)
+	}
+	return filepath.Dir(target), sanitizeReportStem(base)
 }
 
 func sanitizeReportStem(raw string) string {

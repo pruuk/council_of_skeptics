@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/pruuk/council_of_skeptics/internal/config"
+	"github.com/pruuk/council_of_skeptics/internal/estimator"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -254,8 +256,10 @@ func TestReviewOnProgressSequence(t *testing.T) {
 			Mode:     "bar",
 			Targets:  []string{specFile},
 			Charters: []string{"intent-requirements", "hostile-generalist"},
-			OnProgress: func(stage, _ string) {
-				stages = append(stages, stage)
+			OnProgress: func(ev review.ProgressEvent) {
+				if len(stages) == 0 || stages[len(stages)-1] != ev.Stage {
+					stages = append(stages, ev.Stage)
+				}
 			},
 		}, io.Discard)
 		if err != nil {
@@ -275,8 +279,10 @@ func TestReviewOnProgressSequence(t *testing.T) {
 			Mode:     "bar",
 			Targets:  []string{specFile},
 			Charters: []string{"intent-requirements"},
-			OnProgress: func(stage, _ string) {
-				stages = append(stages, stage)
+			OnProgress: func(ev review.ProgressEvent) {
+				if len(stages) == 0 || stages[len(stages)-1] != ev.Stage {
+					stages = append(stages, ev.Stage)
+				}
 			},
 		}, io.Discard)
 		if err != nil {
@@ -587,4 +593,442 @@ func TestLoadTwoPhaseConfigCARToBARDowngradeDoesNotResolveRepoRules(t *testing.T
 			t.Fatalf("relative cfg.Rules was resolved against repo root after CAR->BAR downgrade: %q", rp)
 		}
 	}
+}
+
+type recordingFakeProvider struct {
+	name     string
+	caps     provider.Capabilities
+	inner    *provider.MockProvider
+	mu       sync.Mutex
+	requests []provider.InvokeRequest
+}
+
+func (p *recordingFakeProvider) Name() string { return p.name }
+
+func (p *recordingFakeProvider) Capabilities() provider.Capabilities { return p.caps }
+
+func (p *recordingFakeProvider) Invoke(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+	p.mu.Lock()
+	p.requests = append(p.requests, req)
+	p.mu.Unlock()
+	resp, err := p.inner.Invoke(ctx, req)
+	if err != nil {
+		return provider.InvokeResponse{}, err
+	}
+	return resp, nil
+}
+
+func (p *recordingFakeProvider) Requests() []provider.InvokeRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]provider.InvokeRequest, len(p.requests))
+	copy(out, p.requests)
+	return out
+}
+
+func writeLargeSpecFixture(t *testing.T, dir string) string {
+	t.Helper()
+	// >128 KiB so Estimator classifies as ScopeLarge.
+	var b strings.Builder
+	b.WriteString("# Large Architecture Spec\n\n")
+	chunk := "Requirement details covering authentication, database schema, concurrency, and error handling.\n"
+	for b.Len() < 140*1024 {
+		b.WriteString(chunk)
+	}
+	return writeTestFile(t, filepath.Join(dir, "large_spec.md"), b.String())
+}
+
+func TestResolveEffectiveTimeoutMatrix(t *testing.T) {
+	cases := []struct {
+		name        string
+		base        time.Duration
+		provider    string
+		explicit    bool
+		tier        estimator.ScopeTier
+		wantTimeout time.Duration
+		wantWarn    bool
+	}{
+		{
+			name:        "default claude small stays 3m",
+			base:        3 * time.Minute,
+			provider:    "claude",
+			explicit:    false,
+			tier:        estimator.ScopeSmall,
+			wantTimeout: 3 * time.Minute,
+		},
+		{
+			name:        "default claude standard scales 3m to 5m",
+			base:        3 * time.Minute,
+			provider:    "claude",
+			explicit:    false,
+			tier:        estimator.ScopeStandard,
+			wantTimeout: 5 * time.Minute,
+		},
+		{
+			name:        "default claude large scales 3m to 10m",
+			base:        3 * time.Minute,
+			provider:    "claude",
+			explicit:    false,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 10 * time.Minute,
+		},
+		{
+			name:        "overnight ollama large scales 5m to 10m",
+			base:        5 * time.Minute,
+			provider:    "ollama",
+			explicit:    false,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 10 * time.Minute,
+		},
+		{
+			name:        "overnight ollama small keeps 5m (> 3m)",
+			base:        5 * time.Minute,
+			provider:    "ollama",
+			explicit:    false,
+			tier:        estimator.ScopeSmall,
+			wantTimeout: 5 * time.Minute,
+		},
+		{
+			name:        "mock ci large stays unscaled 30s with no warning",
+			base:        30 * time.Second,
+			provider:    "mock",
+			explicit:    false,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 30 * time.Second,
+		},
+		{
+			name:        "mock explicit short stays unscaled with no warning",
+			base:        10 * time.Second,
+			provider:    "mock",
+			explicit:    true,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 10 * time.Second,
+		},
+		{
+			name:        "explicit below recommended warns without bumping",
+			base:        3 * time.Minute,
+			provider:    "claude",
+			explicit:    true,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 3 * time.Minute,
+			wantWarn:    true,
+		},
+		{
+			name:        "explicit equal to recommended is clean",
+			base:        10 * time.Minute,
+			provider:    "claude",
+			explicit:    true,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 10 * time.Minute,
+		},
+		{
+			name:        "explicit zero handled cleanly without warning",
+			base:        0,
+			provider:    "claude",
+			explicit:    true,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTimeout, gotWarn := ResolveEffectiveTimeout(tc.base, tc.provider, tc.explicit, tc.tier)
+			if gotTimeout != tc.wantTimeout {
+				t.Errorf("timeout = %s, want %s", gotTimeout, tc.wantTimeout)
+			}
+			if tc.wantWarn && gotWarn == "" {
+				t.Errorf("expected non-empty warning, got empty")
+			}
+			if !tc.wantWarn && gotWarn != "" {
+				t.Errorf("expected empty warning, got %q", gotWarn)
+			}
+		})
+	}
+
+	t.Run("Service.Estimate default daytime on large scope scales to 10m0s with 0 warnings and per-role timeouts", func(t *testing.T) {
+		dir := t.TempDir()
+		largeSpec := writeLargeSpecFixture(t, dir)
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "daytime",
+			Mode:    "bar",
+			Targets: []string{largeSpec},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate failed: %v", err)
+		}
+		if est.ScopeTier != string(estimator.ScopeLarge) {
+			t.Fatalf("ScopeTier = %q, want large", est.ScopeTier)
+		}
+		if est.EffectiveTimeout != "10m0s" {
+			t.Errorf("EffectiveTimeout = %q, want 10m0s", est.EffectiveTimeout)
+		}
+		if len(est.Warnings) != 0 {
+			t.Errorf("Warnings = %v, want empty", est.Warnings)
+		}
+		for _, sel := range est.Selected {
+			if sel.Timeout != "10m0s" {
+				t.Errorf("selected %q Timeout = %q, want 10m0s", sel.CharterID, sel.Timeout)
+			}
+		}
+		if est.Adjudicator == nil || est.Adjudicator.Timeout != "10m0s" {
+			t.Errorf("Adjudicator = %+v, want Timeout=10m0s", est.Adjudicator)
+		}
+	})
+
+	t.Run("Service.Estimate explicit short timeout on large scope warns without bumping", func(t *testing.T) {
+		dir := t.TempDir()
+		largeSpec := writeLargeSpecFixture(t, dir)
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "daytime",
+			Mode:    "bar",
+			Targets: []string{largeSpec},
+			Timeout: 3 * time.Minute,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate failed: %v", err)
+		}
+		if est.EffectiveTimeout != "3m0s" {
+			t.Errorf("EffectiveTimeout = %q, want 3m0s", est.EffectiveTimeout)
+		}
+		if len(est.Warnings) != 1 || !strings.Contains(est.Warnings[0], "3m0s") || !strings.Contains(est.Warnings[0], "10m0s") {
+			t.Errorf("Warnings = %v, want 1 warning mentioning 3m0s and 10m0s", est.Warnings)
+		}
+	})
+
+	t.Run("Service.Estimate ci mock profile on large scope stays 30s with 0 warnings", func(t *testing.T) {
+		dir := t.TempDir()
+		largeSpec := writeLargeSpecFixture(t, dir)
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Mode:    "bar",
+			Targets: []string{largeSpec},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate failed: %v", err)
+		}
+		if est.EffectiveTimeout != "30s" {
+			t.Errorf("EffectiveTimeout = %q, want 30s", est.EffectiveTimeout)
+		}
+		if len(est.Warnings) != 0 {
+			t.Errorf("Warnings = %v, want empty", est.Warnings)
+		}
+	})
+}
+
+func TestReviewAppliesScaledTimeoutToNonMockProvider(t *testing.T) {
+	dir := t.TempDir()
+	largeSpec := writeLargeSpecFixture(t, dir)
+	charters := []string{"intent-requirements", "security-abuse"}
+	stage2Schema := review.Stage2Schema()
+	stage3Schema := review.Stage3Schema()
+	stage4Schema := review.Stage4Schema()
+
+	newRecordingService := func(t *testing.T) (*Service, *[]*recordingFakeProvider) {
+		t.Helper()
+		s := newTestService(t)
+		var mu sync.Mutex
+		var created []*recordingFakeProvider
+		s.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			rec := &recordingFakeProvider{
+				name:  cfg.Provider,
+				caps:  provider.Capabilities{SupportsReadOnlyTools: false},
+				inner: provider.NewMockProvider(*DefaultReviewMockConfig(func() []string { return charters })),
+			}
+			mu.Lock()
+			created = append(created, rec)
+			mu.Unlock()
+			return rec, nil
+		}
+		return s, &created
+	}
+
+	assertAllStageTimeouts := func(t *testing.T, providers []*recordingFakeProvider, want time.Duration) {
+		t.Helper()
+		var s2, s3, s4 int
+		for _, p := range providers {
+			for _, req := range p.Requests() {
+				switch {
+				case bytes.Equal(req.JSONSchema, stage2Schema):
+					s2++
+				case bytes.Equal(req.JSONSchema, stage3Schema):
+					s3++
+				case bytes.Equal(req.JSONSchema, stage4Schema):
+					s4++
+				}
+				if req.Timeout != want {
+					t.Errorf("provider %q InvokeRequest.Timeout = %s, want %s", p.name, req.Timeout, want)
+				}
+			}
+		}
+		if s2 != len(charters) || s3 != len(charters) || s4 != 1 {
+			t.Fatalf("unexpected stage call counts: stage2=%d stage3=%d stage4=%d (want %d/%d/1)", s2, s3, s4, len(charters), len(charters))
+		}
+	}
+
+	t.Run("default daytime profile scales to 10m on Stage 2, 3, and 4", func(t *testing.T) {
+		s, created := newRecordingService(t)
+		out, err := s.Review(context.Background(), ReviewRequest{
+			Profile:  "daytime",
+			Mode:     "bar",
+			Targets:  []string{largeSpec},
+			Charters: charters,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		assertAllStageTimeouts(t, *created, 10*time.Minute)
+		for _, w := range out.Result.Warnings {
+			if strings.Contains(w, "explicit timeout") {
+				t.Errorf("unexpected explicit timeout warning on default profile: %q", w)
+			}
+		}
+	})
+
+	t.Run("per-role provider scales roleProviders Timeout to 10m on Stage 2, 3, and 4", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "roles.yaml"), `
+profiles:
+  daytime:
+    provider: claude
+    roles:
+      intent-requirements:
+        model: claude-opus-4-6
+      adjudicator:
+        model: claude-opus-4-6
+`)
+		s, created := newRecordingService(t)
+		out, err := s.Review(context.Background(), ReviewRequest{
+			ConfigPath: cfgPath,
+			Profile:    "daytime",
+			Mode:       "bar",
+			Targets:    []string{largeSpec},
+			Charters:   charters,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		assertAllStageTimeouts(t, *created, 10*time.Minute)
+		for _, w := range out.Result.Warnings {
+			if strings.Contains(w, "explicit timeout") {
+				t.Errorf("unexpected explicit timeout warning on implicit-timeout role profile: %q", w)
+			}
+		}
+	})
+
+	t.Run("direct --provider claude scales to 10m on Stage 2, 3, and 4", func(t *testing.T) {
+		s, created := newRecordingService(t)
+		out, err := s.Review(context.Background(), ReviewRequest{
+			Provider: "claude",
+			Mode:     "bar",
+			Targets:  []string{largeSpec},
+			Charters: charters,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		assertAllStageTimeouts(t, *created, 10*time.Minute)
+		for _, w := range out.Result.Warnings {
+			if strings.Contains(w, "explicit timeout") {
+				t.Errorf("unexpected explicit timeout warning on direct provider: %q", w)
+			}
+		}
+	})
+
+	t.Run("explicit timeout 3m in YAML keeps 3m and surfaces warning in Result.Warnings", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "explicit_timeout.yaml"), `
+profiles:
+  daytime:
+    provider: claude
+    timeout: 3m
+`)
+		s, created := newRecordingService(t)
+		out, err := s.Review(context.Background(), ReviewRequest{
+			ConfigPath: cfgPath,
+			Profile:    "daytime",
+			Mode:       "bar",
+			Targets:    []string{largeSpec},
+			Charters:   charters,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		assertAllStageTimeouts(t, *created, 3*time.Minute)
+		foundWarn := false
+		for _, w := range out.Result.Warnings {
+			if strings.Contains(w, "explicit timeout 3m0s") && strings.Contains(w, "10m0s") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Errorf("expected explicit timeout warning in Result.Warnings, got %v", out.Result.Warnings)
+		}
+	})
+}
+
+func TestProbeIsolationNote(t *testing.T) {
+	t.Run("BAR probe includes BAR isolation_note", func(t *testing.T) {
+		s := newTestService(t)
+		res, err := s.Probe(context.Background(), ProbeRequest{
+			Profile: "ci",
+			Mode:    "bar",
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Probe BAR failed: %v", err)
+		}
+		want := "BAR probe verifies provider connectivity and isolation flags with an empty workspace; nonce verification applies to CAR mode only."
+		if res.IsolationNote != want {
+			t.Errorf("BAR IsolationNote = %q, want %q", res.IsolationNote, want)
+		}
+	})
+
+	t.Run("CAR probe inline includes CAR isolation_note", func(t *testing.T) {
+		s := newTestService(t)
+		res, err := s.Probe(context.Background(), ProbeRequest{
+			Profile: "ci",
+			Mode:    "car",
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Probe CAR inline failed: %v", err)
+		}
+		want := "CAR probe verified staged nonce readback via inline."
+		if res.IsolationNote != want {
+			t.Errorf("CAR inline IsolationNote = %q, want %q", res.IsolationNote, want)
+		}
+	})
+
+	t.Run("CAR probe read-only-tools includes CAR isolation_note", func(t *testing.T) {
+		s := newTestService(t)
+		s.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				SupportsReadOnlyTools: true,
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					data, err := os.ReadFile(filepath.Join(req.WorkspaceDir, "targets", "01-probe_token.txt"))
+					if err != nil {
+						return "", err
+					}
+					tok, ok := ExtractProbeToken(string(data))
+					if !ok {
+						return "", fmt.Errorf("missing PROBE_TOKEN")
+					}
+					b, err := json.Marshal(map[string]string{"status": "ok", "token": tok})
+					return string(b), err
+				},
+			}), nil
+		}
+		res, err := s.Probe(context.Background(), ProbeRequest{
+			Profile: "ci",
+			Mode:    "car",
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Probe CAR read-only-tools failed: %v", err)
+		}
+		want := "CAR probe verified staged nonce readback via read-only-tools."
+		if res.IsolationNote != want {
+			t.Errorf("CAR read-only-tools IsolationNote = %q, want %q", res.IsolationNote, want)
+		}
+	})
 }

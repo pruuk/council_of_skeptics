@@ -584,4 +584,29 @@ func TestEstimateMixedProfileTextAndJSON(t *testing.T) {
 			t.Fatalf("expected zero workspace staged, got %q", observedWS)
 		}
 	})
+
+	t.Run("text output prints Timeout and Warnings for explicit short timeout on large scope", func(t *testing.T) {
+		largeDir := t.TempDir()
+		var b strings.Builder
+		b.WriteString("# Large Spec\n\n")
+		for b.Len() < 140*1024 {
+			b.WriteString("Detailed specification requirements for large scope testing.\n")
+		}
+		largeSpec := writeTestFile(t, filepath.Join(largeDir, "large_spec.md"), b.String())
+
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--profile", "daytime", "--target", largeSpec, "--timeout", "3m",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("estimate text failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{"Timeout: 3m0s", "Warnings:", "explicit timeout 3m0s is below recommended 10m0s for large scope"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("estimate text output missing %q:\n%s", want, out)
+			}
+		}
+	})
 }

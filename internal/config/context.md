@@ -14,7 +14,7 @@ Deliberately does **not** own provider execution (`internal/provider`), evidence
 ## Invariants & Guards
 - **6-layer precedence (later overrides earlier):** built-in defaults → user config (`os.UserConfigDir()/skeptics/config.yaml`) → repo-local `<RepoRoot>/skeptics.yaml` (CAR only) → explicit `--config` → env vars → CLI/MCP overrides.
 - **Untrusted repo config boundary (`secerr.ErrTrustBoundary`):** Repo-local `skeptics.yaml` is only loaded when trusted layers resolve to CAR (`AllowRepoConfig == true`). It is read via `internal/safeyaml` (64 KiB cap, non-symlink, single-doc, no YAML aliases) and restricted to 3 fields (`default_mode`, `rules`, `extra_exclude_globs`). If it downgrades `default_mode` to `bar`, `RepoDowngradedToBAR` is set and its `rules` / `extra_exclude_globs` are discarded.
-- **Role inheritance (`Profile.ResolveRole`):** Same-provider roles inherit unset `Model`, `Timeout`, and provider options; cross-provider roles drop parent `Model` and parent provider options so each provider must declare valid settings.
+- **Role inheritance (`Profile.ResolveRole`):** Same-provider roles inherit unset `Model`, `Timeout`, `timeoutSet` (`TimeoutExplicitlySet()`), and provider options; cross-provider roles drop parent `Model`, `Timeout`, `timeoutSet`, and parent provider options (falling back to `defaultProfileTimeout` with `timeoutSet=false` unless the role itself or CLI `--timeout` set `Timeout`). Built-in profiles in `DefaultConfig()` have `TimeoutExplicitlySet() == false`; `applyCLIOverrides` marks both the profile and every role (including cross-provider roles) as `timeoutSet=true` when `CLI.Timeout != 0`.
 - **Acyclic imports:** Imports only `internal/safeyaml`, `internal/secerr`, stdlib, and `gopkg.in/yaml.v3`.
 
 ## Testing Notes

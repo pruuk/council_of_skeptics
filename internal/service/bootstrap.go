@@ -21,6 +21,46 @@ import (
 
 const adjudicatorRoleID = "adjudicator"
 
+// RecommendedTimeoutForScope returns the recommended per-provider-call timeout
+// floor for a detected Estimator scope tier.
+func RecommendedTimeoutForScope(tier estimator.ScopeTier) time.Duration {
+	switch tier {
+	case estimator.ScopeSmall:
+		return 3 * time.Minute
+	case estimator.ScopeStandard:
+		return 5 * time.Minute
+	case estimator.ScopeLarge:
+		return 10 * time.Minute
+	default:
+		return 5 * time.Minute
+	}
+}
+
+// ResolveEffectiveTimeout resolves the effective per-provider-call timeout for a
+// provider and scope tier, plus an optional warning when an explicitly pinned
+// timeout is below the recommended floor.
+//
+// Rules:
+//   - providerName == "mock" never scales and never warns.
+//   - When explicit is false, returns max(base, RecommendedTimeoutForScope(tier)) with no warning.
+//   - When explicit is true, never bumps base; returns a warning iff base > 0 && base < recommended.
+func ResolveEffectiveTimeout(base time.Duration, providerName string, explicit bool, tier estimator.ScopeTier) (time.Duration, string) {
+	if providerName == string(config.ProviderMock) {
+		return base, ""
+	}
+	recommended := RecommendedTimeoutForScope(tier)
+	if !explicit {
+		if base < recommended {
+			return recommended, ""
+		}
+		return base, ""
+	}
+	if base > 0 && base < recommended {
+		return base, fmt.Sprintf("explicit timeout %s is below recommended %s for %s scope; consider raising --timeout / timeout", base, recommended, tier)
+	}
+	return base, ""
+}
+
 func newRetryObserver(w io.Writer, roleName, provName string) provider.RetryObserver {
 	if w == nil {
 		return nil
@@ -405,6 +445,7 @@ type preparedReviewPanel struct {
 	prov             provider.Provider
 	roleConfigs      map[string]provider.ProviderConfig
 	roleProviders    map[string]review.RoleProvider
+	timeoutWarnings  []string
 	maxConcurrency   int
 	accessPolicy     review.AccessPolicy
 	toolPolicy       provider.ToolPolicy
@@ -554,21 +595,27 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 
 	var roleConfigs map[string]provider.ProviderConfig
 	var roleProviders map[string]review.RoleProvider
+	var roleTimeoutExplicit map[string]bool
+	var roleNames []string
+	provTimeoutExplicit := opts.pp.timeout != 0
 	if opts.pp.provider == "" {
 		prof, err := loaded.cfg.ResolveProfile(opts.pp.profile)
 		if err != nil {
 			return nil, err
 		}
+		provTimeoutExplicit = prof.TimeoutExplicitlySet()
 		if len(prof.Roles) > 0 {
 			roleConfigs = make(map[string]provider.ProviderConfig, len(prof.Roles))
 			roleProviders = make(map[string]review.RoleProvider, len(prof.Roles))
-			roleNames := make([]string, 0, len(prof.Roles))
+			roleTimeoutExplicit = make(map[string]bool, len(prof.Roles))
+			roleNames = make([]string, 0, len(prof.Roles))
 			for rn := range prof.Roles {
 				roleNames = append(roleNames, rn)
 			}
 			sort.Strings(roleNames)
 			for _, rn := range roleNames {
 				resolvedRoleProf := prof.ResolveRole(rn)
+				roleTimeoutExplicit[rn] = resolvedRoleProf.TimeoutExplicitlySet()
 				rc := profileToProviderConfig(resolvedRoleProf)
 				attachReviewMock(&rc)
 				rawRP, err := factory(rc)
@@ -698,6 +745,52 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		selectedIDs = append(selectedIDs, c.ID)
 	}
 
+	// Post-estimate scope-aware timeout resolution for default provider and all role overrides.
+	var timeoutWarnings []string
+	seenWarnings := make(map[string]struct{})
+	addTimeoutWarning := func(w string) {
+		if w == "" {
+			return
+		}
+		if _, dup := seenWarnings[w]; dup {
+			return
+		}
+		seenWarnings[w] = struct{}{}
+		timeoutWarnings = append(timeoutWarnings, w)
+	}
+
+	effDefaultTimeout, defaultWarn := ResolveEffectiveTimeout(provCfg.Timeout, provCfg.Provider, provTimeoutExplicit, estRes.ScopeTier)
+	provCfg.Timeout = effDefaultTimeout
+	if provCfg.CLI != nil {
+		provCfg.CLI.DefaultTimeout = effDefaultTimeout
+	}
+	addTimeoutWarning(defaultWarn)
+
+	roleWarnByName := make(map[string]string, len(roleNames))
+	for _, rn := range roleNames {
+		rc := roleConfigs[rn]
+		effRoleTimeout, rw := ResolveEffectiveTimeout(rc.Timeout, rc.Provider, roleTimeoutExplicit[rn], estRes.ScopeTier)
+		rc.Timeout = effRoleTimeout
+		if rc.CLI != nil {
+			rc.CLI.DefaultTimeout = effRoleTimeout
+		}
+		roleConfigs[rn] = rc
+		rp := roleProviders[rn]
+		rp.Timeout = effRoleTimeout
+		roleProviders[rn] = rp
+		if rw != "" {
+			roleWarnByName[rn] = rw
+		}
+	}
+	for _, c := range selectedCharters {
+		if rw, ok := roleWarnByName[c.ID]; ok {
+			addTimeoutWarning(rw)
+		}
+	}
+	if rw, ok := roleWarnByName[adjudicatorRoleID]; ok {
+		addTimeoutWarning(rw)
+	}
+
 	// Stage 2/3 provider-aware default MaxConcurrency: 1 if any active Stage 2/3
 	// charter resolves to ollama, else 3 (unless explicitly set via caller or config).
 	maxConcurrency := loaded.cfg.MaxConcurrency
@@ -723,6 +816,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		prov:             prov,
 		roleConfigs:      roleConfigs,
 		roleProviders:    roleProviders,
+		timeoutWarnings:  timeoutWarnings,
 		maxConcurrency:   maxConcurrency,
 		accessPolicy:     opts.accessPolicy,
 		toolPolicy:       toolPolicy,

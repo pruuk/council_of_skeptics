@@ -149,6 +149,10 @@ func RenderMarkdown(res review.Result) string {
 		b.WriteString("\n## Flagged / Unrepairable Outputs\n")
 		for _, f := range norm.Flagged {
 			fmt.Fprintf(&b, "\n### %s — %s\n", f.Stage, f.CharterID)
+			if strings.TrimSpace(f.RawExcerpt) == "" {
+				fmt.Fprintf(&b, "- **Error:** %s\n", f.Error)
+				continue
+			}
 			fmt.Fprintf(&b, "- **Error:** %s\n\n", f.Error)
 			excerpt := review.TruncateUTF8(f.RawExcerpt, review.ExcerptMaxBytes)
 			fence := dynamicCodeFence(excerpt)

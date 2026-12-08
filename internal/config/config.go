@@ -123,6 +123,13 @@ type RoleOverride struct {
 	// cliSupportsReadOnlyToolsSet tracks whether SupportsReadOnlyTools was explicitly
 	// set in YAML so explicit false overrides parent true while unset inherits parent.
 	cliSupportsReadOnlyToolsSet bool `yaml:"-"`
+	// timeoutSet tracks whether Timeout was explicitly configured via YAML or CLI override.
+	timeoutSet bool `yaml:"-"`
+}
+
+// TimeoutExplicitlySet reports whether Timeout was explicitly set via YAML or CLI override.
+func (r RoleOverride) TimeoutExplicitlySet() bool {
+	return r.timeoutSet
 }
 
 // Profile defines a named provider configuration.
@@ -135,6 +142,14 @@ type Profile struct {
 	Ollama   OllamaOptions           `yaml:"ollama,omitempty"`
 	CLI      CustomCLIOptions        `yaml:"cli,omitempty"`
 	Roles    map[string]RoleOverride `yaml:"roles,omitempty"`
+
+	// timeoutSet tracks whether Timeout was explicitly configured via YAML or CLI override.
+	timeoutSet bool `yaml:"-"`
+}
+
+// TimeoutExplicitlySet reports whether Timeout was explicitly set via YAML or CLI override.
+func (p Profile) TimeoutExplicitlySet() bool {
+	return p.timeoutSet
 }
 
 // StagingCaps holds resource caps for Stage 1 evidence staging and inline packing.
@@ -256,20 +271,23 @@ func (c *Config) ResolveProfile(name string) (Profile, error) {
 
 // ResolveRole resolves the effective Profile for a given role (charter ID or "adjudicator").
 // When the role is absent, returns a copy of p with Roles cleared.
-// When the role keeps the parent's provider (empty or identical), unset fields inherit from p.
-// When the role switches to a different provider, parent Model and provider-specific options
-// do NOT inherit (only Timeout inherits when unset on the role).
+// When the role keeps the parent's provider (empty or identical), unset fields (including
+// Timeout and timeoutSet) inherit from p.
+// When the role switches to a different provider, parent Model, Timeout, timeoutSet, and
+// provider-specific options do NOT inherit (unset Timeout falls back to defaultProfileTimeout
+// with timeoutSet=false unless the role or CLI override explicitly set Timeout).
 func (p Profile) ResolveRole(role string) Profile {
 	ov, ok := p.Roles[role]
 	if !ok {
 		return Profile{
-			Provider: p.Provider,
-			Model:    p.Model,
-			Timeout:  p.Timeout,
-			Claude:   p.Claude,
-			Gemini:   p.Gemini,
-			Ollama:   p.Ollama,
-			CLI:      cloneCustomCLIOptions(p.CLI),
+			Provider:   p.Provider,
+			Model:      p.Model,
+			Timeout:    p.Timeout,
+			Claude:     p.Claude,
+			Gemini:     p.Gemini,
+			Ollama:     p.Ollama,
+			CLI:        cloneCustomCLIOptions(p.CLI),
+			timeoutSet: p.timeoutSet,
 		}
 	}
 
@@ -278,31 +296,41 @@ func (p Profile) ResolveRole(role string) Profile {
 		effProvider = p.Provider
 	}
 
-	timeout := p.Timeout
-	if ov.Timeout != 0 {
-		timeout = ov.Timeout
-	}
-
 	if effProvider != p.Provider {
+		timeout := defaultProfileTimeout
+		timeoutSet := false
+		if ov.Timeout != 0 {
+			timeout = ov.Timeout
+			timeoutSet = ov.timeoutSet
+		}
 		return Profile{
-			Provider: effProvider,
-			Model:    ov.Model,
-			Timeout:  timeout,
-			Claude:   ov.Claude,
-			Gemini:   ov.Gemini,
-			Ollama:   ov.Ollama,
-			CLI:      cloneCustomCLIOptions(ov.CLI),
+			Provider:   effProvider,
+			Model:      ov.Model,
+			Timeout:    timeout,
+			Claude:     ov.Claude,
+			Gemini:     ov.Gemini,
+			Ollama:     ov.Ollama,
+			CLI:        cloneCustomCLIOptions(ov.CLI),
+			timeoutSet: timeoutSet,
 		}
 	}
 
+	timeout := p.Timeout
+	timeoutSet := p.timeoutSet
+	if ov.Timeout != 0 {
+		timeout = ov.Timeout
+		timeoutSet = ov.timeoutSet
+	}
+
 	resolved := Profile{
-		Provider: effProvider,
-		Model:    p.Model,
-		Timeout:  timeout,
-		Claude:   p.Claude,
-		Gemini:   p.Gemini,
-		Ollama:   p.Ollama,
-		CLI:      cloneCustomCLIOptions(p.CLI),
+		Provider:   effProvider,
+		Model:      p.Model,
+		Timeout:    timeout,
+		Claude:     p.Claude,
+		Gemini:     p.Gemini,
+		Ollama:     p.Ollama,
+		CLI:        cloneCustomCLIOptions(p.CLI),
+		timeoutSet: timeoutSet,
 	}
 	if ov.Model != "" {
 		resolved.Model = ov.Model

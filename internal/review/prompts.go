@@ -20,6 +20,8 @@ type Stage4PromptInput struct {
 	Stage3Challenges []CharterChallenges
 	FlaggedOutputs   []FlaggedOutput
 	Warnings         []string
+	Stage2TimedOut   []string
+	Stage3TimedOut   []string
 }
 
 // BuildManifestSummary formats a concise summary of a staged CAR workspace
@@ -180,6 +182,7 @@ func BuildStage4SystemPrompt(mode evidence.Mode, toolsEnabled bool) string {
 	b.WriteString("- STRICT PARTITION: When Stage 2 findings exist, EVERY F-* ID MUST appear in EXACTLY ONE entry across findings, concerns, observations, and dismissed (no silent drops, no overlap, no unknown or duplicate IDs).\n")
 	b.WriteString("- ZERO-FINDING INVARIANT: When Stage 2 produced 0 findings, findings, concerns, observations, and dismissed MUST ALL be empty arrays []; record any gaps strictly in coverage_audit.\n")
 	b.WriteString("- COVERAGE AUDIT: charter_coverage MUST include every selected charter_id exactly once with status in {covered, partial, gap, unrepairable} and concrete notes.\n")
+	b.WriteString("- TIMED-OUT REVIEWERS: Mark any charter in stage2_timed_out with status \"gap\" in charter_coverage and record any Stage 2 or Stage 3 timeouts in blind_spots.\n")
 	b.WriteString("- Never use blank strings or placeholders (n/a, none, tbd, todo, -, ..., unknown) in required text fields. Never fabricate evidence.\n")
 	b.WriteString("- Return strictly valid JSON matching the provided JSON Schema.\n")
 	return b.String()
@@ -203,12 +206,16 @@ func BuildStage4UserPrompt(in Stage4PromptInput) (string, error) {
 		Stage3Challenges []CharterChallenges `json:"stage3_challenges"`
 		FlaggedOutputs   []FlaggedOutput     `json:"flagged_outputs"`
 		Warnings         []string            `json:"warnings"`
+		Stage2TimedOut   []string            `json:"stage2_timed_out,omitempty"`
+		Stage3TimedOut   []string            `json:"stage3_timed_out,omitempty"`
 	}{
 		SelectedCharters: roster,
 		Stage2Findings:   nonNilSlice(in.Stage2Findings),
 		Stage3Challenges: nonNilSlice(in.Stage3Challenges),
 		FlaggedOutputs:   nonNilSlice(in.FlaggedOutputs),
 		Warnings:         nonNilSlice(in.Warnings),
+		Stage2TimedOut:   in.Stage2TimedOut,
+		Stage3TimedOut:   in.Stage3TimedOut,
 	}
 
 	packetJSON, err := json.Marshal(packet)

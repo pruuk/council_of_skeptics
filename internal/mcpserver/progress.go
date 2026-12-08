@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/pruuk/council_of_skeptics/internal/review"
 )
 
 const totalReviewStages = 5
@@ -55,11 +57,11 @@ func newProgressEmitter(ctx context.Context, req *mcp.CallToolRequest, stderr io
 	}
 }
 
-func (p *progressEmitter) Emit(stage, message string) {
+func (p *progressEmitter) Emit(ev review.ProgressEvent) {
 	if p == nil || p.session == nil || p.token == nil {
 		return
 	}
-	prog, ok := stageProgressValue(stage)
+	prog, ok := stageProgressValue(ev.Stage)
 	if !ok {
 		return
 	}
@@ -79,9 +81,9 @@ func (p *progressEmitter) Emit(stage, message string) {
 		ProgressToken: p.token,
 		Progress:      prog,
 		Total:         totalReviewStages,
-		Message:       message,
+		Message:       ev.Message,
 	})
 	if err != nil && p.stderr != nil {
-		fmt.Fprintf(p.stderr, "skeptics: warning: progress notification (%s) failed: %v\n", stage, err)
+		fmt.Fprintf(p.stderr, "skeptics: warning: progress notification (%s) failed: %v\n", ev.Stage, err)
 	}
 }

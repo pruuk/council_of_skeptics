@@ -227,7 +227,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool[getReviewInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_get_review",
-		Description: "Long-poll an asynchronous review started by skeptics_start_review until completion, wait_seconds elapses (default 30, range 0..60), or caller cancels. " +
+		Description: "Long-poll an asynchronous review started by skeptics_start_review until completion, wait_seconds elapses (default 45, range 0..120), or caller cancels. " +
 			"Returns live stage progress JSON while running, the full Markdown (+ optional schema_version: 1 JSON) report once completed, or a categorized error if failed/canceled.",
 		InputSchema: getReviewInputSchema(),
 	}, s.handleGetReview)
@@ -377,7 +377,7 @@ func (s *Server) handleReview(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 
 	if emitter != nil {
-		emitter.Emit("stage5", "Rendered review report")
+		emitter.Emit(review.ProgressEvent{Stage: "stage5", Message: "Rendered review report"})
 	}
 
 	return &mcp.CallToolResult{
@@ -706,7 +706,7 @@ func reviewInputSchema() map[string]any {
 			},
 			"timeout": map[string]any{
 				"type":        "string",
-				"description": "Per-invocation timeout as a Go duration string in (0, 30m] (e.g. '2m').",
+				"description": "Optional per-provider-call timeout (applies per reviewer per stage, Go duration e.g. '5m', '10m'; max 30m; default scales by scope tier: 3m small, 5m standard, 10m large)",
 			},
 			"max_retries": map[string]any{
 				"type":        "integer",
@@ -854,7 +854,7 @@ func getReviewInputSchema() map[string]any {
 			},
 			"wait_seconds": map[string]any{
 				"type":        "integer",
-				"description": "Seconds to long-poll for completion before returning current status (default 30, range 0..60).",
+				"description": "Seconds to long-poll before returning running status (default 45, max 120, 0 for immediate status; use 30-45 for Claude Code or up to 90-120 for hosts with 3m+ tool timeouts; clients with shorter request limits should pass a smaller value)",
 			},
 		},
 	}

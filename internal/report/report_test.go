@@ -747,3 +747,69 @@ func TestRenderMixedProviderAndEstimateRoleMetadata(t *testing.T) {
 		t.Fatalf("JSON output must contain zero null slices, got:\n%s", string(raw))
 	}
 }
+
+func TestRenderMarkdown_FlaggedEmptyExcerptOmitsFence(t *testing.T) {
+	res := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"intent-requirements", "ruleset-compliance", "hostile-generalist"},
+		Duration:      100 * time.Millisecond,
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "Partial coverage due to timeout.",
+			CharterCoverage: []review.CharterCoverage{
+				{CharterID: "intent-requirements", Status: review.CoverageGap, Notes: "Timed out in Stage 2."},
+				{CharterID: "ruleset-compliance", Status: review.CoverageGap, Notes: "Timed out in Stage 2."},
+				{CharterID: "hostile-generalist", Status: review.CoverageUnrepairable, Notes: "Schema error."},
+			},
+		},
+		Flagged: []review.FlaggedOutput{
+			{
+				Stage:      "stage2",
+				CharterID:  "intent-requirements",
+				Error:      "provider timeout after 3m0s (configured timeout 3m0s); raise timeout to allow more time",
+				RawExcerpt: "",
+			},
+			{
+				Stage:      "stage2",
+				CharterID:  "ruleset-compliance",
+				Error:      "provider timeout after 3m0s (configured timeout 3m0s); raise timeout to allow more time",
+				RawExcerpt: "   \n\t  ",
+			},
+			{
+				Stage:      "stage2",
+				CharterID:  "hostile-generalist",
+				Error:      "schema validation failed",
+				RawExcerpt: `{"broken": true}`,
+			},
+		},
+	}
+
+	md := RenderMarkdown(res)
+
+	idx1 := strings.Index(md, "### stage2 — intent-requirements")
+	idx2 := strings.Index(md, "### stage2 — ruleset-compliance")
+	idx3 := strings.Index(md, "### stage2 — hostile-generalist")
+	idxEnd := strings.Index(md, "## Dismissed Candidates")
+	if idx1 < 0 || idx2 < 0 || idx3 < 0 || idxEnd < 0 {
+		t.Fatalf("missing expected flagged headings:\n%s", md)
+	}
+
+	block1 := md[idx1:idx2]
+	block2 := md[idx2:idx3]
+	block3 := md[idx3:idxEnd]
+
+	if strings.Contains(block1, "```") {
+		t.Errorf("empty RawExcerpt must omit fenced code block, got:\n%s", block1)
+	}
+	if !strings.Contains(block1, "- **Error:** provider timeout") {
+		t.Errorf("empty RawExcerpt block must retain error line, got:\n%s", block1)
+	}
+	if strings.Contains(block2, "```") {
+		t.Errorf("whitespace-only RawExcerpt must omit fenced code block, got:\n%s", block2)
+	}
+	if !strings.Contains(block3, "```text\n{\"broken\": true}\n```") {
+		t.Errorf("non-empty RawExcerpt must still render fenced code block, got:\n%s", block3)
+	}
+}
