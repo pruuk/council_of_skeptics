@@ -759,11 +759,10 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		timeoutWarnings = append(timeoutWarnings, w)
 	}
 
+	// Per-request InvokeRequest.Timeout (populated from panel.provCfg.Timeout and
+	// panel.roleProviders[rn].Timeout) is authoritative for every Stage 2/3/4 call.
 	effDefaultTimeout, defaultWarn := ResolveEffectiveTimeout(provCfg.Timeout, provCfg.Provider, provTimeoutExplicit, estRes.ScopeTier)
 	provCfg.Timeout = effDefaultTimeout
-	if provCfg.CLI != nil {
-		provCfg.CLI.DefaultTimeout = effDefaultTimeout
-	}
 	addTimeoutWarning(defaultWarn)
 
 	roleWarnByName := make(map[string]string, len(roleNames))
@@ -771,9 +770,6 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		rc := roleConfigs[rn]
 		effRoleTimeout, rw := ResolveEffectiveTimeout(rc.Timeout, rc.Provider, roleTimeoutExplicit[rn], estRes.ScopeTier)
 		rc.Timeout = effRoleTimeout
-		if rc.CLI != nil {
-			rc.CLI.DefaultTimeout = effRoleTimeout
-		}
 		roleConfigs[rn] = rc
 		rp := roleProviders[rn]
 		rp.Timeout = effRoleTimeout

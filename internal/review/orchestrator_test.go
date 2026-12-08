@@ -3405,3 +3405,69 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 		retainedTimeout, float64(retainedTimeout)/6.0*100.0, gapRecorded,
 		retainedAuth, float64(retainedAuth)/6.0*100.0)
 }
+
+func TestRun_Stage2PartialUnrepairableWithoutTimeoutStillCompletes(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charterIDs := []string{"intent-requirements", "ruleset-compliance", "hostile-generalist"}
+	charters := testCharters(t, charterIDs...)
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "intent-requirements" {
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Valid surviving finding", "spec.md:10", SeverityHigh, ConfidenceHigh, "requirements"),
+						},
+					}), nil
+				}
+				// 2 of 3 charters return unrepairable garbage with ZERO timeouts.
+				return "not valid json at all", nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				return mustJSONString(t, Stage4Output{
+					Findings: []AdjudicatedItem{
+						{
+							Finding:               "Valid surviving finding",
+							Location:              "spec.md:10",
+							Severity:              SeverityHigh,
+							Category:              "requirements",
+							Evidence:              "Observed concrete defect at spec.md:10 in staged artifact.",
+							FailureScenario:       "Under load at spec.md:10, invalid state causes silent corruption.",
+							Impact:                "Users experience silent corruption and failed audit checks.",
+							Recommendation:        "Validate input strictly and fail closed before persisting.",
+							Confidence:            ConfidenceHigh,
+							SourceFindingIDs:      []string{"F-001"},
+							AdjudicationRationale: "Upheld from surviving reviewer.",
+						},
+					},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, map[string]CoverageStatus{"ruleset-compliance": CoverageUnrepairable, "hostile-generalist": CoverageUnrepairable}),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	zeroRetries := 0
+	res, err := Run(context.Background(), Request{
+		Mode:             evidence.ModeBAR,
+		Workspace:        ws,
+		Provider:         prov,
+		Charters:         charters,
+		MaxRepairRetries: &zeroRetries,
+	})
+	if err != nil {
+		t.Fatalf("expected 1/3 valid + 2/3 unrepairable (0 timeouts) to complete, got error: %v", err)
+	}
+	if len(res.Findings) != 1 || len(res.Flagged) != 2 {
+		t.Fatalf("got findings=%d flagged=%d, want 1 finding and 2 flagged", len(res.Findings), len(res.Flagged))
+	}
+}

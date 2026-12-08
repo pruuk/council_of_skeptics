@@ -268,7 +268,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	minQuorum := (len(req.Charters) + 1) / 2
-	if len(validStage2Charters) < minQuorum {
+	// Apply the quorum guard only when Stage 2 experienced at least one timeout.
+	// When no reviewer timed out, preserve the M2 contract: fail only if ALL
+	// reviewers produced unrepairable output (partial unrepairable runs still complete).
+	if (len(s2.timedOut) > 0 && len(validStage2Charters) < minQuorum) || len(validStage2Charters) == 0 {
 		var quorumErr error
 		if len(s2.timedOut) > 0 {
 			cfgTimeout := summarizeTimeouts(s2.timedOutConfigs)
@@ -290,14 +293,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 					provider.ErrTimeout,
 				)
 			}
-		} else if len(validStage2Charters) == 0 {
-			quorumErr = fmt.Errorf("stage2: all %d selected reviewer(s) produced unrepairable output", len(req.Charters))
 		} else {
-			quorumErr = fmt.Errorf(
-				"stage2: insufficient quorum (%d/%d valid, need >= %d): unrepairable=[%s]",
-				len(validStage2Charters), len(req.Charters), minQuorum,
-				strings.Join(s2.unrepairable, ", "),
-			)
+			quorumErr = fmt.Errorf("stage2: all %d selected reviewer(s) produced unrepairable output", len(req.Charters))
 		}
 		diag.log(diagEvent{
 			Stage:    "stage2",
