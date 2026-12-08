@@ -192,7 +192,11 @@ func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmpt
 			b.WriteByte('\n')
 		}
 		fmt.Fprintf(b, "### %s: %s\n", item.ID, item.Finding)
-		fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.Category)
+		if item.EvidenceBasis != "" {
+			fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Evidence Basis:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.EvidenceBasis, item.Category)
+		} else {
+			fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.Category)
+		}
 		fmt.Fprintf(b, "- **Location:** `%s`\n", item.Location)
 		fmt.Fprintf(b, "- **Evidence:** %s\n", item.Evidence)
 		if !omitEmptyFailureScenario || strings.TrimSpace(item.FailureScenario) != "" {
@@ -200,6 +204,9 @@ func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmpt
 		}
 		fmt.Fprintf(b, "- **Impact:** %s\n", item.Impact)
 		fmt.Fprintf(b, "- **Recommendation:** %s\n", item.Recommendation)
+		if strings.TrimSpace(item.VerificationHint) != "" {
+			fmt.Fprintf(b, "- **Verification Hint:** %s\n", item.VerificationHint)
+		}
 		fmt.Fprintf(b, "- **Source Findings:** `%s`\n", strings.Join(item.SourceFindingIDs, ", "))
 		fmt.Fprintf(b, "- **Adjudication Rationale:** %s\n", item.AdjudicationRationale)
 	}

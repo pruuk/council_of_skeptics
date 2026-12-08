@@ -117,15 +117,17 @@ func assertNoForbiddenKeys(t *testing.T, schemaName string, node any, forbidden 
 
 func sampleFinding() Finding {
 	return Finding{
-		Finding:         "Unhandled nil pointer in request handler",
-		Location:        "internal/api/handler.go:42",
-		Severity:        SeverityHigh,
-		Category:        "correctness",
-		Evidence:        "handler.go:42 dereferences req.User without checking nil",
-		FailureScenario: "Unauthenticated caller sends POST /items and crashes the server with a nil panic",
-		Impact:          "Service crash and denial of service for concurrent requests",
-		Recommendation:  "Check req.User == nil and return HTTP 401 before dereferencing",
-		Confidence:      ConfidenceHigh,
+		Finding:          "Unhandled nil pointer in request handler",
+		Location:         "internal/api/handler.go:42",
+		Severity:         SeverityHigh,
+		Category:         "correctness",
+		Evidence:         "handler.go:42 dereferences req.User without checking nil",
+		FailureScenario:  "Unauthenticated caller sends POST /items and crashes the server with a nil panic",
+		Impact:           "Service crash and denial of service for concurrent requests",
+		Recommendation:   "Check req.User == nil and return HTTP 401 before dereferencing",
+		Confidence:       ConfidenceHigh,
+		EvidenceBasis:    EvidenceBasisVerifiedSource,
+		VerificationHint: "Inspect internal/api/handler.go:42 for nil check on req.User before dereference",
 	}
 }
 
@@ -220,13 +222,14 @@ func TestValidateStage2(t *testing.T) {
 
 		// Test every text field for placeholder rejection.
 		mutators := map[string]func(*Finding){
-			"finding":          func(f *Finding) { f.Finding = "n/a" },
-			"location":         func(f *Finding) { f.Location = "unknown" },
-			"category":         func(f *Finding) { f.Category = "TBD" },
-			"evidence":         func(f *Finding) { f.Evidence = "none" },
-			"failure_scenario": func(f *Finding) { f.FailureScenario = "..." },
-			"impact":           func(f *Finding) { f.Impact = "-" },
-			"recommendation":   func(f *Finding) { f.Recommendation = "todo" },
+			"finding":           func(f *Finding) { f.Finding = "n/a" },
+			"location":          func(f *Finding) { f.Location = "unknown" },
+			"category":          func(f *Finding) { f.Category = "TBD" },
+			"evidence":          func(f *Finding) { f.Evidence = "none" },
+			"failure_scenario":  func(f *Finding) { f.FailureScenario = "..." },
+			"impact":            func(f *Finding) { f.Impact = "-" },
+			"recommendation":    func(f *Finding) { f.Recommendation = "todo" },
+			"verification_hint": func(f *Finding) { f.VerificationHint = "tbd" },
 		}
 		for field, mutate := range mutators {
 			f := sampleFinding()
@@ -264,6 +267,39 @@ func TestValidateStage2(t *testing.T) {
 		_, err := ValidateStage2(raw)
 		assertSemanticError(t, err)
 	})
+
+	t.Run("invalid evidence_basis and blank/placeholder verification_hint rejected", func(t *testing.T) {
+		// Invalid evidence_basis rejected by JSON Schema.
+		f := sampleFinding()
+		f.EvidenceBasis = EvidenceBasis("guessed")
+		_, err := ValidateStage2(mustJSON(t, Stage2Output{Findings: []Finding{f}}))
+		if !errors.Is(err, provider.ErrSchemaValidation) {
+			t.Fatalf("expected ErrSchemaValidation for invalid evidence_basis, got %v", err)
+		}
+
+		// Empty verification_hint rejected by JSON Schema (minLength: 1).
+		fEmpty := sampleFinding()
+		fEmpty.VerificationHint = ""
+		_, err = ValidateStage2(mustJSON(t, Stage2Output{Findings: []Finding{fEmpty}}))
+		if !errors.Is(err, provider.ErrSchemaValidation) {
+			t.Fatalf("expected ErrSchemaValidation for empty verification_hint, got %v", err)
+		}
+
+		// Placeholder/whitespace verification_hint rejected semantically.
+		for _, bad := range []string{"   ", "n/a", "TBD", "none", "unknown"} {
+			fb := sampleFinding()
+			fb.VerificationHint = bad
+			_, err := ValidateStage2(mustJSON(t, Stage2Output{Findings: []Finding{fb}}))
+			assertSemanticError(t, err)
+		}
+
+		// Direct validateFindingFields catches invalid EvidenceBasis semantically too.
+		fDirect := sampleFinding()
+		fDirect.EvidenceBasis = EvidenceBasis("invalid")
+		if err := validateFindingFields("stage2", "findings[0]", fDirect, false); !errors.Is(err, ErrSemanticValidation) {
+			t.Fatalf("expected ErrSemanticValidation from validateFindingFields for invalid evidence_basis, got %v", err)
+		}
+	})
 }
 
 func TestValidateStage3(t *testing.T) {
@@ -292,9 +328,12 @@ func TestValidateStage3(t *testing.T) {
 				},
 			},
 		})
-		out, err := ValidateStage3(raw, validIDs)
+		out, warns, err := ValidateStage3(raw, validIDs)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(warns) != 0 {
+			t.Fatalf("expected 0 warnings, got %v", warns)
 		}
 		if len(out.Challenges) != 2 {
 			t.Fatalf("expected 2 challenges, got %d", len(out.Challenges))
@@ -303,9 +342,12 @@ func TestValidateStage3(t *testing.T) {
 
 	t.Run("empty challenges array valid", func(t *testing.T) {
 		raw := mustJSON(t, Stage3Output{Challenges: []Challenge{}})
-		out, err := ValidateStage3(raw, validIDs)
+		out, warns, err := ValidateStage3(raw, validIDs)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(warns) != 0 {
+			t.Fatalf("expected 0 warnings, got %v", warns)
 		}
 		if len(out.Challenges) != 0 {
 			t.Fatalf("expected 0 challenges, got %d", len(out.Challenges))
@@ -322,7 +364,7 @@ func TestValidateStage3(t *testing.T) {
 				RelatedFindingIDs: []string{},
 			}},
 		})
-		_, err := ValidateStage3(raw, validIDs)
+		_, _, err := ValidateStage3(raw, validIDs)
 		assertSemanticError(t, err)
 	})
 
@@ -336,7 +378,7 @@ func TestValidateStage3(t *testing.T) {
 				RelatedFindingIDs: []string{"F-999"},
 			}},
 		})
-		_, err := ValidateStage3(raw, validIDs)
+		_, _, err := ValidateStage3(raw, validIDs)
 		assertSemanticError(t, err)
 	})
 
@@ -350,7 +392,7 @@ func TestValidateStage3(t *testing.T) {
 				RelatedFindingIDs: []string{},
 			}},
 		})
-		_, err := ValidateStage3(raw, validIDs)
+		_, _, err := ValidateStage3(raw, validIDs)
 		assertSemanticError(t, err)
 	})
 
@@ -364,7 +406,7 @@ func TestValidateStage3(t *testing.T) {
 				RelatedFindingIDs: []string{"F-001"},
 			}},
 		})
-		_, err := ValidateStage3(raw, validIDs)
+		_, _, err := ValidateStage3(raw, validIDs)
 		assertSemanticError(t, err)
 	})
 
@@ -378,7 +420,7 @@ func TestValidateStage3(t *testing.T) {
 				RelatedFindingIDs: []string{"F-002", "F-002"},
 			}},
 		})
-		_, err := ValidateStage3(raw, validIDs)
+		_, _, err := ValidateStage3(raw, validIDs)
 		assertSemanticError(t, err)
 	})
 
@@ -398,7 +440,7 @@ func TestValidateStage3(t *testing.T) {
 					RelatedFindingIDs: []string{},
 				}},
 			})
-			_, err := ValidateStage3(raw, validIDs)
+			_, _, err := ValidateStage3(raw, validIDs)
 			assertSemanticError(t, err)
 		}
 	})
@@ -413,7 +455,7 @@ func TestValidateStage3(t *testing.T) {
 				RelatedFindingIDs: []string{},
 			}},
 		})
-		_, err := ValidateStage3(raw, validIDs)
+		_, _, err := ValidateStage3(raw, validIDs)
 		assertSemanticError(t, err)
 	})
 
@@ -429,8 +471,114 @@ func TestValidateStage3(t *testing.T) {
 			}
 		}
 		raw := mustJSON(t, Stage3Output{Challenges: challenges})
-		_, err := ValidateStage3(raw, validIDs)
+		_, _, err := ValidateStage3(raw, validIDs)
 		assertSemanticError(t, err)
+	})
+
+	t.Run("partial-failure resilience for new_findings through full schema validation", func(t *testing.T) {
+		twoValidChallenges := []Challenge{
+			{
+				TargetFindingID:   "F-001",
+				Stance:            StanceSupport,
+				Argument:          "Confirmed nil dereference.",
+				Evidence:          "handler.go:42 accesses req.User.ID directly",
+				RelatedFindingIDs: []string{},
+			},
+			{
+				TargetFindingID:   "F-002",
+				Stance:            StanceChallenge,
+				Argument:          "Recommended fix introduces a lock inversion.",
+				Evidence:          "lockA is already held by caller in handler.go:19",
+				RelatedFindingIDs: []string{},
+			},
+		}
+
+		// (a) 12 valid new_findings -> passes schema + ValidateStage3, sorted deterministically
+		// before truncating to 10, valid challenges survive, warning lists dropped titles.
+		twelve := make([]Finding, 12)
+		for i := 0; i < 12; i++ {
+			f := sampleFinding()
+			f.Finding = fmt.Sprintf("Emergent defect %02d", i+1)
+			f.Location = fmt.Sprintf("pkg/mod_%02d.go:10", i+1)
+			if i < 2 {
+				// Low severity should be the 2 dropped after sorting.
+				f.Severity = SeverityLow
+			} else {
+				f.Severity = SeverityHigh
+			}
+			twelve[i] = f
+		}
+		raw12 := mustJSON(t, Stage3Output{
+			Challenges:  twoValidChallenges,
+			NewFindings: twelve,
+		})
+		if err := provider.ValidateJSON(Stage3Schema(), raw12); err != nil {
+			t.Fatalf("Stage3Schema must accept 12 new_findings permissively, got: %v", err)
+		}
+		out12, warns12, err := ValidateStage3(raw12, validIDs)
+		if err != nil {
+			t.Fatalf("ValidateStage3(12 new_findings) failed: %v", err)
+		}
+		if len(out12.Challenges) != 2 {
+			t.Fatalf("expected 2 surviving challenges, got %d", len(out12.Challenges))
+		}
+		if len(out12.NewFindings) != 10 {
+			t.Fatalf("expected 10 retained new_findings, got %d", len(out12.NewFindings))
+		}
+		for _, f := range out12.NewFindings {
+			if f.Severity == SeverityLow {
+				t.Fatalf("low-severity finding %q should have been truncated after deterministic sort", f.Finding)
+			}
+		}
+		if len(warns12) == 0 || !strings.Contains(strings.Join(warns12, " "), "Emergent defect 01") || !strings.Contains(strings.Join(warns12, " "), "Emergent defect 02") {
+			t.Fatalf("expected truncation warning listing dropped titles, got %v", warns12)
+		}
+
+		// (b) 1 new_findings with blank verification_hint (plus invalid enum) -> dropped with warning, challenges survive.
+		badHint := sampleFinding()
+		badHint.Finding = "Bad hint finding"
+		badHint.VerificationHint = ""
+		badSev := sampleFinding()
+		badSev.Finding = "Bad severity finding"
+		badSev.Severity = Severity("urgent")
+		good := sampleFinding()
+		good.Finding = "Surviving valid finding"
+		rawBad := mustJSON(t, Stage3Output{
+			Challenges:  twoValidChallenges,
+			NewFindings: []Finding{badHint, badSev, good},
+		})
+		if err := provider.ValidateJSON(Stage3Schema(), rawBad); err != nil {
+			t.Fatalf("Stage3Schema must accept permissive new_findings item for Go-side filtering, got: %v", err)
+		}
+		outBad, warnsBad, err := ValidateStage3(rawBad, validIDs)
+		if err != nil {
+			t.Fatalf("ValidateStage3(bad new_findings) must not fail valid challenges: %v", err)
+		}
+		if len(outBad.Challenges) != 2 {
+			t.Fatalf("expected 2 surviving challenges, got %d", len(outBad.Challenges))
+		}
+		if len(outBad.NewFindings) != 1 || outBad.NewFindings[0].Finding != "Surviving valid finding" {
+			t.Fatalf("expected 1 surviving valid new_finding, got %+v", outBad.NewFindings)
+		}
+		if len(warnsBad) != 1 || !strings.Contains(warnsBad[0], "dropped 2 invalid new_findings item(s)") {
+			t.Fatalf("expected 1 bounded summary warning for 2 dropped items, got %v", warnsBad)
+		}
+
+		// (c) Omitted new_findings key -> passes schema + ValidateStage3 cleanly with 0 warnings.
+		rawOmitted := mustJSON(t, map[string]any{
+			"challenges": twoValidChallenges,
+		})
+		if err := provider.ValidateJSON(Stage3Schema(), rawOmitted); err != nil {
+			t.Fatalf("Stage3Schema must allow omitted new_findings key, got: %v", err)
+		}
+		outOmitted, warnsOmitted, err := ValidateStage3(rawOmitted, validIDs)
+		if err != nil {
+			t.Fatalf("ValidateStage3(omitted new_findings) failed: %v", err)
+		}
+		if len(outOmitted.Challenges) != 2 || len(outOmitted.NewFindings) != 0 || len(warnsOmitted) != 0 {
+			t.Fatalf("unexpected omitted result: challenges=%d new_findings=%d warns=%v",
+				len(outOmitted.Challenges), len(outOmitted.NewFindings), warnsOmitted)
+		}
 	})
 }
 
@@ -446,6 +594,8 @@ func sampleAdjudicatedItem(sourceIDs ...string) AdjudicatedItem {
 		Impact:                f.Impact,
 		Recommendation:        f.Recommendation,
 		Confidence:            f.Confidence,
+		EvidenceBasis:         f.EvidenceBasis,
+		VerificationHint:      f.VerificationHint,
 		SourceFindingIDs:      sourceIDs,
 		AdjudicationRationale: "Upheld based on direct code evidence and unrefuted failure scenario.",
 	}
@@ -710,6 +860,144 @@ func TestValidateStage4(t *testing.T) {
 		}
 		_, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
+	})
+
+	t.Run("evidence_basis and verification_hint validated across all 3 verdict tiers", func(t *testing.T) {
+		tierMutators := map[string]func(*Stage4Output, EvidenceBasis, string){
+			"findings": func(s *Stage4Output, basis EvidenceBasis, hint string) {
+				s.Findings[0].EvidenceBasis = basis
+				s.Findings[0].VerificationHint = hint
+			},
+			"concerns": func(s *Stage4Output, basis EvidenceBasis, hint string) {
+				s.Concerns[0].EvidenceBasis = basis
+				s.Concerns[0].VerificationHint = hint
+			},
+			"observations": func(s *Stage4Output, basis EvidenceBasis, hint string) {
+				s.Observations[0].EvidenceBasis = basis
+				s.Observations[0].VerificationHint = hint
+			},
+		}
+		for tier, mutate := range tierMutators {
+			// Invalid evidence_basis rejected by schema.
+			s := sampleStage4Valid(charters)
+			mutate(&s, EvidenceBasis("unverified"), "Check section 2")
+			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+				t.Fatalf("%s: expected ErrSchemaValidation for invalid evidence_basis, got %v", tier, err)
+			}
+
+			// Blank verification_hint rejected by schema.
+			s = sampleStage4Valid(charters)
+			mutate(&s, EvidenceBasisVerifiedSource, "")
+			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+				t.Fatalf("%s: expected ErrSchemaValidation for empty verification_hint, got %v", tier, err)
+			}
+
+			// Placeholder verification_hint rejected semantically.
+			for _, bad := range []string{"n/a", "tbd", "   "} {
+				s = sampleStage4Valid(charters)
+				mutate(&s, EvidenceBasisVerifiedSource, bad)
+				if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, ErrSemanticValidation) {
+					t.Fatalf("%s (%q): expected ErrSemanticValidation, got %v", tier, bad, err)
+				}
+			}
+		}
+	})
+
+	t.Run("S3-* strict partition enforcement (drop, unknown, duplicate rejected)", func(t *testing.T) {
+		withS3 := map[string]struct{}{
+			"F-001":  {},
+			"F-002":  {},
+			"F-003":  {},
+			"F-004":  {},
+			"S3-001": {},
+		}
+		// Missing S3-001 -> rejected.
+		sDrop := sampleStage4Valid(charters)
+		_, err := ValidateStage4(mustJSON(t, sDrop), withS3, charters)
+		assertSemanticError(t, err)
+
+		// Unknown S3-999 -> rejected.
+		sUnknown := sampleStage4Valid(charters)
+		sUnknown.Concerns = append(sUnknown.Concerns, sampleAdjudicatedItem("S3-001", "S3-999"))
+		_, err = ValidateStage4(mustJSON(t, sUnknown), withS3, charters)
+		assertSemanticError(t, err)
+
+		// Duplicate S3-001 across tiers -> rejected.
+		sDup := sampleStage4Valid(charters)
+		sDup.Concerns = append(sDup.Concerns, sampleAdjudicatedItem("S3-001"))
+		sDup.Observations = append(sDup.Observations, sampleAdjudicatedItem("S3-001"))
+		_, err = ValidateStage4(mustJSON(t, sDup), withS3, charters)
+		assertSemanticError(t, err)
+
+		// Exact partition including S3-001 -> accepted.
+		sOK := sampleStage4Valid(charters)
+		sOK.Concerns = append(sOK.Concerns, sampleAdjudicatedItem("S3-001"))
+		if _, err := ValidateStage4(mustJSON(t, sOK), withS3, charters); err != nil {
+			t.Fatalf("expected valid S3-* partition to pass, got %v", err)
+		}
+	})
+}
+
+func TestValidateStage3_CARGuards(t *testing.T) {
+	validIDs := map[string]struct{}{"F-001": {}}
+
+	t.Run("A-001: 1000 invalid new_findings produce O(1) bounded warnings", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString(`{"challenges":[],"new_findings":[`)
+		for i := 0; i < 1000; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`{}`)
+		}
+		b.WriteString(`]}`)
+
+		out, warns, err := ValidateStage3([]byte(b.String()), validIDs)
+		if err != nil {
+			t.Fatalf("unexpected error on 1000 invalid new_findings: %v", err)
+		}
+		if len(out.NewFindings) != 0 {
+			t.Fatalf("expected 0 valid new_findings, got %d", len(out.NewFindings))
+		}
+		if len(warns) != 2 {
+			t.Fatalf("expected exactly 2 bounded summary warnings (excess raw + dropped invalid), got %d: %v", len(warns), warns)
+		}
+	})
+
+	t.Run("A-003: no-tools bound runs before per-reviewer cap ranking", func(t *testing.T) {
+		// 11 equal-severity items: 10 falsely claiming verified_source/high at location z-*,
+		// and 1 honest target_text_only/high at location a-001. With no-tools bound applied
+		// BEFORE sorting, all 11 calibrate to medium so location a-001 MUST survive!
+		items := make([]Finding, 0, 11)
+		honest := makeValidFinding("Honest item at a-001", "a-001.md:1", SeverityHigh, ConfidenceHigh, "requirements")
+		honest.EvidenceBasis = EvidenceBasisTargetTextOnly
+		items = append(items, honest)
+
+		for i := 0; i < 10; i++ {
+			over := makeValidFinding(fmt.Sprintf("Overclaimer %02d", i), fmt.Sprintf("z-%02d.md:1", i), SeverityHigh, ConfidenceHigh, "requirements")
+			over.EvidenceBasis = EvidenceBasisVerifiedSource
+			items = append(items, over)
+		}
+
+		raw := mustJSON(t, Stage3Output{Challenges: []Challenge{}, NewFindings: items})
+		out, warns, err := validateStage3(raw, validIDs, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(out.NewFindings) != maxStage3NewFindings {
+			t.Fatalf("expected %d retained new_findings, got %d", maxStage3NewFindings, len(out.NewFindings))
+		}
+		if out.NewFindings[0].Location != "a-001.md:1" {
+			t.Fatalf("expected honest a-001 item to rank first after pre-sort no-tools bound, got %q", out.NewFindings[0].Location)
+		}
+		for _, f := range out.NewFindings {
+			if f.EvidenceBasis != EvidenceBasisTargetTextOnly {
+				t.Fatalf("expected all retained items to be bounded to target_text_only, got %q", f.EvidenceBasis)
+			}
+		}
+		if len(warns) != 1 {
+			t.Fatalf("expected 1 truncation warning, got %v", warns)
+		}
 	})
 }
 

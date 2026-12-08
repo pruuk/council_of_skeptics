@@ -79,6 +79,16 @@ func SeverityRank(s Severity) int {
 	}
 }
 
+// Validate checks that s is a valid Severity wire enum value.
+func (s Severity) Validate() error {
+	switch s {
+	case SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow:
+		return nil
+	default:
+		return fmt.Errorf("invalid severity %q (must be critical, high, medium, or low)", s)
+	}
+}
+
 // Confidence represents the reviewer's confidence in a finding.
 type Confidence string
 
@@ -102,6 +112,35 @@ func ConfidenceRank(c Confidence) int {
 	}
 }
 
+// Validate checks that c is a valid Confidence wire enum value.
+func (c Confidence) Validate() error {
+	switch c {
+	case ConfidenceHigh, ConfidenceMedium, ConfidenceLow:
+		return nil
+	default:
+		return fmt.Errorf("invalid confidence %q (must be high, medium, or low)", c)
+	}
+}
+
+// EvidenceBasis classifies whether a claim is directly proven by staged/inspected
+// source evidence or rests on unverified assertions about unshown code/data.
+type EvidenceBasis string
+
+const (
+	EvidenceBasisVerifiedSource EvidenceBasis = "verified_source"
+	EvidenceBasisTargetTextOnly EvidenceBasis = "target_text_only"
+)
+
+// Validate checks that b is a valid EvidenceBasis wire enum value.
+func (b EvidenceBasis) Validate() error {
+	switch b {
+	case EvidenceBasisVerifiedSource, EvidenceBasisTargetTextOnly:
+		return nil
+	default:
+		return fmt.Errorf("invalid evidence_basis %q (must be %q or %q)", b, EvidenceBasisVerifiedSource, EvidenceBasisTargetTextOnly)
+	}
+}
+
 // ChallengeStance classifies a Stage 3 Challenge Round response.
 type ChallengeStance string
 
@@ -122,17 +161,19 @@ const (
 	CoverageUnrepairable CoverageStatus = "unrepairable"
 )
 
-// Finding is the canonical 9-field Stage 2 finding schema.
+// Finding is the canonical Stage 2 finding schema.
 type Finding struct {
-	Finding         string     `json:"finding"`
-	Location        string     `json:"location"`
-	Severity        Severity   `json:"severity"`
-	Category        string     `json:"category"`
-	Evidence        string     `json:"evidence"`
-	FailureScenario string     `json:"failure_scenario"`
-	Impact          string     `json:"impact"`
-	Recommendation  string     `json:"recommendation"`
-	Confidence      Confidence `json:"confidence"`
+	Finding          string        `json:"finding"`
+	Location         string        `json:"location"`
+	Severity         Severity      `json:"severity"`
+	Category         string        `json:"category"`
+	Evidence         string        `json:"evidence"`
+	FailureScenario  string        `json:"failure_scenario"`
+	Impact           string        `json:"impact"`
+	Recommendation   string        `json:"recommendation"`
+	Confidence       Confidence    `json:"confidence"`
+	EvidenceBasis    EvidenceBasis `json:"evidence_basis"`
+	VerificationHint string        `json:"verification_hint"`
 }
 
 // Stage2Output is the validated JSON response from a Stage 2 independent reviewer.
@@ -153,15 +194,17 @@ type IndexedFinding struct {
 // AnonymizedFinding is the charter-blind Stage 3 view of a Stage 2 finding,
 // stripping charter_id, charter name, and category.
 type AnonymizedFinding struct {
-	ID              string     `json:"id"`
-	Finding         string     `json:"finding"`
-	Location        string     `json:"location"`
-	Severity        Severity   `json:"severity"`
-	Evidence        string     `json:"evidence"`
-	FailureScenario string     `json:"failure_scenario"`
-	Impact          string     `json:"impact"`
-	Recommendation  string     `json:"recommendation"`
-	Confidence      Confidence `json:"confidence"`
+	ID               string        `json:"id"`
+	Finding          string        `json:"finding"`
+	Location         string        `json:"location"`
+	Severity         Severity      `json:"severity"`
+	Evidence         string        `json:"evidence"`
+	FailureScenario  string        `json:"failure_scenario"`
+	Impact           string        `json:"impact"`
+	Recommendation   string        `json:"recommendation"`
+	Confidence       Confidence    `json:"confidence"`
+	EvidenceBasis    EvidenceBasis `json:"evidence_basis"`
+	VerificationHint string        `json:"verification_hint"`
 }
 
 // Challenge is a single Stage 3 Challenge Round entry referencing a Stage 2 finding.
@@ -175,7 +218,8 @@ type Challenge struct {
 
 // Stage3Output is the validated JSON response from a Stage 3 challenger.
 type Stage3Output struct {
-	Challenges []Challenge `json:"challenges"`
+	Challenges  []Challenge `json:"challenges"`
+	NewFindings []Finding   `json:"new_findings,omitempty"`
 }
 
 // CharterChallenges associates a charter ID with its validated Stage 3 challenges
@@ -187,18 +231,20 @@ type CharterChallenges struct {
 
 // AdjudicatedItem is a Stage 4 Tier 1 (Finding), Tier 2 (Concern), or Tier 3 (Observation).
 type AdjudicatedItem struct {
-	ID                    string     `json:"id,omitempty"`
-	Finding               string     `json:"finding"`
-	Location              string     `json:"location"`
-	Severity              Severity   `json:"severity"`
-	Category              string     `json:"category"`
-	Evidence              string     `json:"evidence"`
-	FailureScenario       string     `json:"failure_scenario"`
-	Impact                string     `json:"impact"`
-	Recommendation        string     `json:"recommendation"`
-	Confidence            Confidence `json:"confidence"`
-	SourceFindingIDs      []string   `json:"source_finding_ids"`
-	AdjudicationRationale string     `json:"adjudication_rationale"`
+	ID                    string        `json:"id,omitempty"`
+	Finding               string        `json:"finding"`
+	Location              string        `json:"location"`
+	Severity              Severity      `json:"severity"`
+	Category              string        `json:"category"`
+	Evidence              string        `json:"evidence"`
+	FailureScenario       string        `json:"failure_scenario"`
+	Impact                string        `json:"impact"`
+	Recommendation        string        `json:"recommendation"`
+	Confidence            Confidence    `json:"confidence"`
+	EvidenceBasis         EvidenceBasis `json:"evidence_basis"`
+	VerificationHint      string        `json:"verification_hint"`
+	SourceFindingIDs      []string      `json:"source_finding_ids"`
+	AdjudicationRationale string        `json:"adjudication_rationale"`
 }
 
 // DismissedItem records Stage 2 findings rejected with evidence in Stage 4.

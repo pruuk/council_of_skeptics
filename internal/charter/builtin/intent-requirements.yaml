@@ -18,3 +18,4 @@ checklist:
   - Identify missing edge cases, partial implementations, or silent drops of required behavior.
   - Flag unrequested scope expansion, behavior changes, or hidden assumptions that contradict the stated intent.
   - Check that stated out-of-scope boundaries and non-goals are respected.
+  - Check whether the stated scope is right-sized for a single slice or silently packs multiple independent deliverables that should be split.

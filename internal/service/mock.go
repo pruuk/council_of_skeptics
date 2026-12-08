@@ -38,8 +38,10 @@ func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockCon
 							Evidence:        "Staged target accepts caller input without an explicit boundary check.",
 							FailureScenario: "Malformed input bypasses validation and triggers an unexpected state transition.",
 							Impact:          "Callers can induce invalid state or runtime errors under untrusted input.",
-							Recommendation:  "Validate input preconditions upfront and fail closed with a typed validation error.",
-							Confidence:      review.ConfidenceHigh,
+							Recommendation:   "Validate input preconditions upfront and fail closed with a typed validation error.",
+							Confidence:       review.ConfidenceHigh,
+							EvidenceBasis:    review.EvidenceBasisVerifiedSource,
+							VerificationHint: "Inspect targets/01-input:1 to verify input boundary checks precede state mutation.",
 						},
 					},
 				}
@@ -90,6 +92,8 @@ func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockCon
 						Impact:                "Callers can induce invalid state or runtime errors under untrusted input.",
 						Recommendation:        "Validate input preconditions upfront and fail closed with a typed validation error.",
 						Confidence:            review.ConfidenceHigh,
+						EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+						VerificationHint:      "Inspect targets/01-input:1 to verify input boundary checks precede state mutation.",
 						SourceFindingIDs:      []string{"F-001"},
 						AdjudicationRationale: "Upheld as an actionable high-severity finding supported by staged evidence.",
 					})
@@ -109,6 +113,8 @@ func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockCon
 							Impact:                "Potential degraded reliability or unexpected fallback behavior.",
 							Recommendation:        "Verify caller invariants and add targeted regression coverage.",
 							Confidence:            review.ConfidenceMedium,
+							EvidenceBasis:         review.EvidenceBasisTargetTextOnly,
+							VerificationHint:      fmt.Sprintf("Inspect callers around targets/01-input:%d to confirm boundary invariants.", i),
 							SourceFindingIDs:      []string{fid},
 							AdjudicationRationale: "Classified as a concern pending verification against surrounding callers.",
 						})
@@ -123,6 +129,8 @@ func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockCon
 							Impact:                "Future maintainers may misread intended constraints.",
 							Recommendation:        "Document preconditions and error-handling expectations concisely.",
 							Confidence:            review.ConfidenceLow,
+							EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+							VerificationHint:      fmt.Sprintf("Review documentation around targets/01-input:%d for explicit precondition notes.", i),
 							SourceFindingIDs:      []string{fid},
 							AdjudicationRationale: "Retained as an informational observation for maintainability.",
 						})

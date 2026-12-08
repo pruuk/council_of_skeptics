@@ -813,3 +813,123 @@ func TestRenderMarkdown_FlaggedEmptyExcerptOmitsFence(t *testing.T) {
 		t.Errorf("non-empty RawExcerpt must still render fenced code block, got:\n%s", block3)
 	}
 }
+
+func TestRenderEvidenceBasisVerificationHintAndCalibratedConsistency(t *testing.T) {
+	// Include a degraded/timeout flagged output alongside an un-normalized target_text_only/high finding
+	// and a verified_source/high concern to verify Result, RenderMarkdown, RenderJSON, and CheckFailOn
+	// all agree on calibrated confidence and emit evidence_basis + verification_hint consistently.
+	res := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"intent-requirements", "hostile-generalist"},
+		Duration:      321 * time.Millisecond,
+		Warnings:      []string{"stage2 charter hostile-generalist timed out after 5s; review continued without it"},
+		Findings: []review.AdjudicatedItem{
+			{
+				Finding:               "Assumed unshown middleware omits rate limit",
+				Location:              "docs/spec.md:40",
+				Severity:              review.SeverityHigh,
+				Category:              "security",
+				Evidence:              "Spec assumes gateway enforces rate limit without citing code.",
+				FailureScenario:       "If gateway lacks rate limiting, callers can flood /login.",
+				Impact:                "Credential stuffing risk.",
+				Recommendation:        "Verify gateway config or enforce rate limit in service.",
+				Confidence:            review.ConfidenceHigh, // must calibrate to medium
+				EvidenceBasis:         review.EvidenceBasisTargetTextOnly,
+				VerificationHint:      "Run git grep RateLimit across internal/gateway/ to confirm.",
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "Upheld based on spec assumption.",
+			},
+		},
+		Concerns: []review.AdjudicatedItem{
+			{
+				Finding:               "Empty basis/hint JSON key presence check",
+				Location:              "docs/spec.md:50",
+				Severity:              review.SeverityMedium,
+				Category:              "clarity",
+				Evidence:              "Section 4 leaves retry cap unspecified.",
+				FailureScenario:       "Clients retry indefinitely.",
+				Impact:                "Elevated load.",
+				Recommendation:        "Specify max retries.",
+				Confidence:            review.ConfidenceMedium,
+				EvidenceBasis:         "",
+				VerificationHint:      "",
+				SourceFindingIDs:      []string{"F-002"},
+				AdjudicationRationale: "Needs clarification.",
+			},
+		},
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "Degraded due to Stage 2 timeout.",
+			CharterCoverage: []review.CharterCoverage{
+				{CharterID: "intent-requirements", Status: review.CoverageCovered, Notes: "Completed."},
+				{CharterID: "hostile-generalist", Status: review.CoverageGap, Notes: "Timed out in Stage 2."},
+			},
+			BlindSpots: []string{"Charter hostile-generalist timed out in Stage 2"},
+		},
+		Flagged: []review.FlaggedOutput{
+			{
+				Stage:     "stage2",
+				CharterID: "hostile-generalist",
+				Error:     "provider timeout after 5s",
+			},
+		},
+	}
+
+	norm := review.NormalizeResult(res)
+	if norm.Findings[0].Confidence != review.ConfidenceMedium {
+		t.Fatalf("NormalizeResult expected calibrated confidence=medium, got %q", norm.Findings[0].Confidence)
+	}
+
+	// 1. Markdown renders calibrated confidence, Evidence Basis, and Verification Hint right after Recommendation.
+	md := RenderMarkdown(res)
+	wantMeta := "- **Severity:** `high` | **Confidence:** `medium` | **Evidence Basis:** `target_text_only` | **Category:** `security`\n"
+	if !strings.Contains(md, wantMeta) {
+		t.Errorf("Markdown missing expected calibrated metadata line:\nwant: %q\ngot:\n%s", wantMeta, md)
+	}
+	wantRecHint := "- **Recommendation:** Verify gateway config or enforce rate limit in service.\n- **Verification Hint:** Run git grep RateLimit across internal/gateway/ to confirm.\n"
+	if !strings.Contains(md, wantRecHint) {
+		t.Errorf("Markdown must render Verification Hint right after Recommendation:\nwant: %q\ngot:\n%s", wantRecHint, md)
+	}
+
+	// 2. JSON (schema_version: 1) emits calibrated confidence AND always emits evidence_basis + verification_hint (no omitempty).
+	raw, err := RenderJSON(res)
+	if err != nil {
+		t.Fatalf("RenderJSON error: %v", err)
+	}
+	var decoded struct {
+		SchemaVersion int                         `json:"schema_version"`
+		Findings      []map[string]json.RawMessage `json:"findings"`
+		Concerns      []map[string]json.RawMessage `json:"concerns"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal error: %v", err)
+	}
+	if decoded.SchemaVersion != 1 {
+		t.Fatalf("expected schema_version 1, got %d", decoded.SchemaVersion)
+	}
+	if strings.TrimSpace(string(decoded.Findings[0]["confidence"])) != `"medium"` {
+		t.Fatalf("JSON finding confidence = %s, want \"medium\"", string(decoded.Findings[0]["confidence"]))
+	}
+	if strings.TrimSpace(string(decoded.Findings[0]["evidence_basis"])) != `"target_text_only"` {
+		t.Fatalf("JSON finding evidence_basis = %s, want \"target_text_only\"", string(decoded.Findings[0]["evidence_basis"]))
+	}
+	if strings.TrimSpace(string(decoded.Findings[0]["verification_hint"])) != `"Run git grep RateLimit across internal/gateway/ to confirm."` {
+		t.Fatalf("JSON finding verification_hint = %s", string(decoded.Findings[0]["verification_hint"]))
+	}
+	// Even when empty on Concern, both keys MUST be present (no omitempty).
+	for _, key := range []string{"evidence_basis", "verification_hint"} {
+		if _, ok := decoded.Concerns[0][key]; !ok {
+			t.Errorf("JSON concern missing required key %q (must not use omitempty): %v", key, decoded.Concerns[0])
+		}
+	}
+
+	// 3. CheckFailOn agrees with normalized Result on Tier 1 severity threshold (degraded run still evaluates Findings).
+	if err := CheckFailOn(res, review.SeverityHigh); !errors.Is(err, secerr.ErrFindingsThreshold) {
+		t.Fatalf("CheckFailOn(res, high) = %v, want ErrFindingsThreshold", err)
+	}
+	if err := CheckFailOn(norm, review.SeverityHigh); !errors.Is(err, secerr.ErrFindingsThreshold) {
+		t.Fatalf("CheckFailOn(norm, high) = %v, want ErrFindingsThreshold", err)
+	}
+}

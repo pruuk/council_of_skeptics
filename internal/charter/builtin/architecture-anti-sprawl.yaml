@@ -18,3 +18,4 @@ checklist:
   - Identify cyclic or inverted dependencies, leaky abstractions, and misplaced responsibilities across packages.
   - Flag over-engineered indirection, dead code paths, or fragile state coupling that makes future changes error-prone.
   - Verify resource lifecycles, cleanup ordering, and error propagation boundaries are clean and deterministic.
+  - Flag oversized or monolithic plans and designs that bundle unrelated concerns and should be split into smaller, independently verifiable milestones.

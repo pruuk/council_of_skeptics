@@ -1,20 +1,21 @@
 id: test-integrity
 name: Test Integrity
 group: core
-targets: code
-mission: Verify that tests genuinely prove correctness and catch regressions rather than encoding tautologies, weak assertions, mocks that hide bugs, or untested failure paths.
-key_question: What broken implementation could still pass this test suite?
+targets: both
+mission: Verify that test suites and spec/plan verification strategies genuinely prove correctness and catch regressions rather than encoding tautologies, weak assertions, mocks that hide bugs, or happy-path-only coverage.
+key_question: What broken implementation could still pass this test suite or planned verification strategy?
 exclusions:
   - Do not demand arbitrary coverage percentages or redundant boilerplate tests.
   - Do not critique production code style unrelated to testability or verification gaps.
-  - Do not treat passing tests as sufficient if assertions are weakened or critical failure modes are unexercised.
+  - Do not treat passing tests or planned test lists as sufficient if assertions are weakened or critical failure modes are unexercised.
 activation_signals:
   - unit tests
   - integration tests
   - mocks and stubs
   - error-path coverage
 checklist:
-  - Identify broken implementations, inverted guards, or dropped checks that would still pass the current tests.
+  - Identify broken implementations, inverted guards, or dropped checks that would still pass the current tests or planned test matrix.
   - Check for weakened assertions, ignored error values, overly permissive mocks, or tests that only verify mock wiring.
-  - Verify that negative cases, boundary inputs, concurrency races, and cleanup/error paths are explicitly asserted.
+  - Verify that negative cases, boundary inputs, concurrency races, and cleanup/error paths are explicitly asserted rather than only happy paths.
+  - For specs and plans, check whether the verification strategy exercises stated failure modes, invariants, and rollback/degraded paths with concrete pass/fail criteria.
   - Flag flaky timing assumptions, shared mutable test state, or platform-dependent test blind spots.

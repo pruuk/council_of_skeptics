@@ -857,7 +857,7 @@ func TestEstimate_Tier1BeatsSignalStuffedRepoCharterAndDeduplicatesRuleset(t *te
 func TestEstimate_CompatibilityCheckedAcrossAllTiers(t *testing.T) {
 	builtins := loadBuiltinsOrFatal(t)
 
-	// (bar, code) must exclude test-integrity (TargetCode) and any TargetSpec specialist.
+	// (bar, code) must exclude TargetCode and TargetSpec charters while allowing TargetBoth (including test-integrity).
 	specOnlyCharter := charter.Charter{
 		ID:                "spec-only-specialist",
 		Name:              "Spec Only",
@@ -870,7 +870,19 @@ func TestEstimate_CompatibilityCheckedAcrossAllTiers(t *testing.T) {
 		Checklist:         []string{"c"},
 		ActivationSignals: []string{"specmarker"},
 	}
-	catalog := append(slices.Clone(builtins), specOnlyCharter)
+	codeOnlyCharter := charter.Charter{
+		ID:                "code-only-specialist",
+		Name:              "Code Only",
+		Group:             charter.GroupSpecialist,
+		Targets:           charter.TargetCode,
+		Source:            charter.SourceRepo,
+		Mission:           "m",
+		KeyQuestion:       "q",
+		Exclusions:        []string{"e"},
+		Checklist:         []string{"c"},
+		ActivationSignals: []string{"codemarker"},
+	}
+	catalog := append(slices.Clone(builtins), specOnlyCharter, codeOnlyCharter)
 
 	ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
 		role    string
@@ -878,7 +890,7 @@ func TestEstimate_CompatibilityCheckedAcrossAllTiers(t *testing.T) {
 	}{
 		"targets/01-main.go": {
 			role:    evidence.RoleTarget,
-			content: []byte("package main\n// specmarker\n"),
+			content: []byte("package main\n// specmarker codemarker\n"),
 		},
 	})
 
@@ -893,8 +905,11 @@ func TestEstimate_CompatibilityCheckedAcrossAllTiers(t *testing.T) {
 		t.Fatalf("Estimate(bar, code): %v", err)
 	}
 
+	if _, ok := findSelection(res.Selected, "test-integrity"); !ok {
+		t.Fatalf("expected test-integrity (targets: both) to be selected for (bar, code); got %v", selectedIDs(res))
+	}
 	for _, s := range res.Selected {
-		if s.CharterID == "test-integrity" || s.CharterID == "spec-only-specialist" {
+		if s.CharterID == "code-only-specialist" || s.CharterID == "spec-only-specialist" {
 			t.Fatalf("incompatible charter %q selected for (bar, code)", s.CharterID)
 		}
 	}
@@ -1120,4 +1135,200 @@ func TestEstimate_DiffGitHeaderUnquotedSpaces(t *testing.T) {
 	if res.ScopeTier != ScopeSmall {
 		t.Fatalf("ScopeTier = %q, want %q", res.ScopeTier, ScopeSmall)
 	}
+}
+
+func TestEstimate_CoreBaselineParityWithSelectForTarget(t *testing.T) {
+	builtins := loadBuiltinsOrFatal(t)
+
+	combos := []struct {
+		mode       evidence.Mode
+		targetKind charter.TargetKind
+	}{
+		{evidence.ModeBAR, charter.TargetSpec},
+		{evidence.ModeBAR, charter.TargetCode},
+		{evidence.ModeCAR, charter.TargetSpec},
+		{evidence.ModeCAR, charter.TargetCode},
+	}
+
+	variants := []struct {
+		name      string
+		hasRules  bool
+		fileCount int
+		wantTier  ScopeTier
+	}{
+		{name: "with_rules_small", hasRules: true, fileCount: 1, wantTier: ScopeSmall},
+		{name: "without_rules_small", hasRules: false, fileCount: 1, wantTier: ScopeSmall},
+		{name: "without_rules_standard", hasRules: false, fileCount: 4, wantTier: ScopeStandard},
+	}
+
+	for _, c := range combos {
+		for _, v := range variants {
+			t.Run(string(c.mode)+"_"+string(c.targetKind)+"_"+v.name, func(t *testing.T) {
+				files := make(map[string]struct {
+					role    string
+					content []byte
+				})
+				ext := ".md"
+				body := "# Plain Doc\nA short summary with no specialist keywords.\n"
+				if c.targetKind == charter.TargetCode {
+					ext = ".go"
+					body = "package plain\n\nfunc Hello() string { return \"ok\" }\n"
+				}
+				for i := 1; i <= v.fileCount; i++ {
+					name := filepath.ToSlash(filepath.Join("targets", "0"+string(rune('0'+i))+"-item"+ext))
+					files[name] = struct {
+						role    string
+						content []byte
+					}{role: evidence.RoleTarget, content: []byte(body)}
+				}
+				if v.hasRules {
+					files["rules/01-rules.md"] = struct {
+						role    string
+						content []byte
+					}{role: evidence.RoleRules, content: []byte("Rule 1: stay simple.\n")}
+				}
+
+				ws := makeSyntheticWorkspace(t, c.mode, files)
+				res, err := Estimate(Request{
+					Workspace:    ws,
+					Mode:         c.mode,
+					TargetKind:   c.targetKind,
+					Catalog:      builtins,
+					MaxReviewers: 20,
+				})
+				if err != nil {
+					t.Fatalf("Estimate(%s, %s, %s): %v", c.mode, c.targetKind, v.name, err)
+				}
+				if res.ScopeTier != v.wantTier {
+					t.Fatalf("ScopeTier = %q, want %q", res.ScopeTier, v.wantTier)
+				}
+
+				compatible, err := charter.SelectForTarget(builtins, string(c.mode), c.targetKind, nil)
+				if err != nil {
+					t.Fatalf("SelectForTarget(%s, %s): %v", c.mode, c.targetKind, err)
+				}
+				var wantIDs []string
+				for _, ch := range compatible {
+					if ch.Group != charter.GroupCore {
+						continue
+					}
+					if ch.ID == "ruleset-compliance" && !v.hasRules && !(c.targetKind == charter.TargetSpec && (v.wantTier == ScopeStandard || v.wantTier == ScopeLarge)) {
+						continue
+					}
+					wantIDs = append(wantIDs, ch.ID)
+				}
+
+				gotIDs := selectedIDs(res)
+				if !reflect.DeepEqual(gotIDs, wantIDs) {
+					t.Fatalf("Estimate(%s, %s, %s) selected = %v, want %v", c.mode, c.targetKind, v.name, gotIDs, wantIDs)
+				}
+			})
+		}
+	}
+}
+
+func TestEstimate_MaxReviewersBoundariesWithSpecSignals(t *testing.T) {
+	builtins := loadBuiltinsOrFatal(t)
+
+	specBody := []byte("# Auth Spec\nThis specification defines oauth and jwt token validation.\n")
+
+	t.Run("max=5 rules=true selects 5 core charters and trims specialist", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {role: evidence.RoleTarget, content: specBody},
+			"rules/01-rules.md":  {role: evidence.RoleRules, content: []byte("Rule 1: keep it tight.\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetSpec,
+			Catalog:      builtins,
+			MaxReviewers: 5,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{
+			"intent-requirements",
+			"ruleset-compliance",
+			"architecture-anti-sprawl",
+			"hostile-generalist",
+			"test-integrity",
+		}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+		trimmed, ok := findSelection(res.Skipped, "security-abuse")
+		if !ok {
+			t.Fatalf("expected security-abuse in Skipped; skipped=%+v", res.Skipped)
+		}
+		if trimmed.Reason != "capped by --max-reviewers" {
+			t.Fatalf("security-abuse skipped reason = %q, want %q", trimmed.Reason, "capped by --max-reviewers")
+		}
+	})
+
+	t.Run("max=5 rules=false small scope selects 4 core charters plus 1 specialist", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {role: evidence.RoleTarget, content: specBody},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetSpec,
+			Catalog:      builtins,
+			MaxReviewers: 5,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		if res.ScopeTier != ScopeSmall {
+			t.Fatalf("ScopeTier = %q, want %q", res.ScopeTier, ScopeSmall)
+		}
+		want := []string{
+			"intent-requirements",
+			"architecture-anti-sprawl",
+			"hostile-generalist",
+			"test-integrity",
+			"security-abuse",
+		}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+	})
+
+	t.Run("max=6 rules=true selects all 5 core charters plus 1 specialist", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {role: evidence.RoleTarget, content: specBody},
+			"rules/01-rules.md":  {role: evidence.RoleRules, content: []byte("Rule 1: keep it tight.\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetSpec,
+			Catalog:      builtins,
+			MaxReviewers: 6,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{
+			"intent-requirements",
+			"ruleset-compliance",
+			"architecture-anti-sprawl",
+			"hostile-generalist",
+			"test-integrity",
+			"security-abuse",
+		}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+	})
 }

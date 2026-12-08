@@ -33,6 +33,9 @@ func Stage2Schema() []byte {
 }
 
 // Stage3Schema returns the minified portable JSON Schema for Stage 3 challenge output.
+// challenges is validated strictly; new_findings is intentionally permissive and optional
+// so ValidateStage3 owns partial-failure-safe per-item filtering and capping without
+// discarding valid challenges.
 func Stage3Schema() []byte {
 	return append([]byte(nil), stage3SchemaMinified...)
 }
@@ -65,7 +68,9 @@ const rawStage2Schema = `{
           "failure_scenario",
           "impact",
           "recommendation",
-          "confidence"
+          "confidence",
+          "evidence_basis",
+          "verification_hint"
         ],
         "properties": {
           "finding": {"type": "string", "minLength": 1},
@@ -76,7 +81,9 @@ const rawStage2Schema = `{
           "failure_scenario": {"type": "string", "minLength": 1},
           "impact": {"type": "string", "minLength": 1},
           "recommendation": {"type": "string", "minLength": 1},
-          "confidence": {"type": "string", "enum": ["high", "medium", "low"]}
+          "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+          "evidence_basis": {"type": "string", "enum": ["verified_source", "target_text_only"]},
+          "verification_hint": {"type": "string", "minLength": 1}
         }
       }
     }
@@ -111,6 +118,10 @@ const rawStage3Schema = `{
           }
         }
       }
+    },
+    "new_findings": {
+      "type": "array",
+      "items": {"type": "object"}
     }
   }
 }`
@@ -135,6 +146,8 @@ const rawStage4Schema = `{
           "impact",
           "recommendation",
           "confidence",
+          "evidence_basis",
+          "verification_hint",
           "source_finding_ids",
           "adjudication_rationale"
         ],
@@ -148,6 +161,8 @@ const rawStage4Schema = `{
           "impact": {"type": "string", "minLength": 1},
           "recommendation": {"type": "string", "minLength": 1},
           "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+          "evidence_basis": {"type": "string", "enum": ["verified_source", "target_text_only"]},
+          "verification_hint": {"type": "string", "minLength": 1},
           "source_finding_ids": {
             "type": "array",
             "items": {"type": "string", "minLength": 1}
@@ -171,6 +186,8 @@ const rawStage4Schema = `{
           "impact",
           "recommendation",
           "confidence",
+          "evidence_basis",
+          "verification_hint",
           "source_finding_ids",
           "adjudication_rationale"
         ],
@@ -184,6 +201,8 @@ const rawStage4Schema = `{
           "impact": {"type": "string", "minLength": 1},
           "recommendation": {"type": "string", "minLength": 1},
           "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+          "evidence_basis": {"type": "string", "enum": ["verified_source", "target_text_only"]},
+          "verification_hint": {"type": "string", "minLength": 1},
           "source_finding_ids": {
             "type": "array",
             "items": {"type": "string", "minLength": 1}
@@ -207,6 +226,8 @@ const rawStage4Schema = `{
           "impact",
           "recommendation",
           "confidence",
+          "evidence_basis",
+          "verification_hint",
           "source_finding_ids",
           "adjudication_rationale"
         ],
@@ -220,6 +241,8 @@ const rawStage4Schema = `{
           "impact": {"type": "string", "minLength": 1},
           "recommendation": {"type": "string", "minLength": 1},
           "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+          "evidence_basis": {"type": "string", "enum": ["verified_source", "target_text_only"]},
+          "verification_hint": {"type": "string", "minLength": 1},
           "source_finding_ids": {
             "type": "array",
             "items": {"type": "string", "minLength": 1}

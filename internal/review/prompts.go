@@ -13,15 +13,16 @@ import (
 
 // Stage4PromptInput bundles all inputs needed to build the Stage 4 Adjudicator UserPrompt.
 type Stage4PromptInput struct {
-	EvidenceContext  string
-	ToolsEnabled     bool
-	SelectedCharters []charter.Charter
-	Stage2Findings   []IndexedFinding
-	Stage3Challenges []CharterChallenges
-	FlaggedOutputs   []FlaggedOutput
-	Warnings         []string
-	Stage2TimedOut   []string
-	Stage3TimedOut   []string
+	EvidenceContext   string
+	ToolsEnabled      bool
+	SelectedCharters  []charter.Charter
+	Stage2Findings    []IndexedFinding
+	Stage3Challenges  []CharterChallenges
+	Stage3NewFindings []IndexedFinding
+	FlaggedOutputs    []FlaggedOutput
+	Warnings          []string
+	Stage2TimedOut    []string
+	Stage3TimedOut    []string
 }
 
 // BuildManifestSummary formats a concise summary of a staged CAR workspace
@@ -54,18 +55,37 @@ func AnonymizeFindings(findings []IndexedFinding) []AnonymizedFinding {
 	out := make([]AnonymizedFinding, len(findings))
 	for i, f := range findings {
 		out[i] = AnonymizedFinding{
-			ID:              f.ID,
-			Finding:         f.Finding.Finding,
-			Location:        f.Location,
-			Severity:        f.Severity,
-			Evidence:        f.Evidence,
-			FailureScenario: f.FailureScenario,
-			Impact:          f.Impact,
-			Recommendation:  f.Recommendation,
-			Confidence:      f.Confidence,
+			ID:               f.ID,
+			Finding:          f.Finding.Finding,
+			Location:         f.Location,
+			Severity:         f.Severity,
+			Evidence:         f.Evidence,
+			FailureScenario:  f.FailureScenario,
+			Impact:           f.Impact,
+			Recommendation:   f.Recommendation,
+			Confidence:       f.Confidence,
+			EvidenceBasis:    f.EvidenceBasis,
+			VerificationHint: f.VerificationHint,
 		}
 	}
 	return out
+}
+
+// evidenceCalibrationPromptRules returns the single shared calibration fragment
+// injected into Stage 2, Stage 3, and Stage 4 system prompts so evidence_basis,
+// verification_hint, prevalence (L11), and impact (L15) rules never drift.
+func evidenceCalibrationPromptRules(toolsEnabled bool) string {
+	var b strings.Builder
+	b.WriteString("- evidence_basis MUST be \"verified_source\" (directly proven by the framed target artifact itself or directly verified via read-only workspace tools) or \"target_text_only\" (relies on unverified assertions about unshown code, runtime behavior, or uncounted data).\n")
+	b.WriteString("- Never assign confidence \"high\" to a \"target_text_only\" claim; use \"medium\" or \"low\".\n")
+	if toolsEnabled {
+		b.WriteString("- verification_hint MUST cite the exact staged file/symbol/line or command to verify or refute the claim.\n")
+	} else {
+		b.WriteString("- verification_hint MUST cite the framed artifact section/heading OR describe a concrete repo check command the author should run; NEVER fabricate unshown repo file paths, line numbers, or counts.\n")
+	}
+	b.WriteString("- Prevalence (L11): state \"frequency unknown\" (or omit prevalence claims) whenever occurrences were not actually counted.\n")
+	b.WriteString("- Impact calibration (L15): explicitly distinguish shipped/reachable impact from theoretical or future-code impact; do not inflate severity for unreachable scenarios.\n")
+	return b.String()
 }
 
 // BuildStage2SystemPrompt builds the Stage 2 Independent Investigation SystemPrompt
@@ -96,6 +116,8 @@ func BuildStage2SystemPrompt(c charter.Charter, mode evidence.Mode, toolsEnabled
 	b.WriteString("\nAnti-Noise & Output Contract:\n")
 	b.WriteString("- Return strictly valid JSON matching the provided JSON Schema.\n")
 	b.WriteString("- Every finding MUST cite concrete evidence (file:line, section, or exact quote) and a concrete, plausible failure_scenario.\n")
+	b.WriteString(evidenceCalibrationPromptRules(toolsEnabled))
+	b.WriteString("- Simplification-first (L19): prefer deletion, consolidation, or simpler invariants over introducing new abstraction layers, wrappers, or config knobs.\n")
 	b.WriteString("- Never use blank strings or placeholders (n/a, none, tbd, todo, -, ..., unknown) in any required field.\n")
 	b.WriteString("- If you find no qualifying defects, set no_findings=true, findings=[], and provide a concrete no_findings_rationale explaining what you verified.\n")
 	b.WriteString("- If you report findings, set no_findings=false and leave no_findings_rationale=\"\".\n")
@@ -131,10 +153,16 @@ func BuildStage3SystemPrompt(c charter.Charter, mode evidence.Mode, toolsEnabled
 	b.WriteString("\nChallenge Round Rules:\n")
 	b.WriteString("- Stage 2 findings are anonymized (F-001, F-002, ...). Evaluate every claim purely on evidence.\n")
 	b.WriteString("- Allowed stances: support, challenge, extend, shared_root_cause.\n")
+	b.WriteString("- Recommendation challenges (L12): challenge not only claims but also flawed, regression-inducing, or over-engineered recommendations (\"what does this fix break?\") using stance \"challenge\" or \"extend\".\n")
 	b.WriteString("- Only reference real F-* IDs present in the anonymized findings list.\n")
 	b.WriteString("- shared_root_cause MUST include at least one other finding ID in related_finding_ids (never self-reference or duplicate).\n")
 	b.WriteString("- Every challenge MUST include concrete argument and evidence (no blanks or placeholders).\n")
-	b.WriteString("- If you concur with all findings and have no material evidence to add, return {\"challenges\":[]}.\n")
+	b.WriteString("- New findings (L7): emit \"new_findings\" ONLY for genuinely new defects or cross-finding interactions revealed by combining anonymized Stage 2 findings (never duplicate existing F-* items), or [] when none. Each entry MUST include finding, location, severity, category, evidence, failure_scenario, impact, recommendation, confidence, evidence_basis, and verification_hint.\n")
+	if !toolsEnabled {
+		b.WriteString("- Because workspace tools are disabled in this stage, any Stage 3 new_findings are deterministically bounded to evidence_basis \"target_text_only\" before ranking.\n")
+	}
+	b.WriteString(evidenceCalibrationPromptRules(toolsEnabled))
+	b.WriteString("- If you concur with all findings and have no material evidence or new findings to add, return {\"challenges\":[],\"new_findings\":[]}.\n")
 	b.WriteString("- Return strictly valid JSON matching the provided JSON Schema. Never fabricate evidence.\n")
 	return b.String()
 }
@@ -172,17 +200,22 @@ func BuildStage4SystemPrompt(mode evidence.Mode, toolsEnabled bool) string {
 		b.WriteString("Read-only workspace tools are enabled; verify disputed claims directly against the staged workspace.\n")
 	}
 	b.WriteString("\nAdjudication Rules:\n")
-	b.WriteString("- Evaluate every Stage 2 candidate finding purely on evidence and Stage 3 challenges (never by blind majority vote).\n")
+	b.WriteString("- Evaluate every Stage 2 (F-*) and Stage 3 (S3-* in stage3_new_findings) candidate finding purely on evidence and Stage 3 challenges (never by blind majority vote). S3-* items did not undergo Stage 3 peer challenge and default to Tier 2 (concerns) unless evidence is independently conclusive.\n")
 	b.WriteString("- Merge duplicates into a single verdict item listing all merged source_finding_ids.\n")
-	b.WriteString("- Classify upheld items into 3 tiers:\n")
-	b.WriteString("  1. findings: actionable, evidence-backed defects with concrete failure_scenario.\n")
-	b.WriteString("  2. concerns: credible risks needing investigation, with concrete failure_scenario.\n")
-	b.WriteString("  3. observations: informational improvements or design alternatives (failure_scenario may be \"\").\n")
+	if !toolsEnabled {
+		b.WriteString("- When workspace tools are disabled, dismiss S3-* items that merely duplicate an existing F-* finding rather than merging them into the F-* finding.\n")
+	}
+	b.WriteString("- Classify upheld items into 3 tiers (L20 severity/tier rubric):\n")
+	b.WriteString("  1. findings (Tier 1): actionable defects with concrete evidence and failure_scenario, including silent data/state corruption, broken invariants, security boundary flaws, or 3+ duplicated core invariants that can drift out of sync. Precedence: defects proven directly in the staged target/source belong in Tier 1 regardless of mode; target_text_only demotes to Tier 2 ONLY when the defect's existence depends on unverified external code/runtime assumptions.\n")
+	b.WriteString("  2. concerns (Tier 2): credible risks where key context is unverified (target_text_only or \"frequency unknown\") or runtime-conditional, plus unchallenged S3-* items unless independently conclusive, with concrete failure_scenario.\n")
+	b.WriteString("  3. observations (Tier 3): informational improvements, optional simplifications, or ergonomic alternatives without a concrete failure path (failure_scenario may be \"\").\n")
 	b.WriteString("- Place rejected candidates in dismissed with concrete evidence-backed reason.\n")
-	b.WriteString("- STRICT PARTITION: When Stage 2 findings exist, EVERY F-* ID MUST appear in EXACTLY ONE entry across findings, concerns, observations, and dismissed (no silent drops, no overlap, no unknown or duplicate IDs).\n")
+	b.WriteString("- STRICT PARTITION: When candidate findings exist, EVERY F-* and S3-* ID MUST appear in EXACTLY ONE entry across findings, concerns, observations, and dismissed (no silent drops, no overlap, no unknown or duplicate IDs).\n")
 	b.WriteString("- ZERO-FINDING INVARIANT: When Stage 2 produced 0 findings, findings, concerns, observations, and dismissed MUST ALL be empty arrays []; record any gaps strictly in coverage_audit.\n")
 	b.WriteString("- COVERAGE AUDIT: charter_coverage MUST include every selected charter_id exactly once with status in {covered, partial, gap, unrepairable} and concrete notes.\n")
 	b.WriteString("- TIMED-OUT REVIEWERS: Mark any charter in stage2_timed_out with status \"gap\" in charter_coverage and record any Stage 2 or Stage 3 timeouts in blind_spots.\n")
+	b.WriteString(evidenceCalibrationPromptRules(toolsEnabled))
+	b.WriteString("- Simplification-first (L19): prefer deletion, consolidation, or simpler invariants over introducing new abstraction layers, wrappers, or config knobs.\n")
 	b.WriteString("- Never use blank strings or placeholders (n/a, none, tbd, todo, -, ..., unknown) in required text fields. Never fabricate evidence.\n")
 	b.WriteString("- Return strictly valid JSON matching the provided JSON Schema.\n")
 	return b.String()
@@ -201,21 +234,23 @@ func BuildStage4UserPrompt(in Stage4PromptInput) (string, error) {
 	}
 
 	packet := struct {
-		SelectedCharters []rosterEntry       `json:"selected_charters"`
-		Stage2Findings   []IndexedFinding    `json:"stage2_findings"`
-		Stage3Challenges []CharterChallenges `json:"stage3_challenges"`
-		FlaggedOutputs   []FlaggedOutput     `json:"flagged_outputs"`
-		Warnings         []string            `json:"warnings"`
-		Stage2TimedOut   []string            `json:"stage2_timed_out,omitempty"`
-		Stage3TimedOut   []string            `json:"stage3_timed_out,omitempty"`
+		SelectedCharters  []rosterEntry       `json:"selected_charters"`
+		Stage2Findings    []IndexedFinding    `json:"stage2_findings"`
+		Stage3Challenges  []CharterChallenges `json:"stage3_challenges"`
+		Stage3NewFindings []IndexedFinding    `json:"stage3_new_findings"`
+		FlaggedOutputs    []FlaggedOutput     `json:"flagged_outputs"`
+		Warnings          []string            `json:"warnings"`
+		Stage2TimedOut    []string            `json:"stage2_timed_out,omitempty"`
+		Stage3TimedOut    []string            `json:"stage3_timed_out,omitempty"`
 	}{
-		SelectedCharters: roster,
-		Stage2Findings:   nonNilSlice(in.Stage2Findings),
-		Stage3Challenges: nonNilSlice(in.Stage3Challenges),
-		FlaggedOutputs:   nonNilSlice(in.FlaggedOutputs),
-		Warnings:         nonNilSlice(in.Warnings),
-		Stage2TimedOut:   in.Stage2TimedOut,
-		Stage3TimedOut:   in.Stage3TimedOut,
+		SelectedCharters:  roster,
+		Stage2Findings:    nonNilSlice(in.Stage2Findings),
+		Stage3Challenges:  nonNilSlice(in.Stage3Challenges),
+		Stage3NewFindings: nonNilSlice(in.Stage3NewFindings),
+		FlaggedOutputs:    nonNilSlice(in.FlaggedOutputs),
+		Warnings:          nonNilSlice(in.Warnings),
+		Stage2TimedOut:    in.Stage2TimedOut,
+		Stage3TimedOut:    in.Stage3TimedOut,
 	}
 
 	packetJSON, err := json.Marshal(packet)
@@ -311,6 +346,30 @@ func ValidateCharterPromptBudget(c charter.Charter, mode evidence.Mode) error {
 			return fmt.Errorf(
 				"%w: charter %q stage3 system prompt + schema (%d bytes) exceeds max flag budget (%d bytes)",
 				secerr.ErrValidation, c.ID, total, provider.MaxClaudeFlagBytes,
+			)
+		}
+	}
+	return nil
+}
+
+// ValidateStage4PromptBudget verifies that Stage 4's (SystemPrompt + JSONSchema)
+// byte length stays within provider.MaxClaudeFlagBytes for the given review mode
+// (checking toolsEnabled=false in BAR and both false/true in CAR).
+func ValidateStage4PromptBudget(mode evidence.Mode) error {
+	if err := mode.Validate(); err != nil {
+		return err
+	}
+	s4Schema := Stage4Schema()
+	toolModes := []bool{false}
+	if mode == evidence.ModeCAR {
+		toolModes = []bool{false, true}
+	}
+	for _, usesTools := range toolModes {
+		p4 := BuildStage4SystemPrompt(mode, usesTools)
+		if total := len(p4) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
+			return fmt.Errorf(
+				"%w: stage4 system prompt + schema (mode=%s, tools=%v, %d bytes) exceeds max flag budget (%d bytes)",
+				secerr.ErrValidation, mode, usesTools, total, provider.MaxClaudeFlagBytes,
 			)
 		}
 	}

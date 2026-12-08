@@ -147,20 +147,25 @@ func TestStage3AnonymizationStripsCharterAndCategory(t *testing.T) {
 			ID:        "F-001",
 			CharterID: "intent-requirements",
 			Finding: Finding{
-				Finding:         "Missing validation on timeout flag",
-				Location:        "internal/cli/review.go:20",
-				Severity:        SeverityHigh,
-				Category:        "SECRET_CATEGORY_MARKER",
-				Evidence:        "review.go:20 accepts negative durations",
-				FailureScenario: "Caller passes --timeout -5s and triggers immediate cancellation",
-				Impact:          "Review always fails with confusing error",
-				Recommendation:  "Reject timeout <= 0 with secerr.ErrValidation",
-				Confidence:      ConfidenceHigh,
+				Finding:          "Missing validation on timeout flag",
+				Location:         "internal/cli/review.go:20",
+				Severity:         SeverityHigh,
+				Category:         "SECRET_CATEGORY_MARKER",
+				Evidence:         "review.go:20 accepts negative durations",
+				FailureScenario:  "Caller passes --timeout -5s and triggers immediate cancellation",
+				Impact:           "Review always fails with confusing error",
+				Recommendation:   "Reject timeout <= 0 with secerr.ErrValidation",
+				Confidence:       ConfidenceHigh,
+				EvidenceBasis:    EvidenceBasisVerifiedSource,
+				VerificationHint: "Inspect internal/cli/review.go:20 timeout parsing",
 			},
 		},
 	}
 
 	anon := AnonymizeFindings(findings)
+	if len(anon) != 1 || anon[0].EvidenceBasis != EvidenceBasisVerifiedSource || anon[0].VerificationHint != "Inspect internal/cli/review.go:20 timeout parsing" {
+		t.Fatalf("AnonymizeFindings must preserve evidence_basis and verification_hint, got %+v", anon)
+	}
 	rawAnon, err := json.Marshal(anon)
 	if err != nil {
 		t.Fatalf("marshal anon: %v", err)
@@ -234,6 +239,9 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 	}
 
 	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+		if err := ValidateStage4PromptBudget(mode); err != nil {
+			t.Errorf("ValidateStage4PromptBudget(%s) failed: %v", mode, err)
+		}
 		for _, tools := range []bool{false, true} {
 			p4 := BuildStage4SystemPrompt(mode, tools)
 			if total := len(p4) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
@@ -241,6 +249,9 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 					mode, tools, len(p4), len(s4Schema), total, provider.MaxClaudeFlagBytes)
 			}
 		}
+	}
+	if err := ValidateStage4PromptBudget(evidence.Mode("invalid")); !errors.Is(err, secerr.ErrValidation) {
+		t.Errorf("ValidateStage4PromptBudget(invalid) expected ErrValidation, got %v", err)
 	}
 
 	repairCases := []struct {
@@ -272,27 +283,32 @@ func TestValidateCharterPromptBudget_Boundaries(t *testing.T) {
 		Exclusions:  []string{"excl"},
 	}
 
-	// Stage 2 exact boundary (CAR tools=true is the longest Stage 2 variant).
-	s2Base := len(BuildStage2SystemPrompt(base, evidence.ModeCAR, true)) + len(Stage2Schema())
+	// Stage 2 exact boundary (use the longest Stage 2/3 CAR variant so Mission padding hits exact MaxClaudeFlagBytes).
+	s2Base := max(
+		len(BuildStage2SystemPrompt(base, evidence.ModeCAR, false))+len(Stage2Schema()),
+		len(BuildStage2SystemPrompt(base, evidence.ModeCAR, true))+len(Stage2Schema()),
+		len(BuildStage3SystemPrompt(base, evidence.ModeCAR, false))+len(Stage3Schema()),
+		len(BuildStage3SystemPrompt(base, evidence.ModeCAR, true))+len(Stage3Schema()),
+	)
 	padExact := provider.MaxClaudeFlagBytes - s2Base
 	exactS2 := base
 	exactS2.Mission = "m" + strings.Repeat("a", padExact)
 	if err := ValidateCharterPromptBudget(exactS2, evidence.ModeCAR); err != nil {
-		t.Fatalf("expected exact MaxClaudeFlagBytes Stage 2 prompt+schema to pass, got: %v", err)
+		t.Fatalf("expected exact MaxClaudeFlagBytes prompt+schema to pass, got: %v", err)
 	}
 	overS2 := base
 	overS2.Mission = "m" + strings.Repeat("a", padExact+1)
 	if err := ValidateCharterPromptBudget(overS2, evidence.ModeCAR); !errors.Is(err, secerr.ErrValidation) {
-		t.Fatalf("expected MaxClaudeFlagBytes+1 Stage 2 prompt+schema to fail ErrValidation, got: %v", err)
+		t.Fatalf("expected MaxClaudeFlagBytes+1 prompt+schema to fail ErrValidation, got: %v", err)
 	}
 
 	// Stage 3 exact boundary via Stage3Guidance (while Stage 2 stays tiny).
-	s3Base := len(BuildStage3SystemPrompt(base, evidence.ModeCAR, true)) + len(Stage3Schema())
-	// Account for the "Stage 3 Charter Guidance: \n" line added when Stage3Guidance becomes non-empty.
 	withOne := base
 	withOne.Stage3Guidance = "x"
-	s3WithOne := len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, true)) + len(Stage3Schema())
-	_ = s3Base
+	s3WithOne := max(
+		len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, false))+len(Stage3Schema()),
+		len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, true))+len(Stage3Schema()),
+	)
 	padS3 := provider.MaxClaudeFlagBytes - s3WithOne
 	exactS3 := base
 	exactS3.Stage3Guidance = "x" + strings.Repeat("g", padS3)
@@ -303,5 +319,170 @@ func TestValidateCharterPromptBudget_Boundaries(t *testing.T) {
 	overS3.Stage3Guidance = "x" + strings.Repeat("g", padS3+1)
 	if err := ValidateCharterPromptBudget(overS3, evidence.ModeCAR); !errors.Is(err, secerr.ErrValidation) {
 		t.Fatalf("expected MaxClaudeFlagBytes+1 Stage 3 prompt+schema to fail ErrValidation, got: %v", err)
+	}
+}
+
+func TestStage2And4PromptCalibrationRules(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	c := builtins[0]
+
+	cases := []struct {
+		name         string
+		prompt       string
+		toolsEnabled bool
+	}{
+		{"stage2 BAR", BuildStage2SystemPrompt(c, evidence.ModeBAR, false), false},
+		{"stage2 CAR tools", BuildStage2SystemPrompt(c, evidence.ModeCAR, true), true},
+		{"stage4 BAR", BuildStage4SystemPrompt(evidence.ModeBAR, false), false},
+		{"stage4 CAR tools", BuildStage4SystemPrompt(evidence.ModeCAR, true), true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			low := strings.ToLower(tc.prompt)
+			for _, want := range []string{
+				"verified_source",
+				"target_text_only",
+				"verification_hint",
+				"frequency unknown",
+				"theoretical",
+				"simplif",
+			} {
+				if !strings.Contains(low, want) {
+					t.Errorf("%s prompt missing %q:\n%s", tc.name, want, tc.prompt)
+				}
+			}
+			if !tc.toolsEnabled && !strings.Contains(low, "fabricat") {
+				t.Errorf("%s no-tools prompt must explicitly forbid fabricating unshown repo paths/lines/counts", tc.name)
+			}
+		})
+	}
+}
+
+func TestPromptRequirementMatrixAndBudget(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	if len(builtins) != 12 {
+		t.Fatalf("expected 12 built-in charters, got %d", len(builtins))
+	}
+	sampleCharter := builtins[0]
+
+	type matrixCase struct {
+		name         string
+		stage        string
+		mode         evidence.Mode
+		toolsEnabled bool
+		reqID        string
+		mustContain  []string
+	}
+
+	buildPrompt := func(stage string, mode evidence.Mode, tools bool) string {
+		switch stage {
+		case "stage2":
+			return BuildStage2SystemPrompt(sampleCharter, mode, tools)
+		case "stage3":
+			return BuildStage3SystemPrompt(sampleCharter, mode, tools)
+		case "stage4":
+			return BuildStage4SystemPrompt(mode, tools)
+		default:
+			t.Fatalf("unknown stage %q", stage)
+			return ""
+		}
+	}
+
+	modes := []struct {
+		mode  evidence.Mode
+		tools bool
+		label string
+	}{
+		{evidence.ModeBAR, false, "BAR"},
+		{evidence.ModeCAR, true, "CAR"},
+	}
+
+	var cases []matrixCase
+	for _, m := range modes {
+		// L10, L11, L14, L15 apply across Stage 2, 3, and 4 via shared evidenceCalibrationPromptRules.
+		for _, stage := range []string{"stage2", "stage3", "stage4"} {
+			cases = append(cases,
+				matrixCase{
+					name: stage + "_" + m.label + "_L10", stage: stage, mode: m.mode, toolsEnabled: m.tools, reqID: "L10",
+					mustContain: []string{"verified_source", "target_text_only"},
+				},
+				matrixCase{
+					name: stage + "_" + m.label + "_L11", stage: stage, mode: m.mode, toolsEnabled: m.tools, reqID: "L11",
+					mustContain: []string{"frequency unknown"},
+				},
+				matrixCase{
+					name: stage + "_" + m.label + "_L15", stage: stage, mode: m.mode, toolsEnabled: m.tools, reqID: "L15",
+					mustContain: []string{"shipped/reachable", "theoretical"},
+				},
+			)
+			l14Tokens := []string{"verification_hint"}
+			if m.tools {
+				l14Tokens = append(l14Tokens, "staged file/symbol/line")
+			} else {
+				l14Tokens = append(l14Tokens, "never fabricate unshown repo file paths")
+			}
+			cases = append(cases, matrixCase{
+				name: stage + "_" + m.label + "_L14", stage: stage, mode: m.mode, toolsEnabled: m.tools, reqID: "L14",
+				mustContain: l14Tokens,
+			})
+		}
+
+		// L12 applies to Stage 3 (recommendation challenges) + L7 (new_findings).
+		cases = append(cases, matrixCase{
+			name: "stage3_" + m.label + "_L12_and_L7", stage: "stage3", mode: m.mode, toolsEnabled: m.tools, reqID: "L12",
+			mustContain: []string{"recommendation", "what does this fix break", "new_findings"},
+		})
+
+		// L19 applies to Stage 2 and Stage 4 (simplification-first).
+		for _, stage := range []string{"stage2", "stage4"} {
+			cases = append(cases, matrixCase{
+				name: stage + "_" + m.label + "_L19", stage: stage, mode: m.mode, toolsEnabled: m.tools, reqID: "L19",
+				mustContain: []string{"simplification-first", "deletion"},
+			})
+		}
+
+		// L20 + S3-* partition apply to Stage 4.
+		cases = append(cases, matrixCase{
+			name: "stage4_" + m.label + "_L20_and_S3", stage: "stage4", mode: m.mode, toolsEnabled: m.tools, reqID: "L20",
+			mustContain: []string{
+				"s3-*",
+				"3+ duplicated core invariants",
+				"precedence",
+				"target_text_only",
+				"tier 2",
+				"observations",
+			},
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := buildPrompt(tc.stage, tc.mode, tc.toolsEnabled)
+			low := strings.ToLower(prompt)
+			for _, tok := range tc.mustContain {
+				if !strings.Contains(low, tok) {
+					t.Errorf("%s (%s) missing required token %q:\n%s", tc.name, tc.reqID, tok, prompt)
+				}
+			}
+		})
+	}
+
+	// Verify 24 KiB budget across all 12 built-in charters (Stage 2 + Stage 3) and Stage 4 in BAR and CAR.
+	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+		for _, c := range builtins {
+			if err := ValidateCharterPromptBudget(c, mode); err != nil {
+				t.Errorf("charter %s (%s) exceeded 24 KiB budget: %v", c.ID, mode, err)
+			}
+		}
+		if err := ValidateStage4PromptBudget(mode); err != nil {
+			t.Errorf("stage4 (%s) exceeded 24 KiB budget: %v", mode, err)
+		}
 	}
 }

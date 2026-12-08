@@ -96,17 +96,35 @@ func TestLoadBuiltins(t *testing.T) {
 		t.Errorf("hostile-generalist must carry non-empty Stage3Guidance")
 	}
 
-	if byID["test-integrity"].Targets != charter.TargetCode {
-		t.Errorf("test-integrity Targets = %q, want %q", byID["test-integrity"].Targets, charter.TargetCode)
+	if byID["test-integrity"].Targets != charter.TargetBoth {
+		t.Errorf("test-integrity Targets = %q, want %q", byID["test-integrity"].Targets, charter.TargetBoth)
+	}
+	if !byID["test-integrity"].CompatibleWith("bar", charter.TargetSpec) {
+		t.Errorf("test-integrity CompatibleWith(bar, spec) = false, want true")
 	}
 
 	for _, id := range wantOrder {
-		if id == "test-integrity" {
-			continue
-		}
 		if byID[id].Targets != charter.TargetBoth {
 			t.Errorf("builtin charter %q Targets = %q, want %q", id, byID[id].Targets, charter.TargetBoth)
 		}
+	}
+
+	hasChecklistMatch := func(c charter.Charter, keywords ...string) bool {
+		for _, item := range c.Checklist {
+			low := strings.ToLower(item)
+			for _, kw := range keywords {
+				if strings.Contains(low, kw) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !hasChecklistMatch(byID["architecture-anti-sprawl"], "split", "monolithic", "oversized") {
+		t.Errorf("architecture-anti-sprawl checklist must include plan-size/splitting guidance; got %v", byID["architecture-anti-sprawl"].Checklist)
+	}
+	if !hasChecklistMatch(byID["intent-requirements"], "right-sized", "split", "deliverables", "slice") {
+		t.Errorf("intent-requirements checklist must include scope right-sizing/splitting guidance; got %v", byID["intent-requirements"].Checklist)
 	}
 }
 
@@ -306,7 +324,7 @@ func TestSelect(t *testing.T) {
 		return ids
 	}
 
-	t.Run("default BAR returns 4 charters excluding test-integrity", func(t *testing.T) {
+	t.Run("default BAR returns 5 core charters including test-integrity", func(t *testing.T) {
 		got, err := charter.Select(builtins, "bar", nil)
 		if err != nil {
 			t.Fatalf("Select(bar, nil) unexpected error: %v", err)
@@ -316,6 +334,7 @@ func TestSelect(t *testing.T) {
 			"ruleset-compliance",
 			"architecture-anti-sprawl",
 			"hostile-generalist",
+			"test-integrity",
 		}
 		if !reflect.DeepEqual(extractIDs(got), want) {
 			t.Fatalf("Select(bar, nil) = %v, want %v", extractIDs(got), want)
@@ -386,10 +405,32 @@ func TestSelect(t *testing.T) {
 		}
 	})
 
-	t.Run("test-integrity explicitly requested in BAR mode fails with ErrValidation", func(t *testing.T) {
-		_, err := charter.Select(builtins, "bar", []string{"intent-requirements", "test-integrity"})
+	t.Run("test-integrity explicitly requested in BAR mode succeeds in roster order", func(t *testing.T) {
+		got, err := charter.Select(builtins, "bar", []string{"test-integrity", "intent-requirements"})
+		if err != nil {
+			t.Fatalf("Select(bar, [test-integrity, intent-requirements]) unexpected error: %v", err)
+		}
+		want := []string{"intent-requirements", "test-integrity"}
+		if !reflect.DeepEqual(extractIDs(got), want) {
+			t.Fatalf("Select(bar, [test-integrity, intent-requirements]) = %v, want %v", extractIDs(got), want)
+		}
+	})
+
+	t.Run("code-only charter explicitly requested in BAR mode fails with ErrValidation", func(t *testing.T) {
+		custom := append([]charter.Charter(nil), builtins...)
+		custom = append(custom, charter.Charter{
+			ID:          "code-only",
+			Name:        "Code Only",
+			Group:       charter.GroupSpecialist,
+			Targets:     charter.TargetCode,
+			Mission:     "Check code only.",
+			KeyQuestion: "Is the code sound?",
+			Exclusions:  []string{"Specs."},
+			Checklist:   []string{"Check code."},
+		})
+		_, err := charter.Select(custom, "bar", []string{"intent-requirements", "code-only"})
 		if !errors.Is(err, secerr.ErrValidation) {
-			t.Fatalf("Select(bar, [test-integrity]) error = %v, want secerr.ErrValidation", err)
+			t.Fatalf("Select(bar, [code-only]) error = %v, want secerr.ErrValidation", err)
 		}
 	})
 
@@ -406,13 +447,13 @@ func TestSelect(t *testing.T) {
 			Checklist:   []string{"Check requirements."},
 		})
 
-		// Empty requested defaults to GroupCore only (preserving M2 4 BAR / 5 CAR defaults).
+		// Empty requested defaults to GroupCore only (5 BAR / 5 CAR defaults).
 		gotBAR, err := charter.Select(custom, "bar", nil)
 		if err != nil {
 			t.Fatalf("Select(custom, bar, nil) unexpected error: %v", err)
 		}
-		if len(gotBAR) != 4 {
-			t.Fatalf("Select(custom, bar, nil) len = %d, want 4", len(gotBAR))
+		if len(gotBAR) != 5 {
+			t.Fatalf("Select(custom, bar, nil) len = %d, want 5", len(gotBAR))
 		}
 
 		gotCAR, err := charter.Select(custom, "car", nil)
@@ -445,16 +486,28 @@ func TestSelectForTarget(t *testing.T) {
 		t.Fatalf("LoadBuiltins() unexpected error: %v", err)
 	}
 	catalog := append([]charter.Charter(nil), builtins...)
-	catalog = append(catalog, charter.Charter{
-		ID:          "spec-only",
-		Name:        "Spec Only",
-		Group:       charter.GroupSpecialist,
-		Targets:     charter.TargetSpec,
-		Mission:     "Check spec clarity.",
-		KeyQuestion: "Is the spec unambiguous?",
-		Exclusions:  []string{"Code style."},
-		Checklist:   []string{"Check requirements."},
-	})
+	catalog = append(catalog,
+		charter.Charter{
+			ID:          "spec-only",
+			Name:        "Spec Only",
+			Group:       charter.GroupSpecialist,
+			Targets:     charter.TargetSpec,
+			Mission:     "Check spec clarity.",
+			KeyQuestion: "Is the spec unambiguous?",
+			Exclusions:  []string{"Code style."},
+			Checklist:   []string{"Check requirements."},
+		},
+		charter.Charter{
+			ID:          "code-only",
+			Name:        "Code Only",
+			Group:       charter.GroupSpecialist,
+			Targets:     charter.TargetCode,
+			Mission:     "Check code only.",
+			KeyQuestion: "Is the code sound?",
+			Exclusions:  []string{"Specs."},
+			Checklist:   []string{"Check code."},
+		},
+	)
 
 	extractIDs := func(cs []charter.Charter) []string {
 		ids := make([]string, len(cs))
@@ -469,12 +522,15 @@ func TestSelectForTarget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SelectForTarget(bar, spec, nil) error: %v", err)
 		}
-		// 11 TargetBoth builtins + 1 TargetSpec = 12 (excludes test-integrity)
-		if len(got) != 12 {
-			t.Fatalf("SelectForTarget(bar, spec, nil) len = %d, want 12 (%v)", len(got), extractIDs(got))
+		// 12 TargetBoth builtins + 1 TargetSpec = 13 (excludes code-only)
+		if len(got) != 13 {
+			t.Fatalf("SelectForTarget(bar, spec, nil) len = %d, want 13 (%v)", len(got), extractIDs(got))
 		}
-		if _, err := charter.SelectForTarget(catalog, "bar", charter.TargetSpec, []string{"test-integrity"}); !errors.Is(err, secerr.ErrValidation) {
-			t.Fatalf("SelectForTarget(bar, spec, [test-integrity]) = %v, want ErrValidation", err)
+		if _, err := charter.SelectForTarget(catalog, "bar", charter.TargetSpec, []string{"test-integrity"}); err != nil {
+			t.Fatalf("SelectForTarget(bar, spec, [test-integrity]) unexpected error: %v", err)
+		}
+		if _, err := charter.SelectForTarget(catalog, "bar", charter.TargetSpec, []string{"code-only"}); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("SelectForTarget(bar, spec, [code-only]) = %v, want ErrValidation", err)
 		}
 	})
 
@@ -483,28 +539,31 @@ func TestSelectForTarget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SelectForTarget(bar, code, nil) error: %v", err)
 		}
-		// 11 TargetBoth builtins only
-		if len(got) != 11 {
-			t.Fatalf("SelectForTarget(bar, code, nil) len = %d, want 11", len(got))
+		// 12 TargetBoth builtins only
+		if len(got) != 12 {
+			t.Fatalf("SelectForTarget(bar, code, nil) len = %d, want 12", len(got))
 		}
-		for _, bad := range []string{"test-integrity", "spec-only"} {
+		if _, err := charter.SelectForTarget(catalog, "bar", charter.TargetCode, []string{"test-integrity"}); err != nil {
+			t.Fatalf("SelectForTarget(bar, code, [test-integrity]) unexpected error: %v", err)
+		}
+		for _, bad := range []string{"code-only", "spec-only"} {
 			if _, err := charter.SelectForTarget(catalog, "bar", charter.TargetCode, []string{bad}); !errors.Is(err, secerr.ErrValidation) {
 				t.Errorf("SelectForTarget(bar, code, [%s]) = %v, want ErrValidation", bad, err)
 			}
 		}
 	})
 
-	t.Run("car+spec allows TargetBoth and TargetSpec, forbids test-integrity", func(t *testing.T) {
-		got, err := charter.SelectForTarget(catalog, "car", charter.TargetSpec, []string{"spec-only", "security-abuse"})
+	t.Run("car+spec allows TargetBoth and TargetSpec, forbids TargetCode", func(t *testing.T) {
+		got, err := charter.SelectForTarget(catalog, "car", charter.TargetSpec, []string{"spec-only", "security-abuse", "test-integrity"})
 		if err != nil {
 			t.Fatalf("SelectForTarget(car, spec, explicit) error: %v", err)
 		}
-		want := []string{"security-abuse", "spec-only"}
+		want := []string{"test-integrity", "security-abuse", "spec-only"}
 		if !reflect.DeepEqual(extractIDs(got), want) {
 			t.Fatalf("SelectForTarget(car, spec, explicit) = %v, want %v", extractIDs(got), want)
 		}
-		if _, err := charter.SelectForTarget(catalog, "car", charter.TargetSpec, []string{"test-integrity"}); !errors.Is(err, secerr.ErrValidation) {
-			t.Fatalf("SelectForTarget(car, spec, [test-integrity]) = %v, want ErrValidation", err)
+		if _, err := charter.SelectForTarget(catalog, "car", charter.TargetSpec, []string{"code-only"}); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("SelectForTarget(car, spec, [code-only]) = %v, want ErrValidation", err)
 		}
 	})
 
@@ -513,9 +572,9 @@ func TestSelectForTarget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SelectForTarget(car, code, nil) error: %v", err)
 		}
-		// All 12 builtins, excluding spec-only
-		if len(got) != 12 {
-			t.Fatalf("SelectForTarget(car, code, nil) len = %d, want 12", len(got))
+		// All 12 builtins + code-only = 13, excluding spec-only
+		if len(got) != 13 {
+			t.Fatalf("SelectForTarget(car, code, nil) len = %d, want 13", len(got))
 		}
 		if _, err := charter.SelectForTarget(catalog, "car", charter.TargetCode, []string{"spec-only"}); !errors.Is(err, secerr.ErrValidation) {
 			t.Fatalf("SelectForTarget(car, code, [spec-only]) = %v, want ErrValidation", err)

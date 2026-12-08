@@ -285,31 +285,24 @@ func Estimate(req Request) (Result, error) {
 		addCandidate("ruleset-compliance", "tier 1 security trigger (.skeptics/ or skeptics.yaml)")
 	}
 
-	// Tier 2: Core baseline.
-	switch {
-	case req.TargetKind == charter.TargetSpec:
-		addCandidate("intent-requirements", "core baseline")
-		addCandidate("architecture-anti-sprawl", "core baseline")
-		addCandidate("hostile-generalist", "core baseline")
-		if metrics.HasRules {
-			addCandidate("ruleset-compliance", "core baseline (rules staged)")
-		} else if scopeTier == ScopeStandard || scopeTier == ScopeLarge {
-			addCandidate("ruleset-compliance", "core baseline (scope >= standard)")
+	// Tier 2: Core baseline (unified via charter.SelectForTarget).
+	compatibleCharters, err := charter.SelectForTarget(req.Catalog, string(req.Mode), req.TargetKind, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, c := range compatibleCharters {
+		if c.Group != charter.GroupCore {
+			continue
 		}
-
-	case req.Mode == evidence.ModeCAR && req.TargetKind == charter.TargetCode:
-		addCandidate("intent-requirements", "core baseline")
-		addCandidate("architecture-anti-sprawl", "core baseline")
-		addCandidate("hostile-generalist", "core baseline")
-		addCandidate("test-integrity", "core baseline")
-		if metrics.HasRules {
-			addCandidate("ruleset-compliance", "core baseline (rules staged)")
+		if c.ID == "ruleset-compliance" {
+			if metrics.HasRules {
+				addCandidate(c.ID, "core baseline (rules staged)")
+			} else if req.TargetKind == charter.TargetSpec && (scopeTier == ScopeStandard || scopeTier == ScopeLarge) {
+				addCandidate(c.ID, "core baseline (scope >= standard)")
+			}
+			continue
 		}
-
-	case req.Mode == evidence.ModeBAR && req.TargetKind == charter.TargetCode:
-		addCandidate("intent-requirements", "core baseline")
-		addCandidate("architecture-anti-sprawl", "core baseline")
-		addCandidate("hostile-generalist", "core baseline")
+		addCandidate(c.ID, "core baseline")
 	}
 
 	// Tier 3: Matched Specialists & repo custom charters (score > 0).

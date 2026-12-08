@@ -10,12 +10,17 @@ import (
 )
 
 const (
-	maxFieldBytes       = 8 << 10 // 8 KiB per text field
-	maxStage2Findings   = 50
-	maxStage3Challenges = 100
-	maxStage4Verdicts   = 250
-	maxBlindSpots       = 50
-	maxFollowups        = 20
+	maxFieldBytes             = 8 << 10 // 8 KiB per text field
+	maxStage2Findings         = 50
+	maxStage3Challenges       = 100
+	maxStage3NewFindings      = 10
+	maxStage3RawNewFindings   = 50
+	maxTotalStage3NewFindings = 15
+	maxWarningTitles          = 5
+	maxWarningTitleBytes      = 80
+	maxStage4Verdicts         = 250
+	maxBlindSpots             = 50
+	maxFollowups              = 20
 )
 
 func semanticErr(stage, format string, args ...any) error {
@@ -59,6 +64,15 @@ func validateOptionalText(stage, field, val string) error {
 }
 
 func validateFindingFields(stage, prefix string, f Finding, allowEmptyFailureScenario bool) error {
+	if err := f.Severity.Validate(); err != nil {
+		return semanticErr(stage, "%s.severity: %v", prefix, err)
+	}
+	if err := f.Confidence.Validate(); err != nil {
+		return semanticErr(stage, "%s.confidence: %v", prefix, err)
+	}
+	if err := f.EvidenceBasis.Validate(); err != nil {
+		return semanticErr(stage, "%s.evidence_basis: %v", prefix, err)
+	}
 	requiredFields := []struct {
 		name string
 		val  string
@@ -69,6 +83,7 @@ func validateFindingFields(stage, prefix string, f Finding, allowEmptyFailureSce
 		{"evidence", f.Evidence},
 		{"impact", f.Impact},
 		{"recommendation", f.Recommendation},
+		{"verification_hint", f.VerificationHint},
 	}
 	for _, rf := range requiredFields {
 		if err := validateRequiredText(stage, prefix+"."+rf.name, rf.val); err != nil {
@@ -150,50 +165,133 @@ func ValidateStage2(raw []byte) (Stage2Output, error) {
 }
 
 // ValidateStage3 validates raw JSON against Stage3Schema and Stage 3 semantic invariants.
-func ValidateStage3(raw []byte, validFindingIDs map[string]struct{}) (Stage3Output, error) {
+// challenges is validated strictly (failing with ErrSemanticValidation on any error);
+// new_findings is filtered independently per item with bounded O(1) warnings and
+// deterministically capped at maxStage3NewFindings (10) per reviewer without
+// discarding valid challenges.
+func ValidateStage3(raw []byte, validFindingIDs map[string]struct{}) (Stage3Output, []string, error) {
+	return validateStage3(raw, validFindingIDs, false)
+}
+
+func validateStage3(raw []byte, validFindingIDs map[string]struct{}, forceTargetTextOnlyNewFindings bool) (Stage3Output, []string, error) {
 	if err := provider.ValidateJSON(Stage3Schema(), raw); err != nil {
-		return Stage3Output{}, err
+		return Stage3Output{}, nil, err
 	}
 
-	var out Stage3Output
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return Stage3Output{}, semanticErr("stage3", "unmarshal validated JSON: %v", err)
+	var wire struct {
+		Challenges  []Challenge       `json:"challenges"`
+		NewFindings []json.RawMessage `json:"new_findings"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return Stage3Output{}, nil, semanticErr("stage3", "unmarshal validated JSON: %v", err)
 	}
 
-	if len(out.Challenges) > maxStage3Challenges {
-		return Stage3Output{}, semanticErr("stage3", "challenges count %d exceeds limit %d", len(out.Challenges), maxStage3Challenges)
+	if len(wire.Challenges) > maxStage3Challenges {
+		return Stage3Output{}, nil, semanticErr("stage3", "challenges count %d exceeds limit %d", len(wire.Challenges), maxStage3Challenges)
 	}
 
-	for i, ch := range out.Challenges {
+	for i, ch := range wire.Challenges {
 		prefix := fmt.Sprintf("challenges[%d]", i)
 		if _, ok := validFindingIDs[ch.TargetFindingID]; !ok {
-			return Stage3Output{}, semanticErr("stage3", "%s references unknown target_finding_id %q", prefix, ch.TargetFindingID)
+			return Stage3Output{}, nil, semanticErr("stage3", "%s references unknown target_finding_id %q", prefix, ch.TargetFindingID)
 		}
 		if err := validateRequiredText("stage3", prefix+".argument", ch.Argument); err != nil {
-			return Stage3Output{}, err
+			return Stage3Output{}, nil, err
 		}
 		if err := validateRequiredText("stage3", prefix+".evidence", ch.Evidence); err != nil {
-			return Stage3Output{}, err
+			return Stage3Output{}, nil, err
 		}
 		if ch.Stance == StanceSharedRootCause && len(ch.RelatedFindingIDs) == 0 {
-			return Stage3Output{}, semanticErr("stage3", "%s has stance %q but related_finding_ids is empty", prefix, ch.Stance)
+			return Stage3Output{}, nil, semanticErr("stage3", "%s has stance %q but related_finding_ids is empty", prefix, ch.Stance)
 		}
 		seenRelated := make(map[string]struct{}, len(ch.RelatedFindingIDs))
 		for _, relID := range ch.RelatedFindingIDs {
 			if relID == ch.TargetFindingID {
-				return Stage3Output{}, semanticErr("stage3", "%s related_finding_ids must not self-reference target_finding_id %q", prefix, relID)
+				return Stage3Output{}, nil, semanticErr("stage3", "%s related_finding_ids must not self-reference target_finding_id %q", prefix, relID)
 			}
 			if _, ok := validFindingIDs[relID]; !ok {
-				return Stage3Output{}, semanticErr("stage3", "%s references unknown related_finding_id %q", prefix, relID)
+				return Stage3Output{}, nil, semanticErr("stage3", "%s references unknown related_finding_id %q", prefix, relID)
 			}
 			if _, dup := seenRelated[relID]; dup {
-				return Stage3Output{}, semanticErr("stage3", "%s contains duplicate related_finding_id %q", prefix, relID)
+				return Stage3Output{}, nil, semanticErr("stage3", "%s contains duplicate related_finding_id %q", prefix, relID)
 			}
 			seenRelated[relID] = struct{}{}
 		}
 	}
 
-	return out, nil
+	rawNew := wire.NewFindings
+	var warnings []string
+	if len(rawNew) > maxStage3RawNewFindings {
+		warnings = append(warnings, fmt.Sprintf(
+			"ignored %d excess raw new_findings item(s) beyond pre-check cap %d",
+			len(rawNew)-maxStage3RawNewFindings, maxStage3RawNewFindings,
+		))
+		rawNew = rawNew[:maxStage3RawNewFindings]
+	}
+
+	var validNew []Finding
+	invalidCount := 0
+	for i, itemRaw := range rawNew {
+		var f Finding
+		if err := json.Unmarshal(itemRaw, &f); err != nil {
+			invalidCount++
+			continue
+		}
+		if err := validateFindingFields("stage3", fmt.Sprintf("new_findings[%d]", i), f, false); err != nil {
+			invalidCount++
+			continue
+		}
+		if forceTargetTextOnlyNewFindings {
+			f.EvidenceBasis = EvidenceBasisTargetTextOnly
+		}
+		validNew = append(validNew, f)
+	}
+	if invalidCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("dropped %d invalid new_findings item(s)", invalidCount))
+	}
+
+	if len(validNew) > 1 {
+		sort.SliceStable(validNew, func(i, j int) bool {
+			a, b := validNew[i], validNew[j]
+			if ra, rb := SeverityRank(a.Severity), SeverityRank(b.Severity); ra != rb {
+				return ra < rb
+			}
+			ca := ConfidenceRank(calibratedConfidence(a.EvidenceBasis, a.Confidence))
+			cb := ConfidenceRank(calibratedConfidence(b.EvidenceBasis, b.Confidence))
+			if ca != cb {
+				return ca < cb
+			}
+			if a.Location != b.Location {
+				return a.Location < b.Location
+			}
+			return a.Finding < b.Finding
+		})
+	}
+
+	if len(validNew) > maxStage3NewFindings {
+		dropped := validNew[maxStage3NewFindings:]
+		validNew = validNew[:maxStage3NewFindings]
+		shown := len(dropped)
+		if shown > maxWarningTitles {
+			shown = maxWarningTitles
+		}
+		titles := make([]string, 0, shown+1)
+		for i := 0; i < shown; i++ {
+			titles = append(titles, TruncateUTF8(dropped[i].Finding, maxWarningTitleBytes))
+		}
+		if len(dropped) > shown {
+			titles = append(titles, fmt.Sprintf("... (+%d more)", len(dropped)-shown))
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"truncated new_findings from %d to %d (dropped %d: %s)",
+			len(validNew)+len(dropped), maxStage3NewFindings, len(dropped), strings.Join(titles, "; "),
+		))
+	}
+
+	return Stage3Output{
+		Challenges:  wire.Challenges,
+		NewFindings: validNew,
+	}, warnings, nil
 }
 
 // ValidateStage4 validates raw JSON against Stage4Schema and Stage 4 semantic invariants.
@@ -253,7 +351,7 @@ func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCha
 				}
 			}
 			sort.Strings(missing)
-			return Stage4Output{}, semanticErr("stage4", "Stage 2 finding(s) silently dropped: %s", strings.Join(missing, ", "))
+			return Stage4Output{}, semanticErr("stage4", "candidate finding(s) silently dropped: %s", strings.Join(missing, ", "))
 		}
 	}
 
@@ -268,15 +366,17 @@ func validateAdjudicatedTier(tier string, items []AdjudicatedItem, allowEmptyFai
 	for i, item := range items {
 		label := fmt.Sprintf("%s[%d]", tier, i)
 		f := Finding{
-			Finding:         item.Finding,
-			Location:        item.Location,
-			Severity:        item.Severity,
-			Category:        item.Category,
-			Evidence:        item.Evidence,
-			FailureScenario: item.FailureScenario,
-			Impact:          item.Impact,
-			Recommendation:  item.Recommendation,
-			Confidence:      item.Confidence,
+			Finding:          item.Finding,
+			Location:         item.Location,
+			Severity:         item.Severity,
+			Category:         item.Category,
+			Evidence:         item.Evidence,
+			FailureScenario:  item.FailureScenario,
+			Impact:           item.Impact,
+			Recommendation:   item.Recommendation,
+			Confidence:       item.Confidence,
+			EvidenceBasis:    item.EvidenceBasis,
+			VerificationHint: item.VerificationHint,
 		}
 		if err := validateFindingFields("stage4", label, f, allowEmptyFailureScenario); err != nil {
 			return err

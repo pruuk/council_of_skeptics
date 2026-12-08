@@ -106,15 +106,17 @@ func mustJSONString(t *testing.T, v any) string {
 
 func makeValidFinding(title, loc string, sev Severity, conf Confidence, cat string) Finding {
 	return Finding{
-		Finding:         title,
-		Location:        loc,
-		Severity:        sev,
-		Category:        cat,
-		Evidence:        fmt.Sprintf("Observed concrete defect at %s in staged artifact.", loc),
-		FailureScenario: fmt.Sprintf("Under load at %s, invalid state causes silent data corruption.", loc),
-		Impact:          "Users experience silent corruption and failed audit checks.",
-		Recommendation:  "Validate input strictly and fail closed before persisting.",
-		Confidence:      conf,
+		Finding:          title,
+		Location:         loc,
+		Severity:         sev,
+		Category:         cat,
+		Evidence:         fmt.Sprintf("Observed concrete defect at %s in staged artifact.", loc),
+		FailureScenario:  fmt.Sprintf("Under load at %s, invalid state causes silent data corruption.", loc),
+		Impact:           "Users experience silent corruption and failed audit checks.",
+		Recommendation:   "Validate input strictly and fail closed before persisting.",
+		Confidence:       conf,
+		EvidenceBasis:    EvidenceBasisVerifiedSource,
+		VerificationHint: fmt.Sprintf("Inspect %s in the staged artifact to verify the boundary check.", loc),
 	}
 }
 
@@ -129,6 +131,8 @@ func makeAdjudicatedItem(title, loc string, sev Severity, conf Confidence, sourc
 		Impact:                "Service returns incorrect results.",
 		Recommendation:        "Enforce explicit validation guard.",
 		Confidence:            conf,
+		EvidenceBasis:         EvidenceBasisVerifiedSource,
+		VerificationHint:      fmt.Sprintf("Inspect %s to confirm the validation guard.", loc),
 		SourceFindingIDs:      sources,
 		AdjudicationRationale: "Upheld based on direct evidence in staged target.",
 	}
@@ -356,6 +360,8 @@ func TestRun_FullPipeline_BARAndCAR_DeterministicNormalization(t *testing.T) {
 								Impact:                "Implementers may interpret wording differently.",
 								Recommendation:        "Clarify wording.",
 								Confidence:            ConfidenceMedium,
+								EvidenceBasis:         EvidenceBasisVerifiedSource,
+								VerificationHint:      "Inspect spec.md:10 wording for ambiguity.",
 								SourceFindingIDs:      []string{"F-003"},
 								AdjudicationRationale: "Informational clarity improvement.",
 							},
@@ -2608,6 +2614,8 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 								Impact:                "Users experience silent corruption and failed audit checks.",
 								Recommendation:        "Validate input strictly and fail closed before persisting.",
 								Confidence:            ConfidenceHigh,
+								EvidenceBasis:         EvidenceBasisVerifiedSource,
+								VerificationHint:      "Inspect spec.md:1 for input validation requirements.",
 								SourceFindingIDs:      []string{"F-001", "F-002"},
 								AdjudicationRationale: "Supported across both independent reviewers.",
 							},
@@ -2744,6 +2752,8 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 								Impact:                "Users experience silent corruption and failed audit checks.",
 								Recommendation:        "Validate input strictly and fail closed before persisting.",
 								Confidence:            ConfidenceHigh,
+								EvidenceBasis:         EvidenceBasisVerifiedSource,
+								VerificationHint:      "Inspect spec.md:1 for single-charter finding.",
 								SourceFindingIDs:      []string{"F-001"},
 								AdjudicationRationale: "Valid single-charter finding.",
 							},
@@ -2858,6 +2868,8 @@ func TestRun_SingleStage2TimeoutDegradesAndEnforcesCoverageGap(t *testing.T) {
 							Impact:                "Users experience silent corruption and failed audit checks.",
 							Recommendation:        "Validate input strictly and fail closed before persisting.",
 							Confidence:            ConfidenceHigh,
+							EvidenceBasis:         EvidenceBasisVerifiedSource,
+							VerificationHint:      "Inspect spec.md:1 for missing validation guard.",
 							SourceFindingIDs:      []string{"F-001", "F-002"},
 							AdjudicationRationale: "Supported by both surviving Stage 2 reviewers.",
 						},
@@ -3138,6 +3150,8 @@ func TestRun_Stage3SingleAndAllTimeoutsCompleteStage4(t *testing.T) {
 								Impact:                "Users experience silent corruption and failed audit checks.",
 								Recommendation:        "Validate input strictly and fail closed before persisting.",
 								Confidence:            ConfidenceHigh,
+								EvidenceBasis:         EvidenceBasisVerifiedSource,
+								VerificationHint:      "Inspect spec.md:1 for consolidated Stage 2 defect.",
 								SourceFindingIDs:      []string{"F-001", "F-002", "F-003"},
 								AdjudicationRationale: "Preserved from Stage 2.",
 							},
@@ -3342,6 +3356,8 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 							Impact:                "Users experience silent corruption and failed audit checks.",
 							Recommendation:        "Validate input strictly and fail closed before persisting.",
 							Confidence:            ConfidenceHigh,
+							EvidenceBasis:         EvidenceBasisVerifiedSource,
+							VerificationHint:      fmt.Sprintf("Inspect spec.md:%d for retained defect.", idx),
 							SourceFindingIDs:      []string{fid},
 							AdjudicationRationale: "Confirmed by surviving reviewer.",
 						})
@@ -3434,6 +3450,8 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 						Impact:                "Users experience silent corruption and failed audit checks.",
 						Recommendation:        "Validate input strictly and fail closed before persisting.",
 						Confidence:            ConfidenceHigh,
+						EvidenceBasis:         EvidenceBasisVerifiedSource,
+						VerificationHint:      fmt.Sprintf("Inspect spec.md:%d for recovered defect.", idx),
 						SourceFindingIDs:      []string{fid},
 						AdjudicationRationale: "Confirmed after bounded timeout retry.",
 					})
@@ -3501,6 +3519,8 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 						Impact:                "Users experience silent corruption and failed audit checks.",
 						Recommendation:        "Validate input strictly and fail closed before persisting.",
 						Confidence:            ConfidenceHigh,
+						EvidenceBasis:         EvidenceBasisVerifiedSource,
+						VerificationHint:      fmt.Sprintf("Inspect spec.md:%d for retained defect.", idx),
 						SourceFindingIDs:      []string{fid},
 						AdjudicationRationale: "Confirmed despite retries disabled.",
 					})
@@ -3588,6 +3608,8 @@ func TestRun_Stage2PartialUnrepairableWithoutTimeoutStillCompletes(t *testing.T)
 							Impact:                "Users experience silent corruption and failed audit checks.",
 							Recommendation:        "Validate input strictly and fail closed before persisting.",
 							Confidence:            ConfidenceHigh,
+							EvidenceBasis:         EvidenceBasisVerifiedSource,
+							VerificationHint:      "Inspect spec.md:10 for missing validation guard.",
 							SourceFindingIDs:      []string{"F-001"},
 							AdjudicationRationale: "Upheld from surviving reviewer.",
 						},
@@ -3617,4 +3639,932 @@ func TestRun_Stage2PartialUnrepairableWithoutTimeoutStillCompletes(t *testing.T)
 	if len(res.Findings) != 1 || len(res.Flagged) != 2 {
 		t.Fatalf("got findings=%d flagged=%d, want 1 finding and 2 flagged", len(res.Findings), len(res.Flagged))
 	}
+}
+
+func TestRun_BARProvenanceUpgradeAndMixedMerge(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	t.Run("single target_text_only source cannot be upgraded to verified_source/high in BAR", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements")
+		charterIDs := []string{"intent-requirements"}
+		originalRationale := "Original adjudicator rationale must remain untouched."
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					f := makeValidFinding("Unverified external claim", "spec.md:12", SeverityHigh, ConfidenceHigh, "correctness")
+					f.EvidenceBasis = EvidenceBasisTargetTextOnly
+					f.VerificationHint = "Run git grep for authMiddleware in the repo to verify."
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					item := makeAdjudicatedItem("Unverified external claim", "spec.md:12", SeverityHigh, ConfidenceHigh, []string{"F-001"})
+					item.EvidenceBasis = EvidenceBasisVerifiedSource // attempted upgrade in BAR!
+					item.AdjudicationRationale = originalRationale
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{item},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(res.Findings) != 1 {
+			t.Fatalf("expected 1 finding, got %d", len(res.Findings))
+		}
+		got := res.Findings[0]
+		if got.ID != "A-001" {
+			t.Fatalf("expected ID A-001, got %q", got.ID)
+		}
+		if got.EvidenceBasis != EvidenceBasisTargetTextOnly {
+			t.Fatalf("expected BAR provenance guard to force target_text_only, got %q", got.EvidenceBasis)
+		}
+		if got.Confidence != ConfidenceMedium {
+			t.Fatalf("expected deterministic cap to medium, got %q", got.Confidence)
+		}
+		if got.AdjudicationRationale != originalRationale {
+			t.Fatalf("AdjudicationRationale must remain untouched, got %q", got.AdjudicationRationale)
+		}
+		capWarnings := 0
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "A-001") && strings.Contains(strings.ToLower(w), "target_text_only") {
+				capWarnings++
+			}
+		}
+		if capWarnings != 1 {
+			t.Fatalf("expected exactly 1 cap warning naming A-001, got %d; warnings=%v", capWarnings, res.Warnings)
+		}
+	})
+
+	t.Run("mixed-basis merge in BAR downgrades to target_text_only/medium", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements", "hostile-generalist")
+		charterIDs := []string{"intent-requirements", "hostile-generalist"}
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == "intent-requirements" {
+						f := makeValidFinding("Spec contract gap", "spec.md:10", SeverityHigh, ConfidenceHigh, "requirements")
+						f.EvidenceBasis = EvidenceBasisVerifiedSource
+						return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+					}
+					f := makeValidFinding("External caller assumption", "spec.md:20", SeverityHigh, ConfidenceMedium, "correctness")
+					f.EvidenceBasis = EvidenceBasisTargetTextOnly
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					// Stage 4 merges F-001 (verified_source) + F-002 (target_text_only) and attempts verified_source/high.
+					item := makeAdjudicatedItem("Merged claim", "spec.md:10", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002"})
+					item.EvidenceBasis = EvidenceBasisVerifiedSource
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{item},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(res.Findings) != 1 {
+			t.Fatalf("expected 1 merged finding, got %d", len(res.Findings))
+		}
+		if res.Findings[0].EvidenceBasis != EvidenceBasisTargetTextOnly {
+			t.Fatalf("expected mixed-basis BAR merge to be forced to target_text_only, got %q", res.Findings[0].EvidenceBasis)
+		}
+		if res.Findings[0].Confidence != ConfidenceMedium {
+			t.Fatalf("expected mixed-basis BAR merge to be capped at medium, got %q", res.Findings[0].Confidence)
+		}
+	})
+
+	t.Run("A-007: mixed-basis provenance guard catches target_text_only in first, middle, last, and S3-* positions", func(t *testing.T) {
+		sourceBasis := map[string]EvidenceBasis{
+			"F-001":  EvidenceBasisTargetTextOnly,
+			"F-002":  EvidenceBasisVerifiedSource,
+			"F-003":  EvidenceBasisVerifiedSource,
+			"S3-001": EvidenceBasisTargetTextOnly,
+		}
+		cases := []struct {
+			name string
+			ids  []string
+		}{
+			{"first", []string{"F-001", "F-002", "F-003"}},
+			{"middle", []string{"F-002", "F-001", "F-003"}},
+			{"last", []string{"F-002", "F-003", "F-001"}},
+			{"with_S3", []string{"F-002", "S3-001"}},
+		}
+		for _, tc := range cases {
+			item := makeAdjudicatedItem("Merged "+tc.name, "spec.md:10", SeverityHigh, ConfidenceHigh, tc.ids)
+			item.EvidenceBasis = EvidenceBasisVerifiedSource
+			out := Stage4Output{Findings: []AdjudicatedItem{item}}
+			enforceEvidenceBasisProvenance(&out, sourceBasis, false)
+			if out.Findings[0].EvidenceBasis != EvidenceBasisTargetTextOnly {
+				t.Fatalf("case %s (%v): expected target_text_only, got %q", tc.name, tc.ids, out.Findings[0].EvidenceBasis)
+			}
+		}
+	})
+}
+
+func TestRun_CARToolsEnabledAdjudicatorPromotion(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+	charters := testCharters(t, "intent-requirements")
+	charterIDs := []string{"intent-requirements"}
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: true,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				f := makeValidFinding("Suspected missing guard", "main.go:3", SeverityHigh, ConfidenceMedium, "correctness")
+				f.EvidenceBasis = EvidenceBasisTargetTextOnly
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				// CAR tools-enabled adjudicator verifies source and promotes to verified_source/high.
+				item := makeAdjudicatedItem("Verified missing guard", "main.go:3", SeverityHigh, ConfidenceHigh, []string{"F-001"})
+				item.EvidenceBasis = EvidenceBasisVerifiedSource
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{item},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeCAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if len(res.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(res.Findings))
+	}
+	if res.Findings[0].EvidenceBasis != EvidenceBasisVerifiedSource || res.Findings[0].Confidence != ConfidenceHigh {
+		t.Fatalf("expected CAR tools-enabled promotion to preserve verified_source/high, got %q/%q",
+			res.Findings[0].EvidenceBasis, res.Findings[0].Confidence)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(strings.ToLower(w), "target_text_only") {
+			t.Fatalf("expected 0 cap warnings for CAR verified promotion, got warning: %q", w)
+		}
+	}
+}
+
+func TestRun_InSpecBARDefectHighConfidencePreserved(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements")
+	charterIDs := []string{"intent-requirements"}
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: false,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				f := makeValidFinding("Internal spec contradiction", "spec.md:3", SeverityHigh, ConfidenceHigh, "requirements")
+				f.EvidenceBasis = EvidenceBasisVerifiedSource
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				item := makeAdjudicatedItem("Internal spec contradiction", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001"})
+				item.EvidenceBasis = EvidenceBasisVerifiedSource
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{item},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if len(res.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(res.Findings))
+	}
+	if res.Findings[0].EvidenceBasis != EvidenceBasisVerifiedSource || res.Findings[0].Confidence != ConfidenceHigh {
+		t.Fatalf("expected in-spec BAR verified_source/high to remain uncapped, got %q/%q",
+			res.Findings[0].EvidenceBasis, res.Findings[0].Confidence)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(strings.ToLower(w), "target_text_only") {
+			t.Fatalf("expected 0 cap warnings for verified_source BAR defect, got: %q", w)
+		}
+	}
+}
+
+func TestNormalizeResult_ConfidenceCapReorderingAndIdempotency(t *testing.T) {
+	itemA := makeAdjudicatedItem("Item A (target text only)", "a.md:1", SeverityHigh, ConfidenceHigh, []string{"F-001"})
+	itemA.EvidenceBasis = EvidenceBasisTargetTextOnly
+
+	itemB := makeAdjudicatedItem("Item B (verified source)", "z.md:99", SeverityHigh, ConfidenceHigh, []string{"F-002"})
+	itemB.EvidenceBasis = EvidenceBasisVerifiedSource
+
+	in := Result{
+		Mode:     evidence.ModeBAR,
+		Charters: []string{"intent-requirements"},
+		Findings: []AdjudicatedItem{itemA, itemB},
+	}
+
+	norm, cappedIDs := normalizeResult(in)
+	if len(norm.Findings) != 2 {
+		t.Fatalf("expected 2 findings, got %d", len(norm.Findings))
+	}
+	// Item B (high) must now sort ahead of Item A (capped to medium), even though "a.md:1" < "z.md:99".
+	if norm.Findings[0].Finding != "Item B (verified source)" || norm.Findings[0].ID != "A-001" || norm.Findings[0].Confidence != ConfidenceHigh {
+		t.Fatalf("expected Item B as A-001 (high), got %+v", norm.Findings[0])
+	}
+	if norm.Findings[1].Finding != "Item A (target text only)" || norm.Findings[1].ID != "A-002" || norm.Findings[1].Confidence != ConfidenceMedium {
+		t.Fatalf("expected Item A as A-002 (medium), got %+v", norm.Findings[1])
+	}
+	if !reflect.DeepEqual(cappedIDs, []string{"A-002"}) {
+		t.Fatalf("expected post-sort capped IDs [A-002], got %v", cappedIDs)
+	}
+
+	// Idempotency: NormalizeResult(NormalizeResult(in)) must be byte-identical.
+	once := NormalizeResult(in)
+	twice := NormalizeResult(once)
+	if !bytes.Equal(mustJSON(t, once), mustJSON(t, twice)) {
+		t.Fatalf("NormalizeResult is not idempotent:\nonce=%s\ntwice=%s", mustJSON(t, once), mustJSON(t, twice))
+	}
+
+	// End-to-end Run() warning must also report post-sort ID A-002.
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "hostile-generalist")
+	charterIDs := []string{"intent-requirements", "hostile-generalist"}
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: false,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "intent-requirements" {
+					f := makeValidFinding("Item A (target text only)", "a.md:1", SeverityHigh, ConfidenceHigh, "correctness")
+					f.EvidenceBasis = EvidenceBasisTargetTextOnly
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+				}
+				f := makeValidFinding("Item B (verified source)", "z.md:99", SeverityHigh, ConfidenceHigh, "correctness")
+				f.EvidenceBasis = EvidenceBasisVerifiedSource
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				// Under calibrated Stage 2 indexing, verified_source/high (Item B) is F-001
+				// and target_text_only/high (Item A, calibrated medium) is F-002.
+				runItemA := itemA
+				runItemA.SourceFindingIDs = []string{"F-002"}
+				runItemB := itemB
+				runItemB.SourceFindingIDs = []string{"F-001"}
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{runItemA, runItemB},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+	runRes, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	foundPostSortWarning := false
+	for _, w := range runRes.Warnings {
+		if strings.Contains(w, "A-002") && !strings.Contains(w, "A-001") {
+			foundPostSortWarning = true
+		}
+	}
+	if !foundPostSortWarning {
+		t.Fatalf("expected Run() warning to name post-sort ID A-002 (not A-001), got warnings=%v", runRes.Warnings)
+	}
+}
+
+func TestRun_Stage3NewFindingsHappyPathAndBARNoToolsBound(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	t.Run("CAR tools-enabled verified S3-001 promoted and adjudicated", func(t *testing.T) {
+		ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+		charters := testCharters(t, "intent-requirements", "hostile-generalist")
+		charterIDs := []string{"intent-requirements", "hostile-generalist"}
+
+		var capturedStage4Prompt string
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: true,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					f := makeValidFinding("Stage 2 defect from "+cid, "main.go:3", SeverityHigh, ConfidenceHigh, "correctness")
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == "hostile-generalist" {
+						nf := makeValidFinding("Emergent cross-finding deadlock", "main.go:3", SeverityHigh, ConfidenceHigh, "concurrency")
+						nf.EvidenceBasis = EvidenceBasisVerifiedSource
+						return mustJSONString(t, Stage3Output{
+							Challenges: []Challenge{{
+								TargetFindingID:   "F-001",
+								Stance:            StanceSupport,
+								Argument:          "Confirmed in staged source.",
+								Evidence:          "main.go:3 has no guard",
+								RelatedFindingIDs: []string{},
+							}},
+							NewFindings: []Finding{nf},
+						}), nil
+					}
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					capturedStage4Prompt = req.UserPrompt
+					i1 := makeAdjudicatedItem("Merged Stage 2 defects", "main.go:3", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002"})
+					i2 := makeAdjudicatedItem("Emergent cross-finding deadlock", "main.go:3", SeverityHigh, ConfidenceHigh, []string{"S3-001"})
+					i2.EvidenceBasis = EvidenceBasisVerifiedSource
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{i1, i2},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeCAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if !strings.Contains(capturedStage4Prompt, `"stage3_new_findings"`) || !strings.Contains(capturedStage4Prompt, `"S3-001"`) {
+			t.Fatalf("Stage 4 prompt missing stage3_new_findings / S3-001:\n%s", capturedStage4Prompt)
+		}
+		if len(res.Findings) != 2 {
+			t.Fatalf("expected 2 findings (F-* + S3-001), got %d", len(res.Findings))
+		}
+		var foundS3 bool
+		for _, f := range res.Findings {
+			if reflect.DeepEqual(f.SourceFindingIDs, []string{"S3-001"}) {
+				foundS3 = true
+				if f.EvidenceBasis != EvidenceBasisVerifiedSource || f.Confidence != ConfidenceHigh {
+					t.Fatalf("expected CAR verified S3-001 to remain verified_source/high, got %q/%q", f.EvidenceBasis, f.Confidence)
+				}
+			}
+		}
+		if !foundS3 {
+			t.Fatalf("expected S3-001 in adjudicated findings, got %+v", res.Findings)
+		}
+	})
+
+	t.Run("BAR no-tools S3-* laundering guard forces target_text_only and medium", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements", "hostile-generalist")
+		charterIDs := []string{"intent-requirements", "hostile-generalist"}
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					f := makeValidFinding("Spec defect from "+cid, "spec.md:3", SeverityHigh, ConfidenceHigh, "requirements")
+					f.EvidenceBasis = EvidenceBasisVerifiedSource
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == "hostile-generalist" {
+						// Attempt to launder unchallenged BAR S3-* as verified_source/high.
+						nf := makeValidFinding("Unchallenged BAR S3 discovery", "spec.md:3", SeverityHigh, ConfidenceHigh, "security")
+						nf.EvidenceBasis = EvidenceBasisVerifiedSource
+						return mustJSONString(t, Stage3Output{
+							Challenges:  []Challenge{},
+							NewFindings: []Finding{nf},
+						}), nil
+					}
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					i1 := makeAdjudicatedItem("Merged spec defects", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002"})
+					i1.EvidenceBasis = EvidenceBasisVerifiedSource
+					i2 := makeAdjudicatedItem("Unchallenged BAR S3 discovery", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"S3-001"})
+					i2.EvidenceBasis = EvidenceBasisVerifiedSource
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{i1},
+						Concerns:      []AdjudicatedItem{i2},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(res.Concerns) != 1 {
+			t.Fatalf("expected 1 concern (S3-001), got %d", len(res.Concerns))
+		}
+		got := res.Concerns[0]
+		if got.EvidenceBasis != EvidenceBasisTargetTextOnly || got.Confidence != ConfidenceMedium {
+			t.Fatalf("expected BAR no-tools S3-* bounded to target_text_only/medium, got %q/%q", got.EvidenceBasis, got.Confidence)
+		}
+		var sawCapWarn bool
+		for _, w := range res.Warnings {
+			if strings.Contains(w, got.ID) && strings.Contains(w, "target_text_only") {
+				sawCapWarn = true
+			}
+		}
+		if !sawCapWarn {
+			t.Fatalf("expected cap warning naming %s, got warnings=%v", got.ID, res.Warnings)
+		}
+	})
+}
+
+func TestRun_Stage4DropsS3FindingFailsValidation(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "hostile-generalist")
+	charterIDs := []string{"intent-requirements", "hostile-generalist"}
+	zero := 0
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: false,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				f := makeValidFinding("Spec defect from "+cid, "spec.md:3", SeverityHigh, ConfidenceHigh, "requirements")
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "hostile-generalist" {
+					nf := makeValidFinding("Stage 3 new defect", "spec.md:3", SeverityMedium, ConfidenceMedium, "security")
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}, NewFindings: []Finding{nf}}), nil
+				}
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				// Intentionally drops S3-001!
+				i1 := makeAdjudicatedItem("Merged spec defects", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002"})
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{i1},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	_, err := Run(context.Background(), Request{
+		Mode:             evidence.ModeBAR,
+		Workspace:        ws,
+		Provider:         prov,
+		Charters:         charters,
+		MaxRepairRetries: &zero,
+	})
+	if err == nil || !strings.Contains(err.Error(), "S3-001") {
+		t.Fatalf("expected Stage 4 validation failure naming dropped S3-001, got: %v", err)
+	}
+}
+
+func TestRun_Stage3PartialFailureResilienceZeroRepairRetries(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "hostile-generalist")
+	charterIDs := []string{"intent-requirements", "hostile-generalist"}
+
+	var repairCalls atomic.Int32
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: false,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			if isRepairPrompt(req.SystemPrompt) {
+				repairCalls.Add(1)
+			}
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				f := makeValidFinding("Spec defect from "+cid, "spec.md:3", SeverityHigh, ConfidenceHigh, "requirements")
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "intent-requirements" {
+					// 2 valid challenges + 1 bad new_finding (blank verification_hint) + 1 valid new_finding.
+					bad := makeValidFinding("Bad hint defect", "spec.md:3", SeverityMedium, ConfidenceMedium, "security")
+					bad.VerificationHint = ""
+					good := makeValidFinding("Good S3 defect", "spec.md:3", SeverityMedium, ConfidenceMedium, "security")
+					return mustJSONString(t, Stage3Output{
+						Challenges: []Challenge{
+							{TargetFindingID: "F-001", Stance: StanceSupport, Argument: "Confirmed.", Evidence: "spec.md:3", RelatedFindingIDs: []string{}},
+							{TargetFindingID: "F-002", Stance: StanceChallenge, Argument: "Fix breaks invariant.", Evidence: "spec.md:3", RelatedFindingIDs: []string{}},
+						},
+						NewFindings: []Finding{bad, good},
+					}), nil
+				}
+				// Omitted new_findings key entirely.
+				return `{"challenges":[]}`, nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				i1 := makeAdjudicatedItem("Merged spec defects", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002"})
+				i2 := makeAdjudicatedItem("Good S3 defect", "spec.md:3", SeverityMedium, ConfidenceMedium, []string{"S3-001"})
+				i2.EvidenceBasis = EvidenceBasisTargetTextOnly
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{i1},
+					Concerns:      []AdjudicatedItem{i2},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if repairCalls.Load() != 0 {
+		t.Fatalf("expected 0 repair retries for partial-failure Stage 3 new_findings, got %d", repairCalls.Load())
+	}
+	var sawDropWarn bool
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "dropped 1 invalid new_findings item(s)") {
+			sawDropWarn = true
+		}
+	}
+	if !sawDropWarn {
+		t.Fatalf("expected bounded drop warning for invalid new_findings, got warnings=%v", res.Warnings)
+	}
+}
+
+func TestRun_Stage3RepairedAttemptWarningIsolation(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements", "hostile-generalist")
+	charterIDs := []string{"intent-requirements", "hostile-generalist"}
+
+	var s3Attempt atomic.Int32
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: false,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				f := makeValidFinding("Spec defect from "+cid, "spec.md:3", SeverityHigh, ConfidenceHigh, "requirements")
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				if isRepairPrompt(req.SystemPrompt) {
+					// Attempt 2 (repair): valid challenge + 1 clean new_finding -> 0 warnings!
+					nf := makeValidFinding("Repaired clean S3 defect", "spec.md:3", SeverityMedium, ConfidenceMedium, "security")
+					return mustJSONString(t, Stage3Output{
+						Challenges: []Challenge{{
+							TargetFindingID:   "F-001",
+							Stance:            StanceSupport,
+							Argument:          "Confirmed after repair.",
+							Evidence:          "spec.md:3",
+							RelatedFindingIDs: []string{},
+						}},
+						NewFindings: []Finding{nf},
+					}), nil
+				}
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "intent-requirements" && s3Attempt.Add(1) == 1 {
+					// Attempt 1: malformed challenge (unknown F-999) + 12 new_findings (would trigger truncation warning if not isolated).
+					twelve := make([]Finding, 12)
+					for i := range twelve {
+						twelve[i] = makeValidFinding(fmt.Sprintf("Stale attempt1 finding %02d", i+1), "spec.md:3", SeverityLow, ConfidenceLow, "security")
+					}
+					return mustJSONString(t, Stage3Output{
+						Challenges: []Challenge{{
+							TargetFindingID:   "F-999",
+							Stance:            StanceChallenge,
+							Argument:          "Unknown target triggers repair.",
+							Evidence:          "spec.md:3",
+							RelatedFindingIDs: []string{},
+						}},
+						NewFindings: twelve,
+					}), nil
+				}
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				i1 := makeAdjudicatedItem("Merged spec defects", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002"})
+				i2 := makeAdjudicatedItem("Repaired clean S3 defect", "spec.md:3", SeverityMedium, ConfidenceMedium, []string{"S3-001"})
+				i2.EvidenceBasis = EvidenceBasisTargetTextOnly
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{i1},
+					Concerns:      []AdjudicatedItem{i2},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "Stale attempt1") || strings.Contains(w, "truncated") {
+			t.Fatalf("Result.Warnings leaked stale warning from failed Stage 3 attempt 1: %v", res.Warnings)
+		}
+	}
+}
+
+func TestRun_Stage3GlobalCapOnCalibratedOrder(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+	charters := testCharters(t, "architecture-anti-sprawl", "hostile-generalist", "intent-requirements")
+	charterIDs := []string{"architecture-anti-sprawl", "hostile-generalist", "intent-requirements"}
+
+	var capturedStage4Prompt string
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: true,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				f := makeValidFinding("Stage 2 defect from "+cid, "main.go:3", SeverityHigh, ConfidenceHigh, "correctness")
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				nfs := make([]Finding, 8)
+				for i := 0; i < 8; i++ {
+					if cid == "architecture-anti-sprawl" {
+						// 8 verified_source/medium items (earlier charter ID).
+						f := makeValidFinding(fmt.Sprintf("Verified medium %02d", i+1), fmt.Sprintf("a_%02d.go:1", i+1), SeverityHigh, ConfidenceMedium, "architecture")
+						f.EvidenceBasis = EvidenceBasisVerifiedSource
+						nfs[i] = f
+					} else {
+						// 16 target_text_only/high items (uncalibrated high -> calibrated medium).
+						f := makeValidFinding(fmt.Sprintf("Uncalibrated high %s %02d", cid, i+1), fmt.Sprintf("z_%02d.go:1", i+1), SeverityHigh, ConfidenceHigh, "general")
+						f.EvidenceBasis = EvidenceBasisTargetTextOnly
+						nfs[i] = f
+					}
+				}
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}, NewFindings: nfs}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				capturedStage4Prompt = req.UserPrompt
+				s3IDs := make([]string, 15)
+				for i := 0; i < 15; i++ {
+					s3IDs[i] = fmt.Sprintf("S3-%03d", i+1)
+				}
+				i1 := makeAdjudicatedItem("Merged Stage 2", "main.go:3", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002", "F-003"})
+				i2 := makeAdjudicatedItem("Merged Stage 3", "a_01.go:1", SeverityHigh, ConfidenceMedium, s3IDs)
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{i1},
+					Concerns:      []AdjudicatedItem{i2},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeCAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	// All 8 verified_source/medium findings must survive into Stage 4 (not pushed out by target_text_only/high).
+	for i := 1; i <= 8; i++ {
+		title := fmt.Sprintf("Verified medium %02d", i)
+		if !strings.Contains(capturedStage4Prompt, title) {
+			t.Fatalf("verified_source/medium finding %q was pushed out of global cap!", title)
+		}
+	}
+	if strings.Contains(capturedStage4Prompt, `"S3-016"`) {
+		t.Fatalf("expected global cap to truncate at S3-015, found S3-016 in Stage 4 prompt")
+	}
+	var sawGlobalWarn bool
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "15") && strings.Contains(w, "intent-requirements") && strings.Contains(w, "Uncalibrated high intent-requirements 01") {
+			sawGlobalWarn = true
+		}
+	}
+	if !sawGlobalWarn {
+		t.Fatalf("expected global truncation warning naming dropped charter IDs and titles, got warnings=%v", res.Warnings)
+	}
+}
+
+func TestRun_Stage3ShortCircuitRegression(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	t.Run("zero Stage 2 findings skips Stage 3 and preserves zero-finding invariant", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements", "hostile-generalist")
+		charterIDs := []string{"intent-requirements", "hostile-generalist"}
+
+		var s3Calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Verified spec thoroughly; no defects found.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					s3Calls.Add(1)
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if s3Calls.Load() != 0 {
+			t.Fatalf("expected Stage 3 to be skipped when 0 Stage 2 findings, got %d calls", s3Calls.Load())
+		}
+		if len(res.Findings)+len(res.Concerns)+len(res.Observations)+len(res.Dismissed) != 0 {
+			t.Fatalf("expected zero-finding invariant to hold, got %+v", res)
+		}
+	})
+
+	t.Run("fewer than 2 valid Stage 2 reviewers skips Stage 3 with 0 S3-* IDs", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		charters := testCharters(t, "intent-requirements")
+		charterIDs := []string{"intent-requirements"}
+
+		var s3Calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			SupportsReadOnlyTools: false,
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					f := makeValidFinding("Single reviewer finding", "spec.md:3", SeverityHigh, ConfidenceHigh, "requirements")
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					s3Calls.Add(1)
+					return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					i1 := makeAdjudicatedItem("Single reviewer finding", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001"})
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{i1},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if s3Calls.Load() != 0 {
+			t.Fatalf("expected Stage 3 to be skipped with < 2 valid Stage 2 reviewers, got %d calls", s3Calls.Load())
+		}
+		if len(res.Findings) != 1 {
+			t.Fatalf("expected 1 finding, got %d", len(res.Findings))
+		}
+	})
 }

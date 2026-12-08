@@ -6,36 +6,71 @@ import (
 	"strings"
 )
 
+// calibratedConfidence enforces the single-predicate confidence calibration
+// policy: claims resting solely on target_text_only are capped at medium.
+func calibratedConfidence(basis EvidenceBasis, conf Confidence) Confidence {
+	if basis == EvidenceBasisTargetTextOnly && conf == ConfidenceHigh {
+		return ConfidenceMedium
+	}
+	return conf
+}
+
 // NormalizeResult returns a canonical, idempotent copy of res with:
 //   - all nil slices normalized to non-nil empty slices [] (including nested CoverageAudit slices)
+//   - target_text_only + high confidence deterministically capped to medium before sorting
 //   - each verdict tier (Findings, Concerns, Observations) sorted deterministically by
 //     (SeverityRank, ConfidenceRank, Location, Finding, joined SourceFindingIDs)
 //   - sequential A-001.. IDs assigned across Findings -> Concerns -> Observations
 //   - Dismissed sorted deterministically by first source_finding_id (then joined IDs, reason)
 //   - CoverageAudit.CharterCoverage ordered by res.Charters order
 func NormalizeResult(res Result) Result {
+	out, _ := normalizeResult(res)
+	return out
+}
+
+func normalizeResult(res Result) (Result, []string) {
 	out := res
 
 	out.Charters = cloneStringSlice(res.Charters)
 	out.Warnings = cloneStringSlice(res.Warnings)
 	out.Estimate = cloneEstimateSummary(res.Estimate)
 
-	out.Findings = cloneAndSortAdjudicated(res.Findings)
-	out.Concerns = cloneAndSortAdjudicated(res.Concerns)
-	out.Observations = cloneAndSortAdjudicated(res.Observations)
+	findingsEntries := cloneAndSortAdjudicated(res.Findings)
+	concernsEntries := cloneAndSortAdjudicated(res.Concerns)
+	observationsEntries := cloneAndSortAdjudicated(res.Observations)
 
+	out.Findings = make([]AdjudicatedItem, len(findingsEntries))
+	out.Concerns = make([]AdjudicatedItem, len(concernsEntries))
+	out.Observations = make([]AdjudicatedItem, len(observationsEntries))
+
+	var cappedIDs []string
 	seq := 1
-	for i := range out.Findings {
-		out.Findings[i].ID = fmt.Sprintf("A-%03d", seq)
+	for i, e := range findingsEntries {
+		id := fmt.Sprintf("A-%03d", seq)
 		seq++
+		e.item.ID = id
+		out.Findings[i] = e.item
+		if e.capped {
+			cappedIDs = append(cappedIDs, id)
+		}
 	}
-	for i := range out.Concerns {
-		out.Concerns[i].ID = fmt.Sprintf("A-%03d", seq)
+	for i, e := range concernsEntries {
+		id := fmt.Sprintf("A-%03d", seq)
 		seq++
+		e.item.ID = id
+		out.Concerns[i] = e.item
+		if e.capped {
+			cappedIDs = append(cappedIDs, id)
+		}
 	}
-	for i := range out.Observations {
-		out.Observations[i].ID = fmt.Sprintf("A-%03d", seq)
+	for i, e := range observationsEntries {
+		id := fmt.Sprintf("A-%03d", seq)
 		seq++
+		e.item.ID = id
+		out.Observations[i] = e.item
+		if e.capped {
+			cappedIDs = append(cappedIDs, id)
+		}
 	}
 
 	out.Dismissed = cloneAndSortDismissed(res.Dismissed)
@@ -47,7 +82,7 @@ func NormalizeResult(res Result) Result {
 		out.Flagged = append([]FlaggedOutput(nil), res.Flagged...)
 	}
 
-	return out
+	return out, cappedIDs
 }
 
 func cloneStringSlice(in []string) []string {
@@ -99,18 +134,26 @@ func cloneEstimateSummary(in *EstimateSummary) *EstimateSummary {
 	return out
 }
 
-func cloneAndSortAdjudicated(in []AdjudicatedItem) []AdjudicatedItem {
+type adjudicatedEntry struct {
+	item   AdjudicatedItem
+	capped bool
+}
+
+func cloneAndSortAdjudicated(in []AdjudicatedItem) []adjudicatedEntry {
 	if len(in) == 0 {
-		return []AdjudicatedItem{}
+		return []adjudicatedEntry{}
 	}
-	cp := make([]AdjudicatedItem, len(in))
+	cp := make([]adjudicatedEntry, len(in))
 	for i, item := range in {
 		item.SourceFindingIDs = cloneStringSlice(item.SourceFindingIDs)
 		sort.Strings(item.SourceFindingIDs)
-		cp[i] = item
+		cal := calibratedConfidence(item.EvidenceBasis, item.Confidence)
+		capped := cal != item.Confidence
+		item.Confidence = cal
+		cp[i] = adjudicatedEntry{item: item, capped: capped}
 	}
 	sort.SliceStable(cp, func(i, j int) bool {
-		a, b := cp[i], cp[j]
+		a, b := cp[i].item, cp[j].item
 		if ra, rb := SeverityRank(a.Severity), SeverityRank(b.Severity); ra != rb {
 			return ra < rb
 		}

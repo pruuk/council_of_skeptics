@@ -314,14 +314,17 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		return Result{}, quorumErr
 	}
 
-	indexedFindings := sortAndIndexFindings(rawFindings)
+	indexedFindings := sortAndIndexFindingsWithPrefix(rawFindings, "F")
 	validFindingIDs := make(map[string]struct{}, len(indexedFindings))
+	sourceBasis := make(map[string]EvidenceBasis, len(indexedFindings))
 	for _, f := range indexedFindings {
 		validFindingIDs[f.ID] = struct{}{}
+		sourceBasis[f.ID] = f.EvidenceBasis
 	}
 
 	// Stage 3: Parallel Anonymized Challenge Round (or clean short-circuit).
 	var stage3Challenges []CharterChallenges
+	var indexedS3 []IndexedFinding
 	var stage3TimedOut []string
 	var allStage3TimedOut bool
 	if len(indexedFindings) == 0 || len(validStage2Charters) < 2 {
@@ -350,6 +353,20 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			warnings = append(warnings, w)
 			diag.logWarning("stage3", w)
 		}
+		if len(s3.newFindings) > 0 {
+			indexedS3 = sortAndIndexFindingsWithPrefix(s3.newFindings, "S3")
+			if len(indexedS3) > maxTotalStage3NewFindings {
+				dropped := indexedS3[maxTotalStage3NewFindings:]
+				indexedS3 = indexedS3[:maxTotalStage3NewFindings]
+				msg := formatS3TruncationWarning(dropped, maxTotalStage3NewFindings)
+				warnings = append(warnings, msg)
+				diag.logWarning("stage3", msg)
+			}
+			for _, f := range indexedS3 {
+				validFindingIDs[f.ID] = struct{}{}
+				sourceBasis[f.ID] = f.EvidenceBasis
+			}
+		}
 		if len(stage3TimedOut) > 0 && len(stage3TimedOut) == len(validStage2Charters) {
 			allStage3TimedOut = true
 			msg := "all Stage 3 challengers timed out; challenge round skipped"
@@ -368,13 +385,14 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		Stage:   "stage4",
 		Message: "Running Stage 4 adjudication and coverage audit",
 	})
-	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
+	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 	if err != nil {
 		return Result{}, err
 	}
 	if stage4Model != "" {
 		observedModels[adjudicatorRoleID] = stage4Model
 	}
+	enforceEvidenceBasisProvenance(&stage4Out, sourceBasis, roleConfigs[adjudicatorRoleID].ToolsEnabled)
 	enforceDegradationAudit(&stage4Out.CoverageAudit, s2.timedOut, stage3TimedOut)
 	if allStage3TimedOut {
 		appendUniqueString(&stage4Out.CoverageAudit.BlindSpots, "All Stage 3 challengers timed out")
@@ -400,7 +418,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		CoverageAudit: stage4Out.CoverageAudit,
 		Flagged:       flagged,
 	}
-	return NormalizeResult(res), nil
+	normRes, cappedIDs := normalizeResult(res)
+	if len(cappedIDs) > 0 {
+		msg := fmt.Sprintf("capped confidence from high to medium for target_text_only item(s): %s", strings.Join(cappedIDs, ", "))
+		normRes.Warnings = append(normRes.Warnings, msg)
+		diag.logWarning("stage4", msg)
+	}
+	return normRes, nil
 }
 
 func emitProgress(fn func(ProgressEvent), ev ProgressEvent) {
@@ -442,6 +466,29 @@ func appendUniqueString(slice *[]string, entry string) {
 		}
 	}
 	*slice = append(*slice, entry)
+}
+
+// enforceEvidenceBasisProvenance prevents a no-tools Stage 4 adjudicator from
+// upgrading or merge-laundering any target_text_only source finding into
+// verified_source. When adjudicatorToolsEnabled is true (CAR), Stage 4's label
+// is authoritative because the adjudicator can inspect staged source directly.
+func enforceEvidenceBasisProvenance(out *Stage4Output, sourceBasis map[string]EvidenceBasis, adjudicatorToolsEnabled bool) {
+	if out == nil || adjudicatorToolsEnabled {
+		return
+	}
+	apply := func(items []AdjudicatedItem) {
+		for i := range items {
+			for _, srcID := range items[i].SourceFindingIDs {
+				if sourceBasis[srcID] == EvidenceBasisTargetTextOnly {
+					items[i].EvidenceBasis = EvidenceBasisTargetTextOnly
+					break
+				}
+			}
+		}
+	}
+	apply(out.Findings)
+	apply(out.Concerns)
+	apply(out.Observations)
 }
 
 // enforceDegradationAudit deterministically reconciles Stage 4's CoverageAudit
@@ -539,6 +586,9 @@ func validateRequest(req Request) error {
 	if _, err := ResolveToolPolicy(req.Mode, accessPolicy, adjRP.Provider.Capabilities().SupportsReadOnlyTools); err != nil {
 		return fmt.Errorf("role %q (%s): %w", adjudicatorRoleID, adjRP.Provider.Name(), err)
 	}
+	if err := ValidateStage4PromptBudget(req.Mode); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -553,7 +603,7 @@ func buildEvidenceContext(ws *evidence.StagedWorkspace, toolsEnabled bool) (stri
 	return pack.Text, nil
 }
 
-func sortAndIndexFindings(in []IndexedFinding) []IndexedFinding {
+func sortAndIndexFindingsWithPrefix(in []IndexedFinding, prefix string) []IndexedFinding {
 	out := make([]IndexedFinding, len(in))
 	copy(out, in)
 	sort.SliceStable(out, func(i, j int) bool {
@@ -561,21 +611,45 @@ func sortAndIndexFindings(in []IndexedFinding) []IndexedFinding {
 		if ra, rb := SeverityRank(a.Severity), SeverityRank(b.Severity); ra != rb {
 			return ra < rb
 		}
+		ca := ConfidenceRank(calibratedConfidence(a.EvidenceBasis, a.Confidence))
+		cb := ConfidenceRank(calibratedConfidence(b.EvidenceBasis, b.Confidence))
+		if ca != cb {
+			return ca < cb
+		}
+		if a.CharterID != b.CharterID {
+			return a.CharterID < b.CharterID
+		}
 		if a.Location != b.Location {
 			return a.Location < b.Location
 		}
 		if a.Finding.Finding != b.Finding.Finding {
 			return a.Finding.Finding < b.Finding.Finding
 		}
-		if a.Evidence != b.Evidence {
-			return a.Evidence < b.Evidence
-		}
-		return a.CharterID < b.CharterID
+		return a.Evidence < b.Evidence
 	})
 	for i := range out {
-		out[i].ID = fmt.Sprintf("F-%03d", i+1)
+		out[i].ID = fmt.Sprintf("%s-%03d", prefix, i+1)
 	}
 	return out
+}
+
+func formatS3TruncationWarning(dropped []IndexedFinding, limit int) string {
+	shown := len(dropped)
+	if shown > maxWarningTitles {
+		shown = maxWarningTitles
+	}
+	entries := make([]string, 0, shown+1)
+	for i := 0; i < shown; i++ {
+		d := dropped[i]
+		entries = append(entries, fmt.Sprintf("%s: %s", d.CharterID, TruncateUTF8(d.Finding.Finding, maxWarningTitleBytes)))
+	}
+	if len(dropped) > shown {
+		entries = append(entries, fmt.Sprintf("... (+%d more)", len(dropped)-shown))
+	}
+	return fmt.Sprintf(
+		"stage3 truncated global new_findings to %d (dropped %d: %s)",
+		limit, len(dropped), strings.Join(entries, "; "),
+	)
 }
 
 type stage2Outcome struct {
@@ -775,10 +849,16 @@ func runStage2(
 
 type stage3Outcome struct {
 	challenges     []CharterChallenges
+	newFindings    []IndexedFinding
 	flagged        []FlaggedOutput
 	timedOut       []string
 	warnings       []string
 	observedModels map[string]string
+}
+
+type stage3Validated struct {
+	output   Stage3Output
+	warnings []string
 }
 
 func runStage3(
@@ -808,6 +888,7 @@ func runStage3(
 	type slot struct {
 		ok         bool
 		output     Stage3Output
+		warnings   []string
 		flagged    *FlaggedOutput
 		model      string
 		timedOut   bool
@@ -894,8 +975,12 @@ func runStage3(
 				"stage3",
 				c.ID,
 				invReq,
-				func(raw []byte) (Stage3Output, error) {
-					return ValidateStage3(raw, validFindingIDs)
+				func(raw []byte) (stage3Validated, error) {
+					out, warns, verr := validateStage3(raw, validFindingIDs, !rc.ToolsEnabled)
+					if verr != nil {
+						return stage3Validated{}, verr
+					}
+					return stage3Validated{output: out, warnings: warns}, nil
 				},
 				repairContext,
 				maxRepairRetries,
@@ -943,7 +1028,7 @@ func runStage3(
 				recordProgress(false)
 				return
 			}
-			slots[i] = slot{ok: true, output: val, model: model}
+			slots[i] = slot{ok: true, output: val.output, warnings: val.warnings, model: model}
 			recordProgress(false)
 		}()
 	}
@@ -968,6 +1053,15 @@ func runStage3(
 				CharterID:  c.ID,
 				Challenges: nonNilSlice(s.output.Challenges),
 			})
+			for _, w := range s.warnings {
+				out.warnings = append(out.warnings, fmt.Sprintf("stage3 charter %s: %s", c.ID, w))
+			}
+			for _, f := range s.output.NewFindings {
+				out.newFindings = append(out.newFindings, IndexedFinding{
+					CharterID: c.ID,
+					Finding:   f,
+				})
+			}
 		} else if s.flagged != nil {
 			out.flagged = append(out.flagged, *s.flagged)
 			if s.timedOut {
@@ -988,6 +1082,7 @@ func runStage4(
 	diag *diagLogger,
 	selectedCharterIDs []string,
 	indexedFindings []IndexedFinding,
+	indexedS3 []IndexedFinding,
 	validFindingIDs map[string]struct{},
 	stage3Challenges []CharterChallenges,
 	flagged []FlaggedOutput,
@@ -1003,30 +1098,33 @@ func runStage4(
 	}
 
 	userPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
-		EvidenceContext:  evCtx,
-		ToolsEnabled:     rc.ToolsEnabled,
-		SelectedCharters: req.Charters,
-		Stage2Findings:   indexedFindings,
-		Stage3Challenges: stage3Challenges,
-		FlaggedOutputs:   flagged,
-		Warnings:         warnings,
-		Stage2TimedOut:   stage2TimedOut,
-		Stage3TimedOut:   stage3TimedOut,
+		EvidenceContext:   evCtx,
+		ToolsEnabled:      rc.ToolsEnabled,
+		SelectedCharters:  req.Charters,
+		Stage2Findings:    indexedFindings,
+		Stage3Challenges:  stage3Challenges,
+		Stage3NewFindings: indexedS3,
+		FlaggedOutputs:    flagged,
+		Warnings:          warnings,
+		Stage2TimedOut:    stage2TimedOut,
+		Stage3TimedOut:    stage3TimedOut,
 	})
 	if err != nil {
 		return Stage4Output{}, "", err
 	}
 
 	repairCtxPacket := struct {
-		SelectedCharters []string            `json:"selected_charters"`
-		Stage2Findings   []IndexedFinding    `json:"stage2_findings"`
-		Stage3Challenges []CharterChallenges `json:"stage3_challenges"`
-		FlaggedOutputs   []FlaggedOutput     `json:"flagged_outputs"`
+		SelectedCharters  []string            `json:"selected_charters"`
+		Stage2Findings    []IndexedFinding    `json:"stage2_findings"`
+		Stage3Challenges  []CharterChallenges `json:"stage3_challenges"`
+		Stage3NewFindings []IndexedFinding    `json:"stage3_new_findings"`
+		FlaggedOutputs    []FlaggedOutput     `json:"flagged_outputs"`
 	}{
-		SelectedCharters: selectedCharterIDs,
-		Stage2Findings:   nonNilSlice(indexedFindings),
-		Stage3Challenges: nonNilSlice(stage3Challenges),
-		FlaggedOutputs:   nonNilSlice(flagged),
+		SelectedCharters:  selectedCharterIDs,
+		Stage2Findings:    nonNilSlice(indexedFindings),
+		Stage3Challenges:  nonNilSlice(stage3Challenges),
+		Stage3NewFindings: nonNilSlice(indexedS3),
+		FlaggedOutputs:    nonNilSlice(flagged),
 	}
 	repairCtxJSON, err := json.Marshal(repairCtxPacket)
 	if err != nil {

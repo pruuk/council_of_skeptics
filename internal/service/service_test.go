@@ -363,8 +363,11 @@ checklist:
 		if err != nil {
 			t.Fatalf("expected mode=bar to suppress repo charters without error, got %v", err)
 		}
-		if hasID(res, "test-integrity") {
-			t.Errorf("mode=bar must filter out code-only test-integrity")
+		if len(res.Charters) != 12 {
+			t.Errorf("mode=bar got %d charters, want 12 TargetBoth builtins", len(res.Charters))
+		}
+		if !hasID(res, "test-integrity") {
+			t.Errorf("mode=bar must include test-integrity (targets: both)")
 		}
 	})
 
@@ -391,44 +394,70 @@ checklist:
 	})
 
 	t.Run("filtering matrix: mode-only, target_kind-only, both", func(t *testing.T) {
-		barOnly, err := s.ListCharters(ListChartersRequest{Mode: "bar"})
+		barOnly, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, Mode: "bar"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hasID(barOnly, "test-integrity") {
-			t.Errorf("mode=bar should exclude test-integrity (targets: code)")
+		if !hasID(barOnly, "test-integrity") {
+			t.Errorf("mode=bar should include test-integrity (targets: both)")
+		}
+		if hasID(barOnly, "determinism-audit") {
+			t.Errorf("mode=bar should suppress/exclude code-only repo charter determinism-audit")
 		}
 
-		specOnly, err := s.ListCharters(ListChartersRequest{TargetKind: "spec"})
+		specOnly, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, TargetKind: "spec"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hasID(specOnly, "test-integrity") {
-			t.Errorf("target_kind=spec should exclude test-integrity (targets: code)")
+		if !hasID(specOnly, "test-integrity") {
+			t.Errorf("target_kind=spec should include test-integrity (targets: both)")
+		}
+		if hasID(specOnly, "determinism-audit") {
+			t.Errorf("target_kind=spec should exclude determinism-audit (targets: code)")
 		}
 
-		codeOnly, err := s.ListCharters(ListChartersRequest{TargetKind: "code"})
+		codeOnly, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, TargetKind: "code"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !hasID(codeOnly, "test-integrity") {
 			t.Errorf("target_kind=code should include test-integrity")
 		}
+		if !hasID(codeOnly, "determinism-audit") {
+			t.Errorf("target_kind=code should include determinism-audit (targets: code)")
+		}
 
-		barCode, err := s.ListCharters(ListChartersRequest{Mode: "bar", TargetKind: "code"})
+		barCode, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, Mode: "bar", TargetKind: "code"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hasID(barCode, "test-integrity") {
-			t.Errorf("mode=bar + target_kind=code should exclude test-integrity")
+		if !hasID(barCode, "test-integrity") {
+			t.Errorf("mode=bar + target_kind=code should include test-integrity (targets: both)")
+		}
+		if hasID(barCode, "determinism-audit") {
+			t.Errorf("mode=bar + target_kind=code should exclude determinism-audit (targets: code)")
 		}
 
-		carCode, err := s.ListCharters(ListChartersRequest{Mode: "car", TargetKind: "code"})
+		carSpec, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, Mode: "car", TargetKind: "spec"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasID(carSpec, "test-integrity") {
+			t.Errorf("mode=car + target_kind=spec should include test-integrity (targets: both)")
+		}
+		if hasID(carSpec, "determinism-audit") {
+			t.Errorf("mode=car + target_kind=spec should exclude determinism-audit (targets: code)")
+		}
+
+		carCode, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, Mode: "car", TargetKind: "code"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !hasID(carCode, "test-integrity") {
 			t.Errorf("mode=car + target_kind=code should include test-integrity")
+		}
+		if !hasID(carCode, "determinism-audit") {
+			t.Errorf("mode=car + target_kind=code should include determinism-audit (targets: code)")
 		}
 	})
 

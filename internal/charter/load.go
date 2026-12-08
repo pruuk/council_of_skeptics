@@ -172,8 +172,8 @@ func SelectForTarget(catalog []Charter, mode string, targetKind TargetKind, requ
 }
 
 // Select filters catalog for the given review mode ("bar" or "car") and optional requested charter IDs.
-// When requested is empty, only compatible GroupCore charters are returned (preserving the M2 default
-// 4 BAR / 5 CAR panel). When requested is non-empty, Select delegates directly to SelectForTarget
+// When requested is empty, only compatible GroupCore charters are returned (5 built-in Core charters
+// in both BAR and CAR). When requested is non-empty, Select delegates directly to SelectForTarget
 // across all charters in catalog.
 func Select(catalog []Charter, mode string, requested []string) ([]Charter, error) {
 	var defaultTarget TargetKind

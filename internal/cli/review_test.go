@@ -326,10 +326,6 @@ func TestReviewUpfrontValidationErrors(t *testing.T) {
 			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--charters", "intent-requirements, ,hostile-generalist"},
 		},
 		{
-			name: "charters test-integrity in BAR mode",
-			args: []string{"review", "--profile", "ci", "--mode", "bar", "--target", specFile, "--charters", "test-integrity"},
-		},
-		{
 			name: "profile and provider mutually exclusive",
 			args: []string{"review", "--profile", "ci", "--provider", "mock", "--mode", "bar", "--target", specFile},
 		},
@@ -730,9 +726,8 @@ func TestReviewEstimatorAutoRoutingAndMetadata(t *testing.T) {
 func TestReviewExplicitModeTargetKindTruthTable(t *testing.T) {
 	dir := t.TempDir()
 	codeFile := writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n\nfunc main() {}\n")
-	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nSimple spec.\n")
 
-	t.Run("--mode bar --target main.go excludes test-integrity", func(t *testing.T) {
+	t.Run("--mode bar --target main.go includes test-integrity", func(t *testing.T) {
 		r := newTestRunner(t)
 		jsonOut := filepath.Join(t.TempDir(), "bar_code.json")
 		var stdout, stderr bytes.Buffer
@@ -750,19 +745,38 @@ func TestReviewExplicitModeTargetKindTruthTable(t *testing.T) {
 		if jr.Estimate == nil || jr.Estimate.TargetKind != "code" || jr.Mode != "bar" {
 			t.Fatalf("expected (bar, code), got mode=%q est=%+v", jr.Mode, jr.Estimate)
 		}
+		foundTestIntegrity := false
 		for _, cid := range jr.Charters {
 			if cid == "test-integrity" {
-				t.Errorf("(bar, code) must exclude test-integrity, got %v", jr.Charters)
+				foundTestIntegrity = true
 			}
+		}
+		if !foundTestIntegrity {
+			t.Errorf("(bar, code) must include test-integrity (targets: both), got %v", jr.Charters)
 		}
 	})
 
-	t.Run("--mode car --target spec.md excludes test-integrity", func(t *testing.T) {
+	t.Run("--mode car --target spec.md includes test-integrity and excludes code-only repo charter", func(t *testing.T) {
+		codeOnlyRepo := t.TempDir()
+		repoSpec := writeTestFile(t, filepath.Join(codeOnlyRepo, "spec.md"), "# Spec\n\nSimple spec mentioning codemarker.\n")
+		writeTestFile(t, filepath.Join(codeOnlyRepo, ".skeptics", "charters", "code-only.yaml"), `id: code-only-custom
+name: Code Only Custom
+group: specialist
+targets: code
+mission: Check code only.
+key_question: Does the code break?
+exclusions:
+  - Specs
+activation_signals:
+  - codemarker
+checklist:
+  - Check code
+`)
 		r := newTestRunner(t)
 		jsonOut := filepath.Join(t.TempDir(), "car_spec.json")
 		var stdout, stderr bytes.Buffer
 		err := r.Run(context.Background(), []string{
-			"review", "--profile", "ci", "--mode", "car", "--repo", dir, "--target", specFile, "--json-out", jsonOut,
+			"review", "--profile", "ci", "--mode", "car", "--repo", codeOnlyRepo, "--target", repoSpec, "--json-out", jsonOut,
 		}, &stdout, &stderr)
 		if err != nil {
 			t.Fatalf("review --mode car --target spec.md failed: %v", err)
@@ -775,10 +789,17 @@ func TestReviewExplicitModeTargetKindTruthTable(t *testing.T) {
 		if jr.Estimate == nil || jr.Estimate.TargetKind != "spec" || jr.Mode != "car" {
 			t.Fatalf("expected (car, spec), got mode=%q est=%+v", jr.Mode, jr.Estimate)
 		}
+		foundTestIntegrity := false
 		for _, cid := range jr.Charters {
 			if cid == "test-integrity" {
-				t.Errorf("(car, spec) must exclude test-integrity, got %v", jr.Charters)
+				foundTestIntegrity = true
 			}
+			if cid == "code-only-custom" {
+				t.Errorf("(car, spec) must exclude targets: code charter code-only-custom, got %v", jr.Charters)
+			}
+		}
+		if !foundTestIntegrity {
+			t.Errorf("(car, spec) must include test-integrity (targets: both), got %v", jr.Charters)
 		}
 	})
 }
