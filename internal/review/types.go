@@ -349,9 +349,10 @@ type Request struct {
 	RoleProviders    map[string]RoleProvider
 	Charters         []charter.Charter
 	Estimate         *EstimateSummary
-	MaxConcurrency   int  // 0 = all selected charters
-	MaxRepairRetries *int // nil defaults to 1; valid range [0, 3]
-	InitialWarnings  []string
+	MaxConcurrency    int  // 0 = all selected charters
+	MaxRepairRetries  *int // nil defaults to 1; valid range [0, 3]
+	MaxTimeoutRetries *int // nil defaults to 1; valid range [0, 1] (Stage 2/3 single-reviewer timeout retry)
+	InitialWarnings   []string
 	Stderr           io.Writer
 	// OnProgress is an optional callback invoked with mutex-serialized stage
 	// transitions ("stage2", "stage3" when not skipped, and "stage4") and

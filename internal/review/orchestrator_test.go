@@ -3401,9 +3401,156 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 		t.Fatalf("Arm B retained %d/6 findings, want 0/6", retainedAuth)
 	}
 
-	t.Logf("A/B Work Retention (6-reviewer panel): timeout_degraded=%d/6 (%.1f%%, gap=%v) vs fatal_auth=%d/6 (%.1f%%)",
+	// Arm C (M7.1 Transient Timeout + 1 bounded retry): recovers to 6/6 (100.0%), 0 gaps!
+	var transientCalls atomic.Int32
+	transientProv := provider.NewMockProvider(provider.MockConfig{
+		Model: "mock-ab",
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "concurrency-distributed" && transientCalls.Add(1) == 1 {
+					return "", fmt.Errorf("%w: transient single reviewer stall", provider.ErrTimeout)
+				}
+				return mustJSONString(t, Stage2Output{
+					NoFindings: false,
+					Findings: []Finding{
+						makeValidFinding("Defect from "+cid, "spec.md:"+cid, SeverityHigh, ConfidenceHigh, "requirements"),
+					},
+				}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				items := make([]AdjudicatedItem, 0, 6)
+				for idx := 1; idx <= 6; idx++ {
+					fid := fmt.Sprintf("F-%03d", idx)
+					items = append(items, AdjudicatedItem{
+						Finding:               "Recovered finding " + fid,
+						Location:              fmt.Sprintf("spec.md:%d", idx),
+						Severity:              SeverityHigh,
+						Category:              "requirements",
+						Evidence:              "Observed concrete defect at spec.md in staged artifact.",
+						FailureScenario:       "Under load, invalid state causes silent data corruption.",
+						Impact:                "Users experience silent corruption and failed audit checks.",
+						Recommendation:        "Validate input strictly and fail closed before persisting.",
+						Confidence:            ConfidenceHigh,
+						SourceFindingIDs:      []string{fid},
+						AdjudicationRationale: "Confirmed after bounded timeout retry.",
+					})
+				}
+				return mustJSONString(t, Stage4Output{
+					Findings:      items,
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+	resRecovered, errRecovered := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  transientProv,
+		Charters:  charters,
+		Timeout:   3 * time.Minute,
+	})
+	if errRecovered != nil {
+		t.Fatalf("Arm C (transient timeout + 1 retry) should recover cleanly, got error: %v", errRecovered)
+	}
+	if len(resRecovered.Findings) != 6 || len(resRecovered.Flagged) != 0 {
+		t.Fatalf("Arm C got findings=%d flagged=%d, want 6 findings and 0 flagged", len(resRecovered.Findings), len(resRecovered.Flagged))
+	}
+	if gotCalls := transientCalls.Load(); gotCalls != 2 {
+		t.Fatalf("Arm C expected 2 Stage 2 attempts (1 timeout + 1 retry) for concurrency-distributed, got %d", gotCalls)
+	}
+
+	// Arm D (MaxTimeoutRetries = 0): disables retry, calls once and degrades immediately to 5/6.
+	var noRetryCalls atomic.Int32
+	noRetryProv := provider.NewMockProvider(provider.MockConfig{
+		Model: "mock-ab",
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "concurrency-distributed" {
+					noRetryCalls.Add(1)
+					return "", fmt.Errorf("%w: single timeout with retries disabled", provider.ErrTimeout)
+				}
+				return mustJSONString(t, Stage2Output{
+					NoFindings: false,
+					Findings: []Finding{
+						makeValidFinding("Defect from "+cid, "spec.md:"+cid, SeverityHigh, ConfidenceHigh, "requirements"),
+					},
+				}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				items := make([]AdjudicatedItem, 0, 5)
+				for idx := 1; idx <= 5; idx++ {
+					fid := fmt.Sprintf("F-%03d", idx)
+					items = append(items, AdjudicatedItem{
+						Finding:               "Retained finding " + fid,
+						Location:              fmt.Sprintf("spec.md:%d", idx),
+						Severity:              SeverityHigh,
+						Category:              "requirements",
+						Evidence:              "Observed concrete defect at spec.md in staged artifact.",
+						FailureScenario:       "Under load, invalid state causes silent data corruption.",
+						Impact:                "Users experience silent corruption and failed audit checks.",
+						Recommendation:        "Validate input strictly and fail closed before persisting.",
+						Confidence:            ConfidenceHigh,
+						SourceFindingIDs:      []string{fid},
+						AdjudicationRationale: "Confirmed despite retries disabled.",
+					})
+				}
+				return mustJSONString(t, Stage4Output{
+					Findings:      items,
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+	zeroTimeoutRetries := 0
+	resNoRetry, errNoRetry := Run(context.Background(), Request{
+		Mode:              evidence.ModeBAR,
+		Workspace:         ws,
+		Provider:          noRetryProv,
+		Charters:          charters,
+		Timeout:           3 * time.Minute,
+		MaxTimeoutRetries: &zeroTimeoutRetries,
+	})
+	if errNoRetry != nil {
+		t.Fatalf("Arm D (MaxTimeoutRetries=0) should degrade cleanly, got error: %v", errNoRetry)
+	}
+	if len(resNoRetry.Findings) != 5 || noRetryCalls.Load() != 1 {
+		t.Fatalf("Arm D got findings=%d attempts=%d, want 5 findings and 1 attempt", len(resNoRetry.Findings), noRetryCalls.Load())
+	}
+
+	// Guard checks: MaxTimeoutRetries out of range [0, 1] fails validation.
+	for _, badRetries := range []int{-1, 2} {
+		v := badRetries
+		if _, err := Run(context.Background(), Request{
+			Mode:              evidence.ModeBAR,
+			Workspace:         ws,
+			Provider:          transientProv,
+			Charters:          charters,
+			MaxTimeoutRetries: &v,
+		}); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for MaxTimeoutRetries=%d, got %v", v, err)
+		}
+	}
+
+	t.Logf("A/B Work Retention (6-reviewer panel): fatal_baseline=%d/6 (%.1f%%) | persistent_timeout_degraded=%d/6 (%.1f%%, gap=%v) | transient_timeout_retry=%d/6 (%.1f%%, attempts=%d)",
+		retainedAuth, float64(retainedAuth)/6.0*100.0,
 		retainedTimeout, float64(retainedTimeout)/6.0*100.0, gapRecorded,
-		retainedAuth, float64(retainedAuth)/6.0*100.0)
+		len(resRecovered.Findings), float64(len(resRecovered.Findings))/6.0*100.0, transientCalls.Load())
 }
 
 func TestRun_Stage2PartialUnrepairableWithoutTimeoutStillCompletes(t *testing.T) {

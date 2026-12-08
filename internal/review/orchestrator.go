@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	adjudicatorRoleID     = "adjudicator"
-	maxRepairRetriesLimit = 3
+	adjudicatorRoleID      = "adjudicator"
+	maxRepairRetriesLimit  = 3
+	maxTimeoutRetriesLimit = 1
 )
 
 type resolvedRole struct {
@@ -46,6 +47,13 @@ func effectiveMaxRepairRetries(req Request) int {
 		return 1
 	}
 	return *req.MaxRepairRetries
+}
+
+func effectiveMaxTimeoutRetries(req Request) int {
+	if req.MaxTimeoutRetries == nil {
+		return 1
+	}
+	return *req.MaxTimeoutRetries
 }
 
 func resolveActiveRoles(req Request) (map[string]resolvedRole, bool, error) {
@@ -499,6 +507,9 @@ func validateRequest(req Request) error {
 	if req.MaxRepairRetries != nil && (*req.MaxRepairRetries < 0 || *req.MaxRepairRetries > maxRepairRetriesLimit) {
 		return fmt.Errorf("%w: max repair retries %d out of valid range [0, %d]", secerr.ErrValidation, *req.MaxRepairRetries, maxRepairRetriesLimit)
 	}
+	if req.MaxTimeoutRetries != nil && (*req.MaxTimeoutRetries < 0 || *req.MaxTimeoutRetries > maxTimeoutRetriesLimit) {
+		return fmt.Errorf("%w: max timeout retries %d out of valid range [0, %d]", secerr.ErrValidation, *req.MaxTimeoutRetries, maxTimeoutRetriesLimit)
+	}
 	for roleID, rp := range req.RoleProviders {
 		if rp.Timeout < 0 {
 			return fmt.Errorf("%w: role %q timeout must be >= 0 (got %v)", secerr.ErrValidation, roleID, rp.Timeout)
@@ -668,7 +679,8 @@ func runStage2(
 			}
 
 			callStart := time.Now()
-			val, model, flagged, rawForRepair, err := invokeWithRepair(
+			val, model, flagged, rawForRepair, err := invokeWithTimeoutRetry(
+				ctx,
 				stageCtx,
 				rc.Provider,
 				diag,
@@ -678,6 +690,7 @@ func runStage2(
 				ValidateStage2,
 				"",
 				maxRepairRetries,
+				effectiveMaxTimeoutRetries(req),
 			)
 			elapsed := time.Since(callStart)
 			if err != nil {
@@ -873,7 +886,8 @@ func runStage3(
 			}
 
 			callStart := time.Now()
-			val, model, flagged, rawForRepair, err := invokeWithRepair(
+			val, model, flagged, rawForRepair, err := invokeWithTimeoutRetry(
+				ctx,
 				stageCtx,
 				rc.Provider,
 				diag,
@@ -885,6 +899,7 @@ func runStage3(
 				},
 				repairContext,
 				maxRepairRetries,
+				effectiveMaxTimeoutRetries(req),
 			)
 			elapsed := time.Since(callStart)
 			if err != nil {
@@ -1125,6 +1140,61 @@ func acquireSemaphore(
 		return false
 	}
 	return true
+}
+
+// invokeWithTimeoutRetry wraps invokeWithRepair for Stage 2 and Stage 3
+// reviewers, allowing up to maxTimeoutRetries (default 1, max 1) fresh retry
+// when a single reviewer hits provider.ErrTimeout while parentCtx and stageCtx
+// are still alive. Non-timeout errors and outer cancellations never retry.
+func invokeWithTimeoutRetry[T any](
+	parentCtx context.Context,
+	stageCtx context.Context,
+	prov provider.Provider,
+	diag *diagLogger,
+	stage string,
+	charterID string,
+	invReq provider.InvokeRequest,
+	validate func([]byte) (T, error),
+	repairContext string,
+	maxRepairRetries int,
+	maxTimeoutRetries int,
+) (T, string, *FlaggedOutput, string, error) {
+	var zero T
+	for attempt := 0; attempt <= maxTimeoutRetries; attempt++ {
+		attemptStart := time.Now()
+		val, model, flagged, rawForRepair, err := invokeWithRepair(
+			stageCtx,
+			prov,
+			diag,
+			stage,
+			charterID,
+			invReq,
+			validate,
+			repairContext,
+			maxRepairRetries,
+		)
+		if err == nil {
+			return val, model, flagged, rawForRepair, nil
+		}
+		if attempt < maxTimeoutRetries &&
+			errors.Is(err, provider.ErrTimeout) &&
+			parentCtx.Err() == nil &&
+			stageCtx.Err() == nil {
+			diag.log(diagEvent{
+				Stage:    stage,
+				Charter:  charterID,
+				Provider: prov.Name(),
+				Model:    model,
+				Duration: time.Since(attemptStart),
+				Status:   "timeout_retry",
+				Note:     fmt.Sprintf("retrying timed-out reviewer (%d/%d)", attempt+1, maxTimeoutRetries),
+				Err:      err,
+			})
+			continue
+		}
+		return zero, model, flagged, rawForRepair, err
+	}
+	return zero, "", nil, "", fmt.Errorf("%w: exhausted timeout retries", provider.ErrTimeout)
 }
 
 func handleWorkerError(
