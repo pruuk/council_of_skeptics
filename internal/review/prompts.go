@@ -215,6 +215,7 @@ func BuildStage4SystemPrompt(mode evidence.Mode, toolsEnabled bool) string {
 	b.WriteString("- COVERAGE AUDIT: charter_coverage MUST include every selected charter_id exactly once with status in {covered, partial, gap, unrepairable} and concrete notes.\n")
 	b.WriteString("- TIMED-OUT REVIEWERS: Mark any charter in stage2_timed_out with status \"gap\" in charter_coverage and record any Stage 2 or Stage 3 timeouts in blind_spots.\n")
 	b.WriteString(evidenceCalibrationPromptRules(toolsEnabled))
+	fmt.Fprintf(&b, "- Every findings, concerns, and observations item MUST include a concise, single-line title (<= %d characters, no newlines or control chars) summarizing the defect; put the detailed explanation in finding.\n", MaxTitleRunes)
 	b.WriteString("- Simplification-first (L19): prefer deletion, consolidation, or simpler invariants over introducing new abstraction layers, wrappers, or config knobs.\n")
 	b.WriteString("- Never use blank strings or placeholders (n/a, none, tbd, todo, -, ..., unknown) in required text fields. Never fabricate evidence.\n")
 	b.WriteString("- Return strictly valid JSON matching the provided JSON Schema.\n")

@@ -1381,3 +1381,189 @@ func TestABRealLongPollReduction(t *testing.T) {
 		t.Fatalf("expected >= 50%% poll reduction at wait_seconds=120 vs baseline 30s, got %.1f%% (%d vs %d)", red120, pollsMax120, pollsBaseline30)
 	}
 }
+
+func TestMCPAsyncPlanCARAndBARIsolationMatrix(t *testing.T) {
+	repoDir := t.TempDir()
+	specDir := t.TempDir()
+	specPath := filepath.Join(specDir, "plan.md")
+	if err := os.WriteFile(specPath, []byte("# Plan\n\nUpdate server.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(repoDir)
+
+	cases := []struct {
+		name           string
+		mode           string
+		repo           *string
+		wantErrPrefix  string
+		wantMode       string
+		wantTargetKind string
+		wantRepoFiles  bool
+	}{
+		{
+			name:           "auto + spec + explicit repo -> Plan CAR",
+			mode:           "auto",
+			repo:           &repoDir,
+			wantMode:       "car",
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:           "auto + spec + omitted repo -> BAR",
+			mode:           "auto",
+			repo:           nil,
+			wantMode:       "bar",
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "bar + spec + explicit repo -> BAR",
+			mode:           "bar",
+			repo:           &repoDir,
+			wantMode:       "bar",
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "car + spec + omitted repo -> CAR defaults to '.'",
+			mode:           "car",
+			repo:           nil,
+			wantMode:       "car",
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:          "car + whitespace repo -> [validation]",
+			mode:          "car",
+			repo:          func() *string { s := "   "; return &s }(),
+			wantErrPrefix: "[validation]",
+		},
+		{
+			name:          "bar + whitespace repo -> [validation]",
+			mode:          "bar",
+			repo:          func() *string { s := "   "; return &s }(),
+			wantErrPrefix: "[validation]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("skeptics_start_review/"+tc.name, func(t *testing.T) {
+			svc := isolatedService()
+			var targetCount, repoCount atomic.Int32
+			svc.OnWorkspace = func(wsDir string) {
+				targetCount.Store(int32(countMCPStagedFiles(t, wsDir, "targets")))
+				repoCount.Store(int32(countMCPStagedFiles(t, wsDir, "repo")))
+			}
+			env := startInMemoryTestServer(t, Config{Roots: []string{repoDir, specDir}}, svc)
+
+			args := map[string]any{
+				"targets":      []string{specPath},
+				"mode":         tc.mode,
+				"profile":      "ci",
+				"charters":     []string{"intent-requirements"},
+				"include_json": true,
+			}
+			if tc.repo != nil {
+				args["repo"] = *tc.repo
+			}
+
+			if tc.wantErrPrefix != "" {
+				res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+					Name:      "skeptics_start_review",
+					Arguments: args,
+				})
+				if err != nil {
+					t.Fatalf("skeptics_start_review protocol error: %v", err)
+				}
+				if !res.IsError || !strings.HasPrefix(firstText(t, res), tc.wantErrPrefix) {
+					t.Fatalf("expected IsError with prefix %q, got IsError=%v text=%q", tc.wantErrPrefix, res.IsError, firstText(t, res))
+				}
+				return
+			}
+
+			started := mustStartAsyncReview(t, env.clientSession, args)
+			finalRes, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+				Name: "skeptics_get_review",
+				Arguments: map[string]any{
+					"job_id":       started.JobID,
+					"wait_seconds": 10,
+				},
+			})
+			if err != nil || finalRes.IsError {
+				t.Fatalf("skeptics_get_review failed: err=%v res=%+v", err, finalRes)
+			}
+			if len(finalRes.Content) != 2 {
+				t.Fatalf("expected 2 content blocks (MD + JSON), got %d", len(finalRes.Content))
+			}
+			jsonBlock, ok := finalRes.Content[1].(*mcp.TextContent)
+			if !ok {
+				t.Fatalf("expected 2nd block *mcp.TextContent, got %T", finalRes.Content[1])
+			}
+			var jr report.JSONReport
+			if err := json.Unmarshal([]byte(jsonBlock.Text), &jr); err != nil {
+				t.Fatalf("unmarshal JSONReport: %v", err)
+			}
+			if jr.Mode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q", jr.Mode, tc.wantMode)
+			}
+			if jr.Estimate == nil || jr.Estimate.TargetKind != tc.wantTargetKind {
+				t.Fatalf("estimate.target_kind = %+v, want %q", jr.Estimate, tc.wantTargetKind)
+			}
+			if targetCount.Load() == 0 {
+				t.Fatalf("expected RoleTarget > 0, got 0")
+			}
+			if tc.wantRepoFiles && repoCount.Load() == 0 {
+				t.Fatalf("expected RoleRepo > 0, got 0")
+			}
+			if !tc.wantRepoFiles && repoCount.Load() != 0 {
+				t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount.Load())
+			}
+		})
+	}
+
+	// Also verify no-roots async skeptics_start_review stays strictly BAR when repo is omitted.
+	t.Run("no_roots/auto_spec_omitted_repo_stays_BAR", func(t *testing.T) {
+		svc := isolatedService()
+		var repoCount atomic.Int32
+		svc.OnWorkspace = func(wsDir string) {
+			repoCount.Store(int32(countMCPStagedFiles(t, wsDir, "repo")))
+		}
+		env := startInMemoryTestServer(t, Config{}, svc)
+
+		started := mustStartAsyncReview(t, env.clientSession, map[string]any{
+			"targets":      []string{specPath},
+			"mode":         "auto",
+			"profile":      "ci",
+			"charters":     []string{"intent-requirements"},
+			"include_json": true,
+		})
+		finalRes, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_get_review",
+			Arguments: map[string]any{
+				"job_id":       started.JobID,
+				"wait_seconds": 10,
+			},
+		})
+		if err != nil || finalRes.IsError {
+			t.Fatalf("skeptics_get_review failed: err=%v res=%+v", err, finalRes)
+		}
+		jsonBlock, ok := finalRes.Content[1].(*mcp.TextContent)
+		if !ok {
+			t.Fatalf("expected 2nd block *mcp.TextContent, got %T", finalRes.Content[1])
+		}
+		var jr report.JSONReport
+		if err := json.Unmarshal([]byte(jsonBlock.Text), &jr); err != nil {
+			t.Fatalf("unmarshal JSONReport: %v", err)
+		}
+		if jr.Mode != "bar" {
+			t.Fatalf("no-roots async review mode = %q, want %q", jr.Mode, "bar")
+		}
+		if repoCount.Load() != 0 {
+			t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount.Load())
+		}
+	})
+}

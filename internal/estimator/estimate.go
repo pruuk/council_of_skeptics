@@ -1,7 +1,6 @@
 package estimator
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +21,10 @@ const (
 	smallMaxBytes    = int64(16 << 10)  // 16 KiB
 	largeMinFiles    = 12
 	largeMinBytes    = int64(128 << 10) // 128 KiB
+
+	reasonTier1Ruleset          = "tier 1 ruleset trigger (--rules provided)"
+	reasonTier1Skeptics         = "tier 1 security trigger (.skeptics/ or skeptics.yaml)"
+	reasonBelowSpecThreshold    = "below spec signal threshold (1 content match; need >= 2 or path match)"
 )
 
 // Estimate executes Phase B of the deterministic Estimator: computes scope
@@ -69,15 +72,24 @@ func Estimate(req Request) (Result, error) {
 		}
 	}
 
+	// On TargetCode, include caller-provided OriginalTargets as-is.
+	// On TargetSpec, sanitize OriginalTargets so absolute MCP host paths never
+	// leak ancestor directories (e.g. /home/alice/security/plan.md -> plan.md)
+	// and leading docs/ prefixes (e.g. docs/plans/my-plan.md -> plans/my-plan.md)
+	// do not false-positive specialists like product-ux-design.
 	for _, orig := range req.OriginalTargets {
-		addExtractedPath(orig)
+		if req.TargetKind == charter.TargetSpec {
+			addExtractedPath(specSafeTargetPath(orig))
+		} else {
+			addExtractedPath(orig)
+		}
 	}
 
 	var (
-		metrics     ScopeMetrics
-		diffPathSet = make(map[string]struct{})
-		contentBuf  bytes.Buffer
-		remaining   = maxTotalScanBytes
+		metrics      ScopeMetrics
+		diffPathSet  = make(map[string]struct{})
+		scannedFiles []scannedFile
+		remaining    = maxTotalScanBytes
 	)
 
 	for _, sf := range req.Workspace.Manifest.StagedFiles {
@@ -128,10 +140,10 @@ func Estimate(req Request) (Result, error) {
 				return Result{}, fmt.Errorf("scan staged file %q: %w", sf.RelPath, err)
 			}
 			if len(chunk) > 0 {
-				if contentBuf.Len() > 0 {
-					contentBuf.WriteByte('\n')
-				}
-				contentBuf.Write(chunk)
+				scannedFiles = append(scannedFiles, scannedFile{
+					relPath: normalizePath(sf.RelPath),
+					content: string(chunk),
+				})
 				remaining -= int64(len(chunk))
 				metrics.ScanBytes += int64(len(chunk))
 			}
@@ -157,42 +169,59 @@ func Estimate(req Request) (Result, error) {
 	sort.Strings(extractedPaths)
 
 	lowerPaths := make([]string, len(extractedPaths))
-	pathSegments := make(map[string]struct{}, len(extractedPaths)*2)
+	pathSegments := make(map[string]string, len(extractedPaths)*2)
 	for i, p := range extractedPaths {
 		lp := strings.ToLower(p)
 		lowerPaths[i] = lp
 		for _, seg := range strings.Split(lp, "/") {
 			if seg != "" {
-				pathSegments[seg] = struct{}{}
+				if _, exists := pathSegments[seg]; !exists {
+					pathSegments[seg] = p
+				}
 			}
 		}
 	}
 
-	scannedContent := contentBuf.String()
-
 	// 2. Match activation signals across all compatible charters in catalog.
 	matchedByID := make(map[string][]string, len(req.Catalog))
+	contextsByID := make(map[string][]SignalMatch, len(req.Catalog))
+	pathCountByID := make(map[string]int, len(req.Catalog))
+	contentCountByID := make(map[string]int, len(req.Catalog))
 	globalSignalsSet := make(map[string]struct{})
 	for _, c := range req.Catalog {
 		if !c.CompatibleWith(string(req.Mode), req.TargetKind) {
 			continue
 		}
 		var matched []string
+		var contexts []SignalMatch
+		var pathCount, contentCount int
 		seenSig := make(map[string]struct{}, len(c.ActivationSignals))
 		for _, sig := range c.ActivationSignals {
 			if _, dup := seenSig[sig]; dup {
 				continue
 			}
-			if matchSignal(sig, lowerPaths, pathSegments, scannedContent) {
+			if sm, ok := matchSignal(sig, lowerPaths, extractedPaths, pathSegments, scannedFiles); ok {
 				seenSig[sig] = struct{}{}
 				matched = append(matched, sig)
+				contexts = append(contexts, sm)
+				if sm.Kind == SignalKindPath {
+					pathCount++
+				} else {
+					contentCount++
+				}
 				globalSignalsSet[sig] = struct{}{}
 			}
 		}
 		if matched == nil {
 			matched = []string{}
 		}
+		sort.Slice(contexts, func(i, j int) bool {
+			return contexts[i].Signal < contexts[j].Signal
+		})
 		matchedByID[c.ID] = matched
+		contextsByID[c.ID] = contexts
+		pathCountByID[c.ID] = pathCount
+		contentCountByID[c.ID] = contentCount
 	}
 
 	allMatchedSignals := make([]string, 0, len(globalSignalsSet))
@@ -228,6 +257,7 @@ func Estimate(req Request) (Result, error) {
 				Source:         c.Source,
 				Reason:         "explicit --charters override",
 				MatchedSignals: matchedByID[c.ID],
+				SignalContexts: contextsByID[c.ID],
 			})
 		}
 		for _, c := range req.Catalog {
@@ -243,8 +273,10 @@ func Estimate(req Request) (Result, error) {
 				Source:         c.Source,
 				Reason:         "not in --charters override",
 				MatchedSignals: matchedByID[c.ID],
+				SignalContexts: contextsByID[c.ID],
 			})
 		}
+		res.SignalContexts = deriveResultSignalContexts(res.Selected, res.Skipped)
 		return res, nil
 	}
 
@@ -260,29 +292,37 @@ func Estimate(req Request) (Result, error) {
 	}
 
 	var candidates []Selection
-	added := make(map[string]struct{}, len(byID))
+	candidateIdx := make(map[string]int, len(byID))
 	addCandidate := func(id, reason string) {
-		if _, dup := added[id]; dup {
+		if _, dup := candidateIdx[id]; dup {
 			return
 		}
 		c, ok := byID[id]
 		if !ok {
 			return
 		}
-		added[id] = struct{}{}
+		candidateIdx[id] = len(candidates)
 		candidates = append(candidates, Selection{
 			CharterID:      c.ID,
 			Group:          c.Group,
 			Source:         c.Source,
 			Reason:         reason,
 			MatchedSignals: matchedByID[c.ID],
+			SignalContexts: contextsByID[c.ID],
 		})
 	}
 
-	// Tier 1: .skeptics/ or skeptics.yaml security priority.
+	// Tier 1: Explicit --rules promotion (slot #1) followed by .skeptics/ or skeptics.yaml security priority.
+	if metrics.HasRules {
+		addCandidate("ruleset-compliance", reasonTier1Ruleset)
+	}
 	if touchesSkepticsConfig(extractedPaths) {
-		addCandidate("security-abuse", "tier 1 security trigger (.skeptics/ or skeptics.yaml)")
-		addCandidate("ruleset-compliance", "tier 1 security trigger (.skeptics/ or skeptics.yaml)")
+		addCandidate("security-abuse", reasonTier1Skeptics)
+		if idx, exists := candidateIdx["ruleset-compliance"]; exists {
+			candidates[idx].Reason += "; " + reasonTier1Skeptics
+		} else {
+			addCandidate("ruleset-compliance", reasonTier1Skeptics)
+		}
 	}
 
 	// Tier 2: Core baseline (unified via charter.SelectForTarget).
@@ -295,9 +335,7 @@ func Estimate(req Request) (Result, error) {
 			continue
 		}
 		if c.ID == "ruleset-compliance" {
-			if metrics.HasRules {
-				addCandidate(c.ID, "core baseline (rules staged)")
-			} else if req.TargetKind == charter.TargetSpec && (scopeTier == ScopeStandard || scopeTier == ScopeLarge) {
+			if !metrics.HasRules && req.TargetKind == charter.TargetSpec && (scopeTier == ScopeStandard || scopeTier == ScopeLarge) {
 				addCandidate(c.ID, "core baseline (scope >= standard)")
 			}
 			continue
@@ -305,13 +343,14 @@ func Estimate(req Request) (Result, error) {
 		addCandidate(c.ID, "core baseline")
 	}
 
-	// Tier 3: Matched Specialists & repo custom charters (score > 0).
+	// Tier 3: Matched Specialists & repo custom charters.
 	var tier3 []charter.Charter
+	belowSpecThreshold := make(map[string]bool)
 	for _, c := range req.Catalog {
 		if !c.CompatibleWith(string(req.Mode), req.TargetKind) {
 			continue
 		}
-		if _, already := added[c.ID]; already {
+		if _, already := candidateIdx[c.ID]; already {
 			continue
 		}
 		if c.Group != charter.GroupSpecialist {
@@ -320,12 +359,23 @@ func Estimate(req Request) (Result, error) {
 		if len(matchedByID[c.ID]) == 0 {
 			continue
 		}
+		if req.TargetKind == charter.TargetSpec && pathCountByID[c.ID] == 0 && len(matchedByID[c.ID]) < 2 {
+			belowSpecThreshold[c.ID] = true
+			continue
+		}
 		tier3 = append(tier3, c)
 	}
 
+	specialistScore := func(id string) int {
+		if req.TargetKind == charter.TargetSpec {
+			return pathCountByID[id]*2 + contentCountByID[id]
+		}
+		return len(matchedByID[id])
+	}
+
 	sort.Slice(tier3, func(i, j int) bool {
-		scoreI := len(matchedByID[tier3[i].ID])
-		scoreJ := len(matchedByID[tier3[j].ID])
+		scoreI := specialistScore(tier3[i].ID)
+		scoreJ := specialistScore(tier3[j].ID)
 		if scoreI != scoreJ {
 			return scoreI > scoreJ
 		}
@@ -358,12 +408,14 @@ func Estimate(req Request) (Result, error) {
 		if !c.CompatibleWith(string(req.Mode), req.TargetKind) {
 			continue
 		}
-		if _, wasCandidate := added[c.ID]; wasCandidate {
+		if _, wasCandidate := candidateIdx[c.ID]; wasCandidate {
 			continue
 		}
 		reason := "no activation signals matched"
 		if c.Group == charter.GroupCore {
 			reason = "not required for current scope/rules"
+		} else if belowSpecThreshold[c.ID] {
+			reason = reasonBelowSpecThreshold
 		}
 		res.Skipped = append(res.Skipped, Selection{
 			CharterID:      c.ID,
@@ -371,10 +423,40 @@ func Estimate(req Request) (Result, error) {
 			Source:         c.Source,
 			Reason:         reason,
 			MatchedSignals: matchedByID[c.ID],
+			SignalContexts: contextsByID[c.ID],
 		})
 	}
 
+	res.SignalContexts = deriveResultSignalContexts(res.Selected, res.Skipped)
 	return res, nil
+}
+
+// deriveResultSignalContexts merges SignalContexts from Selected and Skipped
+// selections into a single deduplicated slice sorted by Signal ascending.
+func deriveResultSignalContexts(selected, skipped []Selection) []SignalMatch {
+	bySignal := make(map[string]SignalMatch)
+	collect := func(list []Selection) {
+		for _, sel := range list {
+			for _, sm := range sel.SignalContexts {
+				if _, exists := bySignal[sm.Signal]; !exists {
+					bySignal[sm.Signal] = sm
+				}
+			}
+		}
+	}
+	collect(selected)
+	collect(skipped)
+	if len(bySignal) == 0 {
+		return []SignalMatch{}
+	}
+	out := make([]SignalMatch, 0, len(bySignal))
+	for _, sm := range bySignal {
+		out = append(out, sm)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Signal < out[j].Signal
+	})
+	return out
 }
 
 func classifyScopeTier(m ScopeMetrics) ScopeTier {

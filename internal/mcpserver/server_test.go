@@ -1021,3 +1021,300 @@ func TestServeBlockedPipeCancelAndCleanEOF(t *testing.T) {
 		}
 	})
 }
+
+func TestSkepticsEstimate_IncludesSignalContexts(t *testing.T) {
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "auth_spec.md")
+	if err := os.WriteFile(specPath, []byte("# Auth Spec\nUses oauth and jwt.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := startInMemoryTestServer(t, Config{Roots: []string{dir}}, isolatedService())
+	res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "skeptics_estimate",
+		Arguments: map[string]any{
+			"targets": []string{specPath},
+			"profile": "ci",
+		},
+	})
+	if err != nil {
+		t.Fatalf("skeptics_estimate failed: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("skeptics_estimate returned tool error: %s", firstText(t, res))
+	}
+
+	var est service.EstimateJSON
+	if err := json.Unmarshal([]byte(firstText(t, res)), &est); err != nil {
+		t.Fatalf("unmarshal EstimateJSON: %v\n%s", err, firstText(t, res))
+	}
+	if len(est.SignalContexts) != 2 {
+		t.Fatalf("expected 2 signal_contexts (jwt, oauth), got %+v", est.SignalContexts)
+	}
+	if est.SignalContexts[0].Signal != "jwt" || est.SignalContexts[0].Kind != "content" ||
+		est.SignalContexts[1].Signal != "oauth" || est.SignalContexts[1].Kind != "content" {
+		t.Fatalf("unexpected signal_contexts: %+v", est.SignalContexts)
+	}
+}
+
+func countMCPStagedFiles(t *testing.T, wsDir, subdir string) int {
+	t.Helper()
+	root := filepath.Join(wsDir, subdir)
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return 0
+	}
+	count := 0
+	if err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			count++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return count
+}
+
+func TestMCPPlanCARAndBARIsolationMatrix(t *testing.T) {
+	repoDir := t.TempDir()
+	specDir := t.TempDir()
+	specPath := filepath.Join(specDir, "plan.md")
+	if err := os.WriteFile(specPath, []byte("# Plan\n\nUpdate server.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(repoDir)
+
+	// Verify tool descriptions mention Plan CAR auto-selection.
+	t.Run("tool_descriptions_document_plan_car", func(t *testing.T) {
+		env := startInMemoryTestServer(t, Config{}, &fakeBackend{})
+		listRes, err := env.clientSession.ListTools(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("ListTools failed: %v", err)
+		}
+		for _, tool := range listRes.Tools {
+			switch tool.Name {
+			case "skeptics_review", "skeptics_start_review", "skeptics_estimate":
+				if !strings.Contains(tool.Description, "Plan CAR") {
+					t.Errorf("tool %q description should document Plan CAR auto-selection, got: %q", tool.Name, tool.Description)
+				}
+			}
+		}
+	})
+
+	cases := []struct {
+		name           string
+		mode           string
+		repo           *string
+		wantErrPrefix  string
+		wantMode       string
+		wantTargetKind string
+		wantRepoFiles  bool
+	}{
+		{
+			name:           "auto + spec + explicit repo -> Plan CAR",
+			mode:           "auto",
+			repo:           &repoDir,
+			wantMode:       "car",
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:           "auto + spec + omitted repo -> BAR",
+			mode:           "auto",
+			repo:           nil,
+			wantMode:       "bar",
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "bar + spec + explicit repo -> BAR",
+			mode:           "bar",
+			repo:           &repoDir,
+			wantMode:       "bar",
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "car + spec + omitted repo -> CAR defaults to '.'",
+			mode:           "car",
+			repo:           nil,
+			wantMode:       "car",
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:          "car + whitespace repo -> [validation]",
+			mode:          "car",
+			repo:          func() *string { s := "   "; return &s }(),
+			wantErrPrefix: "[validation]",
+		},
+		{
+			name:          "bar + whitespace repo -> [validation]",
+			mode:          "bar",
+			repo:          func() *string { s := "   "; return &s }(),
+			wantErrPrefix: "[validation]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("skeptics_estimate/"+tc.name, func(t *testing.T) {
+			svc := isolatedService()
+			var targetCount, repoCount int
+			svc.OnWorkspace = func(wsDir string) {
+				targetCount = countMCPStagedFiles(t, wsDir, "targets")
+				repoCount = countMCPStagedFiles(t, wsDir, "repo")
+			}
+			env := startInMemoryTestServer(t, Config{Roots: []string{repoDir, specDir}}, svc)
+
+			args := map[string]any{
+				"targets": []string{specPath},
+				"mode":    tc.mode,
+				"profile": "ci",
+			}
+			if tc.repo != nil {
+				args["repo"] = *tc.repo
+			}
+
+			res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "skeptics_estimate",
+				Arguments: args,
+			})
+			if err != nil {
+				t.Fatalf("skeptics_estimate protocol error: %v", err)
+			}
+			if tc.wantErrPrefix != "" {
+				if !res.IsError || !strings.HasPrefix(firstText(t, res), tc.wantErrPrefix) {
+					t.Fatalf("expected IsError with prefix %q, got IsError=%v text=%q", tc.wantErrPrefix, res.IsError, firstText(t, res))
+				}
+				return
+			}
+			if res.IsError {
+				t.Fatalf("skeptics_estimate tool error: %s", firstText(t, res))
+			}
+
+			var est service.EstimateJSON
+			if err := json.Unmarshal([]byte(firstText(t, res)), &est); err != nil {
+				t.Fatalf("unmarshal EstimateJSON: %v", err)
+			}
+			if est.Mode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q", est.Mode, tc.wantMode)
+			}
+			if est.TargetKind != tc.wantTargetKind {
+				t.Fatalf("target_kind = %q, want %q", est.TargetKind, tc.wantTargetKind)
+			}
+			if targetCount == 0 {
+				t.Fatalf("expected RoleTarget > 0, got 0")
+			}
+			if tc.wantRepoFiles && repoCount == 0 {
+				t.Fatalf("expected RoleRepo > 0, got 0")
+			}
+			if !tc.wantRepoFiles && repoCount != 0 {
+				t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+			}
+		})
+
+		t.Run("skeptics_review/"+tc.name, func(t *testing.T) {
+			svc := isolatedService()
+			var targetCount, repoCount int
+			svc.OnWorkspace = func(wsDir string) {
+				targetCount = countMCPStagedFiles(t, wsDir, "targets")
+				repoCount = countMCPStagedFiles(t, wsDir, "repo")
+			}
+			env := startInMemoryTestServer(t, Config{Roots: []string{repoDir, specDir}}, svc)
+
+			args := map[string]any{
+				"targets":      []string{specPath},
+				"mode":         tc.mode,
+				"profile":      "ci",
+				"charters":     []string{"intent-requirements"},
+				"include_json": true,
+			}
+			if tc.repo != nil {
+				args["repo"] = *tc.repo
+			}
+
+			res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "skeptics_review",
+				Arguments: args,
+			})
+			if err != nil {
+				t.Fatalf("skeptics_review protocol error: %v", err)
+			}
+			if tc.wantErrPrefix != "" {
+				if !res.IsError || !strings.HasPrefix(firstText(t, res), tc.wantErrPrefix) {
+					t.Fatalf("expected IsError with prefix %q, got IsError=%v text=%q", tc.wantErrPrefix, res.IsError, firstText(t, res))
+				}
+				return
+			}
+			if res.IsError {
+				t.Fatalf("skeptics_review tool error: %s", firstText(t, res))
+			}
+			if len(res.Content) != 2 {
+				t.Fatalf("expected 2 content blocks (MD + JSON), got %d", len(res.Content))
+			}
+			jsonBlock, ok := res.Content[1].(*mcp.TextContent)
+			if !ok {
+				t.Fatalf("expected 2nd block *mcp.TextContent, got %T", res.Content[1])
+			}
+			var jr report.JSONReport
+			if err := json.Unmarshal([]byte(jsonBlock.Text), &jr); err != nil {
+				t.Fatalf("unmarshal JSONReport: %v", err)
+			}
+			if jr.Mode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q", jr.Mode, tc.wantMode)
+			}
+			if jr.Estimate == nil || jr.Estimate.TargetKind != tc.wantTargetKind {
+				t.Fatalf("estimate.target_kind = %+v, want %q", jr.Estimate, tc.wantTargetKind)
+			}
+			if targetCount == 0 {
+				t.Fatalf("expected RoleTarget > 0, got 0")
+			}
+			if tc.wantRepoFiles && repoCount == 0 {
+				t.Fatalf("expected RoleRepo > 0, got 0")
+			}
+			if !tc.wantRepoFiles && repoCount != 0 {
+				t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+			}
+		})
+	}
+
+	// Also verify no-roots MCP server (where resolveAndCheckStagePaths does not pin BAR)
+	// stays strictly BAR with zero RoleRepo files when repo is omitted under mode=auto.
+	t.Run("no_roots/auto_spec_omitted_repo_stays_BAR", func(t *testing.T) {
+		svc := isolatedService()
+		var repoCount int
+		svc.OnWorkspace = func(wsDir string) {
+			repoCount = countMCPStagedFiles(t, wsDir, "repo")
+		}
+		env := startInMemoryTestServer(t, Config{}, svc)
+
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"targets": []string{specPath},
+				"mode":    "auto",
+				"profile": "ci",
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_estimate failed: err=%v res=%+v", err, res)
+		}
+		var est service.EstimateJSON
+		if err := json.Unmarshal([]byte(firstText(t, res)), &est); err != nil {
+			t.Fatalf("unmarshal EstimateJSON: %v", err)
+		}
+		if est.Mode != "bar" {
+			t.Fatalf("no-roots estimate mode = %q, want %q", est.Mode, "bar")
+		}
+		if repoCount != 0 {
+			t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+		}
+	})
+}

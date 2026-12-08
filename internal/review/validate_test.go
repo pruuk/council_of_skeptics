@@ -585,6 +585,7 @@ func TestValidateStage3(t *testing.T) {
 func sampleAdjudicatedItem(sourceIDs ...string) AdjudicatedItem {
 	f := sampleFinding()
 	return AdjudicatedItem{
+		Title:                 f.Finding,
 		Finding:               f.Finding,
 		Location:              f.Location,
 		Severity:              f.Severity,
@@ -936,6 +937,71 @@ func TestValidateStage4(t *testing.T) {
 			t.Fatalf("expected valid S3-* partition to pass, got %v", err)
 		}
 	})
+
+	t.Run("title boundaries, placeholders, and control chars across all 3 tiers", func(t *testing.T) {
+		tierMutators := map[string]func(*Stage4Output, string){
+			"findings":     func(s *Stage4Output, title string) { s.Findings[0].Title = title },
+			"concerns":     func(s *Stage4Output, title string) { s.Concerns[0].Title = title },
+			"observations": func(s *Stage4Output, title string) { s.Observations[0].Title = title },
+		}
+
+		exactASCII := strings.Repeat("a", MaxTitleRunes)
+		exactMultibyte := strings.Repeat("é", MaxTitleRunes) // 240 bytes, 120 runes
+		overLimit := strings.Repeat("a", MaxTitleRunes+1)
+		overMultibyte := strings.Repeat("é", MaxTitleRunes+1)
+
+		for tier, setTitle := range tierMutators {
+			// Exact 120 ASCII runes -> pass.
+			s := sampleStage4Valid(charters)
+			setTitle(&s, exactASCII)
+			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); err != nil {
+				t.Fatalf("%s exact %d ASCII runes: unexpected error: %v", tier, MaxTitleRunes, err)
+			}
+
+			// Exact 120 multibyte UTF-8 runes -> pass.
+			s = sampleStage4Valid(charters)
+			setTitle(&s, exactMultibyte)
+			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); err != nil {
+				t.Fatalf("%s exact %d multibyte runes: unexpected error: %v", tier, MaxTitleRunes, err)
+			}
+
+			// 121 runes (ASCII and multibyte) -> reject semantically.
+			for _, bad := range []string{overLimit, overMultibyte} {
+				s = sampleStage4Valid(charters)
+				setTitle(&s, bad)
+				_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+				assertSemanticError(t, err)
+			}
+
+			// Empty string -> rejected by JSON Schema (minLength: 1).
+			s = sampleStage4Valid(charters)
+			setTitle(&s, "")
+			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+				t.Fatalf("%s empty title: expected ErrSchemaValidation, got %v", tier, err)
+			}
+
+			// Blank / placeholder -> rejected semantically.
+			for _, bad := range []string{"   ", "n/a", "tbd"} {
+				s = sampleStage4Valid(charters)
+				setTitle(&s, bad)
+				_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+				assertSemanticError(t, err)
+			}
+
+			// Newline / CR / NUL / DEL control chars -> rejected semantically.
+			for _, bad := range []string{
+				"Valid prefix\n## Injected",
+				"Valid prefix\rCarriage",
+				"Valid prefix\x00Nul",
+				"Valid prefix\x7fDel",
+			} {
+				s = sampleStage4Valid(charters)
+				setTitle(&s, bad)
+				_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+				assertSemanticError(t, err)
+			}
+		}
+	})
 }
 
 func TestValidateStage3_CARGuards(t *testing.T) {
@@ -1011,5 +1077,16 @@ func assertSemanticError(t *testing.T, err error) {
 	}
 	if errors.Is(err, secerr.ErrValidation) {
 		t.Fatalf("semantic validation error must NOT wrap secerr.ErrValidation: %v", err)
+	}
+}
+
+func TestValidateTitleAndSanitizer_UnicodeControls(t *testing.T) {
+	for _, bad := range []string{"bad\u0085title", "bad\u009btitle", "bad\u2028title", "bad\u202etitle"} {
+		if err := validateTitle("stage4", "findings[0].title", bad); !errors.Is(err, ErrSemanticValidation) {
+			t.Fatalf("expected ErrSemanticValidation for %q, got %v", bad, err)
+		}
+	}
+	if got := SanitizeSingleLineRunes("a\u0085b\u009bc\u2028d\u202ee", 40); got != "a b c d e" {
+		t.Fatalf("SanitizeSingleLineRunes(C1/bidi) = %q, want %q", got, "a b c d e")
 	}
 }

@@ -81,8 +81,20 @@ func normalizeResult(res Result) (Result, []string) {
 	} else {
 		out.Flagged = append([]FlaggedOutput(nil), res.Flagged...)
 	}
+	out.SourceCharterByID = cloneStringMap(res.SourceCharterByID)
 
 	return out, cappedIDs
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(in))
+	for k, v := range in {
+		cp[k] = v
+	}
+	return cp
 }
 
 func cloneStringSlice(in []string) []string {

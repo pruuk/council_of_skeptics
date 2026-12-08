@@ -232,6 +232,7 @@ type CharterChallenges struct {
 // AdjudicatedItem is a Stage 4 Tier 1 (Finding), Tier 2 (Concern), or Tier 3 (Observation).
 type AdjudicatedItem struct {
 	ID                    string        `json:"id,omitempty"`
+	Title                 string        `json:"title"`
 	Finding               string        `json:"finding"`
 	Location              string        `json:"location"`
 	Severity              Severity      `json:"severity"`
@@ -420,6 +421,7 @@ type Result struct {
 	Concerns      []AdjudicatedItem
 	Observations  []AdjudicatedItem
 	Dismissed     []DismissedItem
-	CoverageAudit CoverageAudit
-	Flagged       []FlaggedOutput
+	CoverageAudit     CoverageAudit
+	Flagged           []FlaggedOutput
+	SourceCharterByID map[string]string `json:"source_charters,omitempty"`
 }

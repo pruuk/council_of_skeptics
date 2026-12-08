@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -58,6 +59,46 @@ func TruncateUTF8(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+func isDisallowedControlRune(r rune) bool {
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Bidi_Control, r)
+}
+
+// SanitizeSingleLineRunes collapses control characters (ASCII, C1, U+2028/U+2029,
+// and Unicode bidi controls, including \r, \n, and \t) and runs of spaces into
+// single spaces, trims leading/trailing spaces, and truncates cleanly on UTF-8
+// rune boundaries to at most maxRunes runes.
+func SanitizeSingleLineRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := true
+	for _, r := range s {
+		if isDisallowedControlRune(r) || r == ' ' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		inSpace = false
+	}
+	cleaned := strings.TrimRight(b.String(), " ")
+	if utf8.RuneCountInString(cleaned) <= maxRunes {
+		return cleaned
+	}
+	count := 0
+	for i := range cleaned {
+		if count == maxRunes {
+			return strings.TrimRight(cleaned[:i], " ")
+		}
+		count++
+	}
+	return cleaned
 }
 
 type repairClaudeEnvelope struct {

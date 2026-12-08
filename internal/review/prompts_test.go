@@ -63,6 +63,35 @@ func TestTruncateUTF8(t *testing.T) {
 	}
 }
 
+func TestSanitizeSingleLineRunes(t *testing.T) {
+	cases := []struct {
+		name     string
+		in       string
+		maxRunes int
+		want     string
+	}{
+		{"collapses newlines tabs and controls", "  line1\r\n## Injected\t\x00\x7fend  ", 120, "line1 ## Injected end"},
+		{"exact multibyte rune boundary", strings.Repeat("é", 10), 10, strings.Repeat("é", 10)},
+		{"truncates multibyte cleanly", "abé中🚀end", 4, "abé中"},
+		{"non-positive limit returns empty", "hello", 0, ""},
+		{"negative limit returns empty", "hello", -3, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeSingleLineRunes(tc.in, tc.maxRunes)
+			if got != tc.want {
+				t.Fatalf("SanitizeSingleLineRunes(%q, %d) = %q, want %q", tc.in, tc.maxRunes, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("result is not valid UTF-8: %x", []byte(got))
+			}
+			if tc.maxRunes > 0 && utf8.RuneCountInString(got) > tc.maxRunes {
+				t.Fatalf("rune count %d exceeds %d", utf8.RuneCountInString(got), tc.maxRunes)
+			}
+		})
+	}
+}
+
 func TestExtractRepairPayload(t *testing.T) {
 	t.Run("extracts Claude structured_output", func(t *testing.T) {
 		raw := `{"type":"result","subtype":"success","result":"ignored","structured_output":{"no_findings":false,"findings":[]}}`
@@ -448,7 +477,7 @@ func TestPromptRequirementMatrixAndBudget(t *testing.T) {
 			})
 		}
 
-		// L20 + S3-* partition apply to Stage 4.
+		// L20 + S3-* partition + L21 title apply to Stage 4.
 		cases = append(cases, matrixCase{
 			name: "stage4_" + m.label + "_L20_and_S3", stage: "stage4", mode: m.mode, toolsEnabled: m.tools, reqID: "L20",
 			mustContain: []string{
@@ -458,6 +487,8 @@ func TestPromptRequirementMatrixAndBudget(t *testing.T) {
 				"target_text_only",
 				"tier 2",
 				"observations",
+				"single-line title",
+				"<= 120 characters",
 			},
 		})
 	}

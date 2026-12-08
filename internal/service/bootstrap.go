@@ -112,7 +112,7 @@ const (
 	fallbackBAR modeFallbackPolicy = iota
 	// fallbackCAR resolves "auto" or "" to CAR (used by stage).
 	fallbackCAR
-	// fallbackEstimate classifies inputs upfront via estimator.ClassifyInputs
+	// fallbackEstimate classifies inputs upfront via estimator.ClassifyInputsWithRepo
 	// and resolves "auto" or "" to the Estimator's RecommendedMode (used by review and estimate).
 	fallbackEstimate
 )
@@ -190,7 +190,7 @@ func loadTwoPhaseConfig(s *Service, opts twoPhaseConfigOptions) (loadedConfig, e
 		recommendedMode evidence.Mode
 	)
 	if opts.modeFallback == fallbackEstimate {
-		cls, err := estimator.ClassifyInputs(opts.targets, opts.diffSpec)
+		cls, err := estimator.ClassifyInputsWithRepo(opts.targets, opts.diffSpec, opts.repoRoot)
 		if err != nil {
 			return loadedConfig{}, err
 		}

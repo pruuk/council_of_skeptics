@@ -1445,3 +1445,187 @@ func TestReviewReliabilityFlagsAndBareProviderCLI(t *testing.T) {
 		})
 	}
 }
+
+func countCLIStagedFiles(t *testing.T, wsDir, subdir string) int {
+	t.Helper()
+	root := filepath.Join(wsDir, subdir)
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return 0
+	}
+	count := 0
+	if err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			count++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return count
+}
+
+func TestCLIPlanCARAndBARIsolationMatrix(t *testing.T) {
+	repoDir := t.TempDir()
+	specDir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(specDir, "plan.md"), "# Plan\n\nUpdate server.\n")
+	writeTestFile(t, filepath.Join(repoDir, "main.go"), "package main\n\nfunc main() {}\n")
+
+	t.Chdir(repoDir)
+
+	cases := []struct {
+		name           string
+		mode           string
+		repoFlag       *string // nil = omitted
+		wantErr        error
+		wantMode       string
+		wantTargetKind string
+		wantRepoFiles  bool
+	}{
+		{
+			name:           "auto + spec + explicit repo -> Plan CAR",
+			mode:           "auto",
+			repoFlag:       &repoDir,
+			wantMode:       "car",
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:           "auto + spec + omitted repo -> BAR",
+			mode:           "auto",
+			repoFlag:       nil,
+			wantMode:       "bar",
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "bar + spec + explicit repo -> BAR",
+			mode:           "bar",
+			repoFlag:       &repoDir,
+			wantMode:       "bar",
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "car + spec + omitted repo -> CAR defaults to '.'",
+			mode:           "car",
+			repoFlag:       nil,
+			wantMode:       "car",
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:     "car + whitespace repo -> ErrValidation",
+			mode:     "car",
+			repoFlag: func() *string { s := "   "; return &s }(),
+			wantErr:  secerr.ErrValidation,
+		},
+		{
+			name:     "bar + whitespace repo -> ErrValidation",
+			mode:     "bar",
+			repoFlag: func() *string { s := "   "; return &s }(),
+			wantErr:  secerr.ErrValidation,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("CLI_estimate/"+tc.name, func(t *testing.T) {
+			r := newTestRunner(t)
+			var targetCount, repoCount int
+			r.OnWorkspace = func(wsDir string) {
+				targetCount = countCLIStagedFiles(t, wsDir, "targets")
+				repoCount = countCLIStagedFiles(t, wsDir, "repo")
+			}
+
+			args := []string{"estimate", "--profile", "ci", "--mode", tc.mode, "--target", specFile, "--json"}
+			if tc.repoFlag != nil {
+				args = append(args, "--repo", *tc.repoFlag)
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := r.Run(context.Background(), args, &stdout, &stderr)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("estimate err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("estimate unexpected err: %v\nstderr:\n%s", err, stderr.String())
+			}
+
+			var est EstimateJSON
+			if err := json.Unmarshal(stdout.Bytes(), &est); err != nil {
+				t.Fatalf("unmarshal estimate JSON: %v\n%s", err, stdout.String())
+			}
+			if est.Mode != tc.wantMode {
+				t.Fatalf("estimate mode = %q, want %q", est.Mode, tc.wantMode)
+			}
+			if est.TargetKind != tc.wantTargetKind {
+				t.Fatalf("estimate target_kind = %q, want %q", est.TargetKind, tc.wantTargetKind)
+			}
+			if targetCount == 0 {
+				t.Fatalf("expected RoleTarget > 0, got 0")
+			}
+			if tc.wantRepoFiles && repoCount == 0 {
+				t.Fatalf("expected RoleRepo > 0, got 0")
+			}
+			if !tc.wantRepoFiles && repoCount != 0 {
+				t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+			}
+		})
+
+		t.Run("CLI_review/"+tc.name, func(t *testing.T) {
+			r := newTestRunner(t)
+			var targetCount, repoCount int
+			r.OnWorkspace = func(wsDir string) {
+				targetCount = countCLIStagedFiles(t, wsDir, "targets")
+				repoCount = countCLIStagedFiles(t, wsDir, "repo")
+			}
+
+			jsonOut := filepath.Join(t.TempDir(), "out.json")
+			args := []string{"review", "--profile", "ci", "--mode", tc.mode, "--target", specFile, "--charters", "intent-requirements", "--json-out", jsonOut}
+			if tc.repoFlag != nil {
+				args = append(args, "--repo", *tc.repoFlag)
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := r.Run(context.Background(), args, &stdout, &stderr)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("review err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("review unexpected err: %v\nstderr:\n%s", err, stderr.String())
+			}
+
+			rawJSON, err := os.ReadFile(jsonOut)
+			if err != nil {
+				t.Fatalf("read json-out: %v", err)
+			}
+			var jr report.JSONReport
+			if err := json.Unmarshal(rawJSON, &jr); err != nil {
+				t.Fatalf("unmarshal json-out: %v", err)
+			}
+			if jr.Mode != tc.wantMode {
+				t.Fatalf("review mode = %q, want %q", jr.Mode, tc.wantMode)
+			}
+			if jr.Estimate == nil || jr.Estimate.TargetKind != tc.wantTargetKind {
+				t.Fatalf("review estimate.target_kind = %+v, want %q", jr.Estimate, tc.wantTargetKind)
+			}
+			if targetCount == 0 {
+				t.Fatalf("expected RoleTarget > 0, got 0")
+			}
+			if tc.wantRepoFiles && repoCount == 0 {
+				t.Fatalf("expected RoleRepo > 0, got 0")
+			}
+			if !tc.wantRepoFiles && repoCount != 0 {
+				t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+			}
+		})
+	}
+}

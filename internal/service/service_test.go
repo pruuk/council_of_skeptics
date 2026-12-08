@@ -242,6 +242,20 @@ func TestResolveEffectiveMode(t *testing.T) {
 	if err != nil || mode != evidence.ModeCAR {
 		t.Fatalf("explicit mode=auto overrides trusted default_mode=bar: got (%q, %v), want (car, nil)", mode, err)
 	}
+
+	mode, err = s.ResolveEffectiveMode(ModeCheckRequest{Mode: "auto", RepoRoot: dir, Targets: []string{specFile}})
+	if err != nil || mode != evidence.ModeCAR {
+		t.Fatalf("spec + explicit repo under auto -> Plan CAR: got (%q, %v), want (car, nil)", mode, err)
+	}
+
+	mode, err = s.ResolveEffectiveMode(ModeCheckRequest{Mode: "bar", RepoRoot: dir, Targets: []string{specFile}})
+	if err != nil || mode != evidence.ModeBAR {
+		t.Fatalf("explicit mode=bar with explicit repo -> BAR: got (%q, %v), want (bar, nil)", mode, err)
+	}
+
+	if _, err := s.ResolveEffectiveMode(ModeCheckRequest{Mode: "auto", RepoRoot: "   ", Targets: []string{specFile}}); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("whitespace-only repo -> ErrValidation, got %v", err)
+	}
 }
 
 func TestReviewOnProgressSequence(t *testing.T) {
@@ -1060,4 +1074,254 @@ func TestProbeIsolationNote(t *testing.T) {
 			t.Errorf("CAR read-only-tools IsolationNote = %q, want %q", res.IsolationNote, want)
 		}
 	})
+}
+
+func TestServiceEstimate_SignalContextSecretRedaction(t *testing.T) {
+	dir := t.TempDir()
+	const rawSecret = "sk-live-secret1234567890"
+	target := writeTestFile(t, filepath.Join(dir, "auth_spec.md"),
+		"# Auth Spec\nConfigure oauth and jwt with API_TOKEN="+rawSecret+"\n")
+
+	svc := newTestService(t)
+	est, err := svc.Estimate(context.Background(), EstimateRequest{
+		Profile: "ci",
+		Targets: []string{target},
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("Estimate failed: %v", err)
+	}
+
+	rawJSON, err := json.Marshal(est)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(rawJSON), rawSecret) {
+		t.Fatalf("raw secret leaked into serialized EstimateJSON:\n%s", string(rawJSON))
+	}
+	if len(est.SignalContexts) == 0 {
+		t.Fatalf("expected non-empty signal_contexts in EstimateJSON")
+	}
+	foundRedacted := false
+	for _, sc := range est.SignalContexts {
+		if strings.Contains(sc.Context, "[REDACTED") {
+			foundRedacted = true
+			break
+		}
+	}
+	if !foundRedacted {
+		t.Fatalf("expected [REDACTED marker in signal_contexts, got: %+v", est.SignalContexts)
+	}
+}
+
+func TestServiceEstimate_SignalContextsGoldenDeterminism(t *testing.T) {
+	dir := t.TempDir()
+	target := writeTestFile(t, filepath.Join(dir, "plan.md"),
+		"# Plan\nUses oauth and jwt authentication.\nRuns database migration cleanly.\n")
+
+	svc := newTestService(t)
+	req := EstimateRequest{
+		Profile: "ci",
+		Targets: []string{target},
+	}
+
+	est1, err := svc.Estimate(context.Background(), req, io.Discard)
+	if err != nil {
+		t.Fatalf("Estimate(1) failed: %v", err)
+	}
+	est2, err := svc.Estimate(context.Background(), req, io.Discard)
+	if err != nil {
+		t.Fatalf("Estimate(2) failed: %v", err)
+	}
+
+	b1, err := json.Marshal(est1)
+	if err != nil {
+		t.Fatalf("marshal est1: %v", err)
+	}
+	b2, err := json.Marshal(est2)
+	if err != nil {
+		t.Fatalf("marshal est2: %v", err)
+	}
+	if !bytes.Equal(b1, b2) {
+		t.Fatalf("EstimateJSON is not byte-identical across runs:\nrun1=%s\nrun2=%s", b1, b2)
+	}
+
+	wantContexts := []estimator.SignalMatch{
+		{Signal: "authentication", Kind: "content", Context: "targets/01-plan.md:2: Uses oauth and jwt authentication."},
+		{Signal: "database", Kind: "content", Context: "targets/01-plan.md:3: Runs database migration cleanly."},
+		{Signal: "jwt", Kind: "content", Context: "targets/01-plan.md:2: Uses oauth and jwt authentication."},
+		{Signal: "migration", Kind: "content", Context: "targets/01-plan.md:3: Runs database migration cleanly."},
+		{Signal: "oauth", Kind: "content", Context: "targets/01-plan.md:2: Uses oauth and jwt authentication."},
+	}
+	if !reflect.DeepEqual(est1.SignalContexts, wantContexts) {
+		t.Fatalf("EstimateJSON.SignalContexts =\n%+v\nwant:\n%+v", est1.SignalContexts, wantContexts)
+	}
+}
+
+func countStagedSubdirFiles(t *testing.T, wsDir, subdir string) int {
+	t.Helper()
+	root := filepath.Join(wsDir, subdir)
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return 0
+	}
+	count := 0
+	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return count
+}
+
+func TestPlanCARAndBARIsolationMatrix(t *testing.T) {
+	repoDir := t.TempDir()
+	specDir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(specDir, "plan.md"), "# Plan\n\nRefactor handler.\n")
+	writeTestFile(t, filepath.Join(repoDir, "main.go"), "package main\n\nfunc main() {}\n")
+
+	t.Chdir(repoDir)
+
+	cases := []struct {
+		name           string
+		mode           string
+		repoRoot       string
+		wantErr        error
+		wantMode       evidence.Mode
+		wantTargetKind string
+		wantRepoFiles  bool
+	}{
+		{
+			name:           "auto + spec + explicit repo -> Plan CAR (RoleTarget + RoleRepo)",
+			mode:           "auto",
+			repoRoot:       repoDir,
+			wantMode:       evidence.ModeCAR,
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:           "auto + spec + omitted repo -> BAR (zero RoleRepo)",
+			mode:           "auto",
+			repoRoot:       "",
+			wantMode:       evidence.ModeBAR,
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "bar + spec + explicit repo -> BAR (zero RoleRepo)",
+			mode:           "bar",
+			repoRoot:       repoDir,
+			wantMode:       evidence.ModeBAR,
+			wantTargetKind: "spec",
+			wantRepoFiles:  false,
+		},
+		{
+			name:           "car + spec + omitted repo -> CAR defaults to '.' (RoleRepo > 0)",
+			mode:           "car",
+			repoRoot:       "",
+			wantMode:       evidence.ModeCAR,
+			wantTargetKind: "spec",
+			wantRepoFiles:  true,
+		},
+		{
+			name:     "car + whitespace-only repo -> ErrValidation",
+			mode:     "car",
+			repoRoot: "   ",
+			wantErr:  secerr.ErrValidation,
+		},
+		{
+			name:     "bar + whitespace-only repo -> ErrValidation",
+			mode:     "bar",
+			repoRoot: "   ",
+			wantErr:  secerr.ErrValidation,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("Estimate/"+tc.name, func(t *testing.T) {
+			svc := newTestService(t)
+			var targetCount, repoCount int
+			svc.OnWorkspace = func(wsDir string) {
+				targetCount = countStagedSubdirFiles(t, wsDir, "targets")
+				repoCount = countStagedSubdirFiles(t, wsDir, "repo")
+			}
+
+			est, err := svc.Estimate(context.Background(), EstimateRequest{
+				Profile:  "ci",
+				Mode:     tc.mode,
+				RepoRoot: tc.repoRoot,
+				Targets:  []string{specFile},
+			}, io.Discard)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Estimate err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Estimate unexpected err: %v", err)
+			}
+			if est.Mode != string(tc.wantMode) {
+				t.Fatalf("Estimate.Mode = %q, want %q", est.Mode, tc.wantMode)
+			}
+			if est.TargetKind != tc.wantTargetKind {
+				t.Fatalf("Estimate.TargetKind = %q, want %q", est.TargetKind, tc.wantTargetKind)
+			}
+			if targetCount == 0 {
+				t.Fatalf("expected RoleTarget > 0, got 0")
+			}
+			if tc.wantRepoFiles && repoCount == 0 {
+				t.Fatalf("expected RoleRepo > 0, got 0")
+			}
+			if !tc.wantRepoFiles && repoCount != 0 {
+				t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+			}
+		})
+
+		t.Run("Review/"+tc.name, func(t *testing.T) {
+			svc := newTestService(t)
+			var targetCount, repoCount int
+			svc.OnWorkspace = func(wsDir string) {
+				targetCount = countStagedSubdirFiles(t, wsDir, "targets")
+				repoCount = countStagedSubdirFiles(t, wsDir, "repo")
+			}
+
+			out, err := svc.Review(context.Background(), ReviewRequest{
+				Profile:  "ci",
+				Mode:     tc.mode,
+				RepoRoot: tc.repoRoot,
+				Targets:  []string{specFile},
+				Charters: []string{"intent-requirements"},
+			}, io.Discard)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Review err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Review unexpected err: %v", err)
+			}
+			if out.Result.Mode != tc.wantMode {
+				t.Fatalf("Review.Result.Mode = %q, want %q", out.Result.Mode, tc.wantMode)
+			}
+			if out.Result.Estimate == nil || out.Result.Estimate.TargetKind != tc.wantTargetKind {
+				t.Fatalf("Review.Result.Estimate.TargetKind = %+v, want %q", out.Result.Estimate, tc.wantTargetKind)
+			}
+			if targetCount == 0 {
+				t.Fatalf("expected RoleTarget > 0, got 0")
+			}
+			if tc.wantRepoFiles && repoCount == 0 {
+				t.Fatalf("expected RoleRepo > 0, got 0")
+			}
+			if !tc.wantRepoFiles && repoCount != 0 {
+				t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+			}
+		})
+	}
 }

@@ -6,6 +6,7 @@ package report
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/pruuk/council_of_skeptics/internal/review"
 )
@@ -19,6 +20,59 @@ var tableCellReplacer = strings.NewReplacer(
 
 func escapeTableCell(s string) string {
 	return tableCellReplacer.Replace(s)
+}
+
+func formatDuration(d time.Duration) string {
+	if d < 0 {
+		return "0ms"
+	}
+	ms := d.Round(time.Millisecond)
+	if ms < time.Second {
+		return fmt.Sprintf("%dms", ms.Milliseconds())
+	}
+	tenths := d.Round(100 * time.Millisecond)
+	if tenths < time.Minute {
+		return fmt.Sprintf("%.1fs", tenths.Seconds())
+	}
+	secs := int64(d.Round(time.Second) / time.Second)
+	if secs < 3600 {
+		return fmt.Sprintf("%dm %02ds", secs/60, secs%60)
+	}
+	return fmt.Sprintf("%dh %02dm %02ds", secs/3600, (secs%3600)/60, secs%60)
+}
+
+func itemHeadline(item review.AdjudicatedItem) string {
+	raw := item.Title
+	if strings.TrimSpace(raw) == "" {
+		raw = item.Finding
+	}
+	return review.SanitizeSingleLineRunes(raw, review.MaxTitleRunes)
+}
+
+func formatSourceIDs(ids []string, charters map[string]string) string {
+	formatted := make([]string, len(ids))
+	for i, id := range ids {
+		if ch := strings.TrimSpace(charters[id]); ch != "" {
+			formatted[i] = fmt.Sprintf("%s (%s)", id, ch)
+		} else {
+			formatted[i] = id
+		}
+	}
+	return strings.Join(formatted, ", ")
+}
+
+func writeTriageRows(b *strings.Builder, tier string, items []review.AdjudicatedItem) {
+	for _, item := range items {
+		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s |\n",
+			escapeTableCell(item.ID),
+			escapeTableCell(tier),
+			escapeTableCell(string(item.Severity)),
+			escapeTableCell(string(item.Confidence)),
+			escapeTableCell(string(item.EvidenceBasis)),
+			escapeTableCell(itemHeadline(item)),
+			escapeTableCell(item.Location),
+		)
+	}
 }
 
 // dynamicCodeFence returns a backtick fence strictly longer than any contiguous
@@ -78,7 +132,7 @@ func RenderMarkdown(res review.Result) string {
 			b.WriteString("- **Matched Signals:** none\n")
 		}
 	}
-	fmt.Fprintf(&b, "- **Duration:** %dms\n", norm.Duration.Milliseconds())
+	fmt.Fprintf(&b, "- **Duration:** %s\n", formatDuration(norm.Duration))
 	if len(norm.Flagged) > 0 {
 		fmt.Fprintf(&b, "- **Summary:** %d Findings (Actionable), %d Concerns (Investigate), %d Observations (Informational), %d Dismissed, %d Flagged\n",
 			len(norm.Findings), len(norm.Concerns), len(norm.Observations), len(norm.Dismissed), len(norm.Flagged))
@@ -94,17 +148,26 @@ func RenderMarkdown(res review.Result) string {
 		}
 	}
 
+	if len(norm.Findings)+len(norm.Concerns)+len(norm.Observations) > 0 {
+		b.WriteString("\n## Triage Summary\n\n")
+		b.WriteString("| ID | Tier | Severity | Confidence | Basis | Title | Location |\n")
+		b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
+		writeTriageRows(&b, "Finding", norm.Findings)
+		writeTriageRows(&b, "Concern", norm.Concerns)
+		writeTriageRows(&b, "Observation", norm.Observations)
+	}
+
 	// 2. Findings (Actionable)
 	b.WriteString("\n## Findings (Actionable)\n\n")
-	writeTierItems(&b, norm.Findings, false)
+	writeTierItems(&b, norm.Findings, false, norm.SourceCharterByID)
 
 	// 3. Concerns (Investigate)
 	b.WriteString("\n## Concerns (Investigate)\n\n")
-	writeTierItems(&b, norm.Concerns, false)
+	writeTierItems(&b, norm.Concerns, false, norm.SourceCharterByID)
 
 	// 4. Observations (Informational)
 	b.WriteString("\n## Observations (Informational)\n\n")
-	writeTierItems(&b, norm.Observations, true)
+	writeTierItems(&b, norm.Observations, true, norm.SourceCharterByID)
 
 	// 5. Coverage & Blind-Spot Audit
 	b.WriteString("\n## Coverage & Blind-Spot Audit\n\n")
@@ -173,7 +236,7 @@ func RenderMarkdown(res review.Result) string {
 		b.WriteString("| --- | --- |\n")
 		for _, d := range norm.Dismissed {
 			fmt.Fprintf(&b, "| %s | %s |\n",
-				escapeTableCell(strings.Join(d.SourceFindingIDs, ", ")),
+				escapeTableCell(formatSourceIDs(d.SourceFindingIDs, norm.SourceCharterByID)),
 				escapeTableCell(d.Reason),
 			)
 		}
@@ -182,7 +245,7 @@ func RenderMarkdown(res review.Result) string {
 	return b.String()
 }
 
-func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmptyFailureScenario bool) {
+func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmptyFailureScenario bool, sourceCharters map[string]string) {
 	if len(items) == 0 {
 		b.WriteString("_None._\n")
 		return
@@ -191,13 +254,16 @@ func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmpt
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(b, "### %s: %s\n", item.ID, item.Finding)
+		fmt.Fprintf(b, "### %s: %s\n", item.ID, itemHeadline(item))
 		if item.EvidenceBasis != "" {
 			fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Evidence Basis:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.EvidenceBasis, item.Category)
 		} else {
 			fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.Category)
 		}
 		fmt.Fprintf(b, "- **Location:** `%s`\n", item.Location)
+		if strings.TrimSpace(item.Title) != "" {
+			fmt.Fprintf(b, "- **Finding:** %s\n", item.Finding)
+		}
 		fmt.Fprintf(b, "- **Evidence:** %s\n", item.Evidence)
 		if !omitEmptyFailureScenario || strings.TrimSpace(item.FailureScenario) != "" {
 			fmt.Fprintf(b, "- **Failure Scenario:** %s\n", item.FailureScenario)
@@ -207,7 +273,7 @@ func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmpt
 		if strings.TrimSpace(item.VerificationHint) != "" {
 			fmt.Fprintf(b, "- **Verification Hint:** %s\n", item.VerificationHint)
 		}
-		fmt.Fprintf(b, "- **Source Findings:** `%s`\n", strings.Join(item.SourceFindingIDs, ", "))
+		fmt.Fprintf(b, "- **Source Findings:** `%s`\n", formatSourceIDs(item.SourceFindingIDs, sourceCharters))
 		fmt.Fprintf(b, "- **Adjudication Rationale:** %s\n", item.AdjudicationRationale)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/pruuk/council_of_skeptics/internal/charter"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
@@ -184,6 +185,94 @@ func TestClassifyInputs_SymlinkMDToGo(t *testing.T) {
 	}
 	if got.TargetKind != charter.TargetCode || got.RecommendedMode != evidence.ModeCAR {
 		t.Fatalf("symlink .md->.go classified as (%q, %q), want (code, car)", got.TargetKind, got.RecommendedMode)
+	}
+}
+
+func TestClassifyInputsWithRepo(t *testing.T) {
+	tmp := t.TempDir()
+	specFile := filepath.Join(tmp, "plan.md")
+	codeFile := filepath.Join(tmp, "main.go")
+	if err := os.WriteFile(specFile, []byte("# Plan\n"), 0o600); err != nil {
+		t.Fatalf("write spec: %v", err)
+	}
+	if err := os.WriteFile(codeFile, []byte("package main\n"), 0o600); err != nil {
+		t.Fatalf("write code: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		targets  []string
+		diffSpec string
+		repoRoot string
+		wantKind charter.TargetKind
+		wantMode evidence.Mode
+		wantErr  error
+	}{
+		{
+			name:     "spec with empty repo -> TargetSpec + ModeBAR",
+			targets:  []string{specFile},
+			diffSpec: "",
+			repoRoot: "",
+			wantKind: charter.TargetSpec,
+			wantMode: evidence.ModeBAR,
+		},
+		{
+			name:     "spec with explicit repo -> TargetSpec + ModeCAR (Plan CAR)",
+			targets:  []string{specFile},
+			diffSpec: "",
+			repoRoot: "/repo",
+			wantKind: charter.TargetSpec,
+			wantMode: evidence.ModeCAR,
+		},
+		{
+			name:     "spec with whitespace-only repo -> ErrValidation",
+			targets:  []string{specFile},
+			diffSpec: "",
+			repoRoot: "   ",
+			wantErr:  secerr.ErrValidation,
+		},
+		{
+			name:     "code with empty repo -> TargetCode + ModeCAR",
+			targets:  []string{codeFile},
+			diffSpec: "",
+			repoRoot: "",
+			wantKind: charter.TargetCode,
+			wantMode: evidence.ModeCAR,
+		},
+		{
+			name:     "spec with working diff and empty repo -> TargetCode + ModeCAR",
+			targets:  []string{specFile},
+			diffSpec: "working",
+			repoRoot: "",
+			wantKind: charter.TargetCode,
+			wantMode: evidence.ModeCAR,
+		},
+		{
+			name:     "code with whitespace-only repo -> ErrValidation",
+			targets:  []string{codeFile},
+			diffSpec: "",
+			repoRoot: " \t ",
+			wantErr:  secerr.ErrValidation,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ClassifyInputsWithRepo(tc.targets, tc.diffSpec, tc.repoRoot)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ClassifyInputsWithRepo() err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ClassifyInputsWithRepo() unexpected err: %v", err)
+			}
+			if got.TargetKind != tc.wantKind || got.RecommendedMode != tc.wantMode {
+				t.Fatalf("ClassifyInputsWithRepo() = (%q, %q), want (%q, %q)",
+					got.TargetKind, got.RecommendedMode, tc.wantKind, tc.wantMode)
+			}
+		})
 	}
 }
 
@@ -809,11 +898,11 @@ func TestEstimate_Tier1BeatsSignalStuffedRepoCharterAndDeduplicatesRuleset(t *te
 		t.Fatalf("Estimate(): %v", err)
 	}
 
-	// Tier 1 (security-abuse, ruleset-compliance) must be first, ahead of Tier 2 and repo-stuffed.
+	// Tier 1 (ruleset-compliance from HasRules, then security-abuse from .skeptics/) must be first, ahead of Tier 2 and repo-stuffed.
 	if len(res.Selected) != 6 {
 		t.Fatalf("len(Selected) = %d, want 6 (got %v)", len(res.Selected), selectedIDs(res))
 	}
-	if res.Selected[0].CharterID != "security-abuse" || res.Selected[1].CharterID != "ruleset-compliance" {
+	if res.Selected[0].CharterID != "ruleset-compliance" || res.Selected[1].CharterID != "security-abuse" {
 		t.Fatalf("Tier 1 must lead panel even against 20-signal repo charter; got %v", selectedIDs(res))
 	}
 
@@ -840,7 +929,7 @@ func TestEstimate_Tier1BeatsSignalStuffedRepoCharterAndDeduplicatesRuleset(t *te
 	if err != nil {
 		t.Fatalf("Estimate(cap=2): %v", err)
 	}
-	wantCap2 := []string{"security-abuse", "ruleset-compliance"}
+	wantCap2 := []string{"ruleset-compliance", "security-abuse"}
 	if !reflect.DeepEqual(selectedIDs(resCap2), wantCap2) {
 		t.Fatalf("cap=2 selected = %v, want %v", selectedIDs(resCap2), wantCap2)
 	}
@@ -1208,12 +1297,21 @@ func TestEstimate_CoreBaselineParityWithSelectForTarget(t *testing.T) {
 					t.Fatalf("SelectForTarget(%s, %s): %v", c.mode, c.targetKind, err)
 				}
 				var wantIDs []string
+				if v.hasRules {
+					// Tier 1 promotes ruleset-compliance to slot #1 whenever --rules are staged.
+					wantIDs = append(wantIDs, "ruleset-compliance")
+				}
 				for _, ch := range compatible {
 					if ch.Group != charter.GroupCore {
 						continue
 					}
-					if ch.ID == "ruleset-compliance" && !v.hasRules && !(c.targetKind == charter.TargetSpec && (v.wantTier == ScopeStandard || v.wantTier == ScopeLarge)) {
-						continue
+					if ch.ID == "ruleset-compliance" {
+						if v.hasRules {
+							continue
+						}
+						if !(c.targetKind == charter.TargetSpec && (v.wantTier == ScopeStandard || v.wantTier == ScopeLarge)) {
+							continue
+						}
 					}
 					wantIDs = append(wantIDs, ch.ID)
 				}
@@ -1251,8 +1349,8 @@ func TestEstimate_MaxReviewersBoundariesWithSpecSignals(t *testing.T) {
 			t.Fatalf("Estimate(): %v", err)
 		}
 		want := []string{
-			"intent-requirements",
 			"ruleset-compliance",
+			"intent-requirements",
 			"architecture-anti-sprawl",
 			"hostile-generalist",
 			"test-integrity",
@@ -1320,8 +1418,8 @@ func TestEstimate_MaxReviewersBoundariesWithSpecSignals(t *testing.T) {
 			t.Fatalf("Estimate(): %v", err)
 		}
 		want := []string{
-			"intent-requirements",
 			"ruleset-compliance",
+			"intent-requirements",
 			"architecture-anti-sprawl",
 			"hostile-generalist",
 			"test-integrity",
@@ -1331,4 +1429,644 @@ func TestEstimate_MaxReviewersBoundariesWithSpecSignals(t *testing.T) {
 			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
 		}
 	})
+}
+
+func TestEstimate_TargetSpecDistinctSignalThreshold(t *testing.T) {
+	builtins := loadBuiltinsOrFatal(t)
+
+	// 1. Single content signal ("token") repeated on 4 lines across 2 target files:
+	//    on TargetSpec, security-abuse must be skipped with below-spec-threshold reason,
+	//    and BOTH Skipped[i].SignalContexts and top-level Result.SignalContexts must
+	//    contain exactly 1 entry for "token" with Kind == "content" and "<rel>:<line>: ...".
+	wsRepeated := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+		role    string
+		content []byte
+	}{
+		"targets/01-a.md": {
+			role:    evidence.RoleTarget,
+			content: []byte("# Spec A\nMention token once.\nMention token twice.\n"),
+		},
+		"targets/02-b.md": {
+			role:    evidence.RoleTarget,
+			content: []byte("# Spec B\nMention token thrice.\nMention token four times.\n"),
+		},
+	})
+
+	resRepeated, err := Estimate(Request{
+		Workspace:    wsRepeated,
+		Mode:         evidence.ModeBAR,
+		TargetKind:   charter.TargetSpec,
+		Catalog:      builtins,
+		MaxReviewers: 6,
+	})
+	if err != nil {
+		t.Fatalf("Estimate(repeated 1 signal on spec): %v", err)
+	}
+	if _, ok := findSelection(resRepeated.Selected, "security-abuse"); ok {
+		t.Fatalf("security-abuse should NOT activate on TargetSpec with 1 repeated content signal; selected=%v", selectedIDs(resRepeated))
+	}
+	secSkip, ok := findSelection(resRepeated.Skipped, "security-abuse")
+	if !ok {
+		t.Fatalf("expected security-abuse in Skipped; skipped=%+v", resRepeated.Skipped)
+	}
+	const wantThresholdReason = "below spec signal threshold (1 content match; need >= 2 or path match)"
+	if secSkip.Reason != wantThresholdReason {
+		t.Fatalf("security-abuse skipped reason = %q, want %q", secSkip.Reason, wantThresholdReason)
+	}
+	if !reflect.DeepEqual(secSkip.MatchedSignals, []string{"token"}) {
+		t.Fatalf("security-abuse skipped MatchedSignals = %v, want [token]", secSkip.MatchedSignals)
+	}
+	if len(secSkip.SignalContexts) != 1 {
+		t.Fatalf("security-abuse skipped SignalContexts = %+v, want 1 entry", secSkip.SignalContexts)
+	}
+	sc := secSkip.SignalContexts[0]
+	if sc.Signal != "token" || sc.Kind != "content" || !strings.HasPrefix(sc.Context, "targets/01-a.md:2: ") {
+		t.Fatalf("unexpected skipped SignalContext = %+v", sc)
+	}
+	if len(resRepeated.SignalContexts) != 1 || resRepeated.SignalContexts[0] != sc {
+		t.Fatalf("Result.SignalContexts = %+v, want [%+v]", resRepeated.SignalContexts, sc)
+	}
+
+	// 2. Two distinct content signals ("oauth", "jwt") on TargetSpec -> selected.
+	wsTwoDistinct := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+		role    string
+		content []byte
+	}{
+		"targets/01-spec.md": {
+			role:    evidence.RoleTarget,
+			content: []byte("# Spec\nUses oauth and jwt.\n"),
+		},
+	})
+	resTwo, err := Estimate(Request{
+		Workspace:    wsTwoDistinct,
+		Mode:         evidence.ModeBAR,
+		TargetKind:   charter.TargetSpec,
+		Catalog:      builtins,
+		MaxReviewers: 6,
+	})
+	if err != nil {
+		t.Fatalf("Estimate(2 distinct signals on spec): %v", err)
+	}
+	if _, ok := findSelection(resTwo.Selected, "security-abuse"); !ok {
+		t.Fatalf("expected security-abuse selected on TargetSpec with 2 distinct signals; selected=%v", selectedIDs(resTwo))
+	}
+
+	// 3. One path signal ("auth/") on TargetSpec -> selected.
+	wsOnePath := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+		role    string
+		content []byte
+	}{
+		"targets/01-spec.md": {
+			role:    evidence.RoleTarget,
+			content: []byte("# Plain Spec\nNo keywords in prose.\n"),
+		},
+	})
+	resPath, err := Estimate(Request{
+		Workspace:       wsOnePath,
+		OriginalTargets: []string{"docs/auth/design.md"},
+		Mode:            evidence.ModeBAR,
+		TargetKind:      charter.TargetSpec,
+		Catalog:         builtins,
+		MaxReviewers:    6,
+	})
+	if err != nil {
+		t.Fatalf("Estimate(1 path signal on spec): %v", err)
+	}
+	secPath, ok := findSelection(resPath.Selected, "security-abuse")
+	if !ok {
+		t.Fatalf("expected security-abuse selected on TargetSpec with 1 path signal; selected=%v", selectedIDs(resPath))
+	}
+	if len(secPath.SignalContexts) != 1 || secPath.SignalContexts[0].Kind != "path" || secPath.SignalContexts[0].Context != "path:auth/design.md" {
+		t.Fatalf("unexpected path SignalContexts = %+v", secPath.SignalContexts)
+	}
+	if _, ok := findSelection(resPath.Selected, "product-ux-design"); ok {
+		t.Fatalf("product-ux-design must NOT be selected from leading docs/ prefix; selected=%v", selectedIDs(resPath))
+	}
+
+	// 4. TargetCode with 1 content signal ("token") -> still selected (unchanged!).
+	wsCodeOne := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+		role    string
+		content []byte
+	}{
+		"targets/01-app.go": {
+			role:    evidence.RoleTarget,
+			content: []byte("package app\nvar token = \"abc\"\n"),
+		},
+	})
+	resCode, err := Estimate(Request{
+		Workspace:    wsCodeOne,
+		Mode:         evidence.ModeCAR,
+		TargetKind:   charter.TargetCode,
+		Catalog:      builtins,
+		MaxReviewers: 6,
+	})
+	if err != nil {
+		t.Fatalf("Estimate(1 content signal on code): %v", err)
+	}
+	if _, ok := findSelection(resCode.Selected, "security-abuse"); !ok {
+		t.Fatalf("expected security-abuse selected on TargetCode with 1 content signal; selected=%v", selectedIDs(resCode))
+	}
+}
+
+func TestEstimate_TargetSpecWeightedScoringBoundaries(t *testing.T) {
+	makeCharter := func(id string, group charter.Group, sigs ...string) charter.Charter {
+		return charter.Charter{
+			ID:                id,
+			Name:              id,
+			Group:             group,
+			Targets:           charter.TargetBoth,
+			Source:            charter.SourceBuiltin,
+			Mission:           "m",
+			KeyQuestion:       "q",
+			Exclusions:        []string{"e"},
+			Checklist:         []string{"c"},
+			ActivationSignals: sigs,
+		}
+	}
+
+	core := makeCharter("core-one", charter.GroupCore)
+
+	// (a) 1 path vs 1 content (catalog favors content) -> path wins (2 > 1).
+	t.Run("1 path beats 1 content when catalog favors content", func(t *testing.T) {
+		catalog := []charter.Charter{
+			core,
+			makeCharter("spec-content", charter.GroupSpecialist, "alpha", "beta"),
+			makeCharter("spec-path", charter.GroupSpecialist, "auth/"),
+		}
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {role: evidence.RoleTarget, content: []byte("only alpha here\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:       ws,
+			OriginalTargets: []string{"docs/auth/plan.md"},
+			Mode:            evidence.ModeBAR,
+			TargetKind:      charter.TargetSpec,
+			Catalog:         catalog,
+			MaxReviewers:    2,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{"core-one", "spec-path"}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+	})
+
+	// (b) 1 path vs 2 content (catalog favors content, both built-in) -> tie (2 == 2) -> catalog order (content wins; catches *3!).
+	t.Run("1 path ties 2 content and catalog order wins (catches *3)", func(t *testing.T) {
+		catalog := []charter.Charter{
+			core,
+			makeCharter("spec-content", charter.GroupSpecialist, "alpha", "beta"),
+			makeCharter("spec-path", charter.GroupSpecialist, "auth/"),
+		}
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {role: evidence.RoleTarget, content: []byte("alpha and beta\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:       ws,
+			OriginalTargets: []string{"docs/auth/plan.md"},
+			Mode:            evidence.ModeBAR,
+			TargetKind:      charter.TargetSpec,
+			Catalog:         catalog,
+			MaxReviewers:    2,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{"core-one", "spec-content"}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v (1 path == 2 content tie must resolve by catalog order)", selectedIDs(res), want)
+		}
+	})
+
+	// (c) 1 path vs 3 content (catalog favors path) -> content wins (3 > 2).
+	t.Run("3 content beats 1 path even when catalog favors path", func(t *testing.T) {
+		catalog := []charter.Charter{
+			core,
+			makeCharter("spec-path", charter.GroupSpecialist, "auth/"),
+			makeCharter("spec-content", charter.GroupSpecialist, "alpha", "beta", "gamma"),
+		}
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {role: evidence.RoleTarget, content: []byte("alpha beta gamma\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:       ws,
+			OriginalTargets: []string{"docs/auth/plan.md"},
+			Mode:            evidence.ModeBAR,
+			TargetKind:      charter.TargetSpec,
+			Catalog:         catalog,
+			MaxReviewers:    2,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{"core-one", "spec-content"}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+	})
+
+	// (d) TargetCode unchanged ranking: 1 path vs 1 content (catalog favors content) -> content wins (1 == 1).
+	t.Run("TargetCode preserves unweighted len(matched) ranking", func(t *testing.T) {
+		catalog := []charter.Charter{
+			core,
+			makeCharter("spec-content", charter.GroupSpecialist, "alpha"),
+			makeCharter("spec-path", charter.GroupSpecialist, "auth/"),
+		}
+		ws := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-app.go": {role: evidence.RoleTarget, content: []byte("package app\n// alpha\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:       ws,
+			OriginalTargets: []string{"internal/auth/app.go"},
+			Mode:            evidence.ModeCAR,
+			TargetKind:      charter.TargetCode,
+			Catalog:         catalog,
+			MaxReviewers:    2,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{"core-one", "spec-content"}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("TargetCode selected = %v, want %v (path must not be 2x weighted on TargetCode)", selectedIDs(res), want)
+		}
+	})
+}
+
+func TestMatchSignal_FormatAndSanitization(t *testing.T) {
+	origPaths := []string{"deploy/Dockerfile", "internal/auth/login.go"}
+	lowerPaths := []string{"deploy/dockerfile", "internal/auth/login.go"}
+	pathSegments := map[string]string{
+		"deploy":     "deploy/Dockerfile",
+		"dockerfile": "deploy/Dockerfile",
+		"internal":   "internal/auth/login.go",
+		"auth":       "internal/auth/login.go",
+		"login.go":   "internal/auth/login.go",
+	}
+
+	t.Run("slash path match formats as path:<relPath>", func(t *testing.T) {
+		got, ok := matchSignal("auth/", lowerPaths, origPaths, pathSegments, nil)
+		if !ok {
+			t.Fatal("expected match for auth/")
+		}
+		if got.Signal != "auth/" || got.Kind != "path" || got.Context != "path:internal/auth/login.go" {
+			t.Fatalf("got %+v", got)
+		}
+	})
+
+	t.Run("segment path match formats as path:<relPath>", func(t *testing.T) {
+		got, ok := matchSignal("Dockerfile", lowerPaths, origPaths, pathSegments, nil)
+		if !ok {
+			t.Fatal("expected match for Dockerfile")
+		}
+		if got.Signal != "Dockerfile" || got.Kind != "path" || got.Context != "path:deploy/Dockerfile" {
+			t.Fatalf("got %+v", got)
+		}
+	})
+
+	t.Run("content match formats as <relPath>:<line>: <snippet>", func(t *testing.T) {
+		files := []scannedFile{
+			{relPath: "targets/01-spec.md", content: "# Title\n\n   Uses oauth flow here.  \n"},
+		}
+		got, ok := matchSignal("oauth", nil, nil, nil, files)
+		if !ok {
+			t.Fatal("expected match for oauth")
+		}
+		if got.Signal != "oauth" || got.Kind != "content" || got.Context != "targets/01-spec.md:3: Uses oauth flow here." {
+			t.Fatalf("got %+v", got)
+		}
+	})
+
+	t.Run("sanitizes CRLF, tabs, control chars, and >120 runes", func(t *testing.T) {
+		longLine := "prefix\twith\x00ctrl\x07and\x7fdel oauth " + strings.Repeat("a", 150) + "\r\nsecond line"
+		files := []scannedFile{
+			{relPath: "targets/01-spec.md", content: longLine},
+		}
+		got, ok := matchSignal("oauth", nil, nil, nil, files)
+		if !ok {
+			t.Fatal("expected match for oauth")
+		}
+		if strings.ContainsAny(got.Context, "\r\n\t\x00\x07\x7f") {
+			t.Fatalf("Context contains forbidden control/newline chars: %q", got.Context)
+		}
+		if !utf8.ValidString(got.Context) {
+			t.Fatalf("Context is not valid UTF-8: %q", got.Context)
+		}
+		if n := utf8.RuneCountInString(got.Context); n > 120 {
+			t.Fatalf("Context rune count = %d, want <= 120 (%q)", n, got.Context)
+		}
+	})
+
+	t.Run("multibyte UTF-8 rune at 120-rune cut boundary stays valid", func(t *testing.T) {
+		// Fill with multibyte runes ("漢" is 3 bytes, "🚀" is 4 bytes) past 120 runes.
+		line := "oauth " + strings.Repeat("漢🚀", 80)
+		files := []scannedFile{
+			{relPath: "targets/01-utf8.md", content: line},
+		}
+		got, ok := matchSignal("oauth", nil, nil, nil, files)
+		if !ok {
+			t.Fatal("expected match for oauth")
+		}
+		if !utf8.ValidString(got.Context) {
+			t.Fatalf("Context split multibyte UTF-8 rune: %q", got.Context)
+		}
+		if n := utf8.RuneCountInString(got.Context); n > 120 {
+			t.Fatalf("Context rune count = %d, want <= 120", n)
+		}
+	})
+
+	t.Run("signal beyond 64 KiB file prefix produces no match", func(t *testing.T) {
+		builtins := loadBuiltinsOrFatal(t)
+		var buf bytes.Buffer
+		buf.Write(bytes.Repeat([]byte("plain harmless text line\n"), 3000)) // > 64 KiB
+		buf.WriteString("oauth jwt token authentication\n")
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-big.md": {role: evidence.RoleTarget, content: buf.Bytes()},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetSpec,
+			Catalog:      builtins,
+			MaxReviewers: 6,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		if _, ok := findSelection(res.Selected, "security-abuse"); ok {
+			t.Fatalf("signal beyond 64 KiB prefix should not activate security-abuse; matched=%v", res.MatchedSignals)
+		}
+		if len(res.SignalContexts) != 0 {
+			t.Fatalf("expected 0 SignalContexts beyond 64 KiB prefix, got %+v", res.SignalContexts)
+		}
+	})
+}
+
+func TestEstimate_PlanCARRoleScoping(t *testing.T) {
+	builtins := loadBuiltinsOrFatal(t)
+
+	// ModeCAR + TargetSpec where RoleRepo contains specialist paths (internal/auth/oauth.go)
+	// and skeptics.yaml, and target prose mentions skeptics.yaml once.
+	// Neither must activate specialists nor fire Tier 1 .skeptics/ triggers.
+	ws := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+		role    string
+		content []byte
+	}{
+		"targets/01-plan.md": {
+			role:    evidence.RoleTarget,
+			content: []byte("# Plan\nWe will review skeptics.yaml formatting later.\n"),
+		},
+		"repo/internal/auth/oauth.go": {
+			role:    evidence.RoleRepo,
+			content: []byte("package auth\n// oauth jwt tls.Config sync.Mutex goroutine\n"),
+		},
+		"repo/skeptics.yaml": {
+			role:    evidence.RoleRepo,
+			content: []byte("default_mode: car\n"),
+		},
+		"context/01-ctx.md": {
+			role:    evidence.RoleContext,
+			content: []byte("oauth jwt tls.Config sync.Mutex goroutine\n"),
+		},
+	})
+
+	res, err := Estimate(Request{
+		Workspace:    ws,
+		Mode:         evidence.ModeCAR,
+		TargetKind:   charter.TargetSpec,
+		Catalog:      builtins,
+		MaxReviewers: 6,
+	})
+	if err != nil {
+		t.Fatalf("Estimate(Plan CAR): %v", err)
+	}
+	for _, sel := range res.Selected {
+		if sel.Group == charter.GroupSpecialist {
+			t.Fatalf("Plan CAR RoleRepo/prose leaked into specialist %q (matched=%v)", sel.CharterID, sel.MatchedSignals)
+		}
+		if strings.Contains(sel.Reason, "tier 1 security trigger") {
+			t.Fatalf("Plan CAR RoleRepo/prose fired Tier 1 .skeptics/ trigger on %q: %q", sel.CharterID, sel.Reason)
+		}
+	}
+	if _, ok := findSelection(res.Selected, "security-abuse"); ok {
+		t.Fatalf("security-abuse should not be selected in Plan CAR from RoleRepo or single prose mention")
+	}
+}
+
+func TestEstimate_Tier1RulesPromotion(t *testing.T) {
+	builtins := loadBuiltinsOrFatal(t)
+
+	t.Run("both --rules and .skeptics/ at max-reviewers 1 selects ruleset-compliance with merged reason and skips security-abuse", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-custom.yaml": {role: evidence.RoleTarget, content: []byte("id: custom\n")},
+			"rules/01-rules.md":      {role: evidence.RoleRules, content: []byte("Rule 1: obey.\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:       ws,
+			OriginalTargets: []string{".skeptics/charters/custom.yaml"},
+			Mode:            evidence.ModeCAR,
+			TargetKind:      charter.TargetCode,
+			Catalog:         builtins,
+			MaxReviewers:    1,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		if want := []string{"ruleset-compliance"}; !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+		rc := res.Selected[0]
+		if !strings.Contains(rc.Reason, "tier 1 ruleset trigger (--rules provided)") || !strings.Contains(rc.Reason, ".skeptics/") {
+			t.Fatalf("ruleset-compliance reason = %q, want both ruleset trigger and .skeptics/ trigger preserved", rc.Reason)
+		}
+		secSkip, ok := findSelection(res.Skipped, "security-abuse")
+		if !ok {
+			t.Fatalf("expected displaced security-abuse in Skipped; skipped=%+v", res.Skipped)
+		}
+		if secSkip.Reason != "capped by --max-reviewers" {
+			t.Fatalf("security-abuse skipped reason = %q, want %q", secSkip.Reason, "capped by --max-reviewers")
+		}
+	})
+
+	t.Run("HasRules=false with .skeptics/ at max-reviewers 1 selects security-abuse", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-custom.yaml": {role: evidence.RoleTarget, content: []byte("id: custom\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:       ws,
+			OriginalTargets: []string{".skeptics/charters/custom.yaml"},
+			Mode:            evidence.ModeCAR,
+			TargetKind:      charter.TargetCode,
+			Catalog:         builtins,
+			MaxReviewers:    1,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		if want := []string{"security-abuse"}; !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+	})
+
+	t.Run("isolated --rules only (no .skeptics/) at max-reviewers 1 selects ruleset-compliance with exact reason", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {role: evidence.RoleTarget, content: []byte("# Plain Spec\nSimple goal.\n")},
+			"rules/01-rules.md":  {role: evidence.RoleRules, content: []byte("Rule 1: obey.\n")},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetSpec,
+			Catalog:      builtins,
+			MaxReviewers: 1,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		if want := []string{"ruleset-compliance"}; !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("selected = %v, want %v", selectedIDs(res), want)
+		}
+		const wantExact = "tier 1 ruleset trigger (--rules provided)"
+		if res.Selected[0].Reason != wantExact {
+			t.Fatalf("ruleset-compliance reason = %q, want exact %q", res.Selected[0].Reason, wantExact)
+		}
+	})
+}
+
+func TestEstimate_SignalContextsDedupAndSortedDeterminism(t *testing.T) {
+	makeCharter := func(id string, group charter.Group, sigs ...string) charter.Charter {
+		return charter.Charter{
+			ID:                id,
+			Name:              id,
+			Group:             group,
+			Targets:           charter.TargetBoth,
+			Source:            charter.SourceBuiltin,
+			Mission:           "m",
+			KeyQuestion:       "q",
+			Exclusions:        []string{"e"},
+			Checklist:         []string{"c"},
+			ActivationSignals: sigs,
+		}
+	}
+
+	catalog := []charter.Charter{
+		makeCharter("core-one", charter.GroupCore),
+		makeCharter("spec-a", charter.GroupSpecialist, "zeta", "mid"),
+		makeCharter("spec-b", charter.GroupSpecialist, "zeta", "beta"),
+		makeCharter("spec-c", charter.GroupSpecialist, "alpha"),
+	}
+
+	ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+		role    string
+		content []byte
+	}{
+		"targets/01-spec.md": {
+			role:    evidence.RoleTarget,
+			content: []byte("# Spec\nUses zeta and mid.\nAlso beta.\nAnd alpha.\n"),
+		},
+	})
+
+	req := Request{
+		Workspace:    ws,
+		Mode:         evidence.ModeBAR,
+		TargetKind:   charter.TargetSpec,
+		Catalog:      catalog,
+		MaxReviewers: 6,
+	}
+	res1, err := Estimate(req)
+	if err != nil {
+		t.Fatalf("Estimate(1): %v", err)
+	}
+	res2, err := Estimate(req)
+	if err != nil {
+		t.Fatalf("Estimate(2): %v", err)
+	}
+
+	want := []SignalMatch{
+		{Signal: "alpha", Kind: "content", Context: "targets/01-spec.md:4: And alpha."},
+		{Signal: "beta", Kind: "content", Context: "targets/01-spec.md:3: Also beta."},
+		{Signal: "mid", Kind: "content", Context: "targets/01-spec.md:2: Uses zeta and mid."},
+		{Signal: "zeta", Kind: "content", Context: "targets/01-spec.md:2: Uses zeta and mid."},
+	}
+	if !reflect.DeepEqual(res1.SignalContexts, want) {
+		t.Fatalf("Result.SignalContexts =\n%+v\nwant:\n%+v", res1.SignalContexts, want)
+	}
+	if !reflect.DeepEqual(res1, res2) {
+		t.Fatalf("Estimate results differed across identical runs")
+	}
+}
+
+func TestEstimate_TargetSpecSanitizesDocsAndAbsoluteHostPaths(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins(): %v", err)
+	}
+
+	ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+		role    string
+		content []byte
+	}{
+		"targets/01-my-plan.md": {
+			role:    evidence.RoleTarget,
+			content: []byte("# Refactor Plan\nSplit helper into two modules.\n"),
+		},
+	})
+
+	// Neither docs/plans/my-plan.md (docs/ signal on product-ux-design) nor an
+	// absolute host path with ancestor security/ directory should trigger specialists
+	// or leak absolute paths into SignalContexts.
+	res, err := Estimate(Request{
+		Workspace:       ws,
+		OriginalTargets: []string{"docs/plans/my-plan.md", "/home/alice/security/my-plan.md"},
+		Mode:            evidence.ModeBAR,
+		TargetKind:      charter.TargetSpec,
+		Catalog:         builtins,
+		MaxReviewers:    10,
+	})
+	if err != nil {
+		t.Fatalf("Estimate(): %v", err)
+	}
+	if _, ok := findSelection(res.Selected, "product-ux-design"); ok {
+		t.Fatalf("product-ux-design must NOT be selected solely from leading docs/ prefix; selected=%v", selectedIDs(res))
+	}
+	if _, ok := findSelection(res.Selected, "security-abuse"); ok {
+		t.Fatalf("security-abuse must NOT be selected from absolute host ancestor directory; selected=%v", selectedIDs(res))
+	}
+	for _, sc := range res.SignalContexts {
+		if strings.Contains(sc.Context, "/home/alice") {
+			t.Fatalf("absolute host path leaked into SignalContexts: %+v", sc)
+		}
+	}
+
+	// A-004: Unicode C1, U+2028/U+2029, and bidi controls are stripped/collapsed in sanitizeContextSnippet.
+	got := sanitizeContextSnippet("a\u0085b\u009bc\u2028d\u202ee")
+	if got != "a b c d e" {
+		t.Fatalf("sanitizeContextSnippet(C1/bidi) = %q, want %q", got, "a b c d e")
+	}
 }

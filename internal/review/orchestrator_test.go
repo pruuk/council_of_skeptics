@@ -122,6 +122,7 @@ func makeValidFinding(title, loc string, sev Severity, conf Confidence, cat stri
 
 func makeAdjudicatedItem(title, loc string, sev Severity, conf Confidence, sources []string) AdjudicatedItem {
 	return AdjudicatedItem{
+		Title:                 title,
 		Finding:               title,
 		Location:              loc,
 		Severity:              sev,
@@ -351,6 +352,7 @@ func TestRun_FullPipeline_BARAndCAR_DeterministicNormalization(t *testing.T) {
 						Concerns: []AdjudicatedItem{},
 						Observations: []AdjudicatedItem{
 							{
+								Title:                 "Low severity spec ambiguity",
 								Finding:               "Low severity spec ambiguity",
 								Location:              "spec.md:10",
 								Severity:              SeverityLow,
@@ -2605,6 +2607,7 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 					return mustJSONString(t, Stage4Output{
 						Findings: []AdjudicatedItem{
 							{
+								Title:                 "Consolidated spec gap",
 								Finding:               "Consolidated spec gap",
 								Location:              "spec.md:1",
 								Severity:              SeverityHigh,
@@ -2743,6 +2746,7 @@ func TestRun_OnProgressOrderAndSkipAndNilSafe(t *testing.T) {
 					return mustJSONString(t, Stage4Output{
 						Findings: []AdjudicatedItem{
 							{
+								Title:                 "Single charter finding",
 								Finding:               "Single charter finding",
 								Location:              "spec.md:1",
 								Severity:              SeverityMedium,
@@ -2859,6 +2863,7 @@ func TestRun_SingleStage2TimeoutDegradesAndEnforcesCoverageGap(t *testing.T) {
 				return mustJSONString(t, Stage4Output{
 					Findings: []AdjudicatedItem{
 						{
+							Title:                 "Consolidated defect from surviving reviewers",
 							Finding:               "Consolidated defect from surviving reviewers",
 							Location:              "spec.md:1",
 							Severity:              SeverityHigh,
@@ -3141,6 +3146,7 @@ func TestRun_Stage3SingleAndAllTimeoutsCompleteStage4(t *testing.T) {
 					return mustJSONString(t, Stage4Output{
 						Findings: []AdjudicatedItem{
 							{
+								Title:                 "Consolidated Stage 2 findings",
 								Finding:               "Consolidated Stage 2 findings",
 								Location:              "spec.md:1",
 								Severity:              SeverityHigh,
@@ -3347,6 +3353,7 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 					for idx := 1; idx <= 5; idx++ {
 						fid := fmt.Sprintf("F-%03d", idx)
 						items = append(items, AdjudicatedItem{
+							Title:                 "Retained finding " + fid,
 							Finding:               "Retained finding " + fid,
 							Location:              fmt.Sprintf("spec.md:%d", idx),
 							Severity:              SeverityHigh,
@@ -3441,6 +3448,7 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 				for idx := 1; idx <= 6; idx++ {
 					fid := fmt.Sprintf("F-%03d", idx)
 					items = append(items, AdjudicatedItem{
+						Title:                 "Recovered finding " + fid,
 						Finding:               "Recovered finding " + fid,
 						Location:              fmt.Sprintf("spec.md:%d", idx),
 						Severity:              SeverityHigh,
@@ -3510,6 +3518,7 @@ func TestABDegradedPanelWorkRetention(t *testing.T) {
 				for idx := 1; idx <= 5; idx++ {
 					fid := fmt.Sprintf("F-%03d", idx)
 					items = append(items, AdjudicatedItem{
+						Title:                 "Retained finding " + fid,
 						Finding:               "Retained finding " + fid,
 						Location:              fmt.Sprintf("spec.md:%d", idx),
 						Severity:              SeverityHigh,
@@ -3599,6 +3608,7 @@ func TestRun_Stage2PartialUnrepairableWithoutTimeoutStillCompletes(t *testing.T)
 				return mustJSONString(t, Stage4Output{
 					Findings: []AdjudicatedItem{
 						{
+							Title:                 "Valid surviving finding",
 							Finding:               "Valid surviving finding",
 							Location:              "spec.md:10",
 							Severity:              SeverityHigh,
@@ -4567,4 +4577,85 @@ func TestRun_Stage3ShortCircuitRegression(t *testing.T) {
 			t.Fatalf("expected 1 finding, got %d", len(res.Findings))
 		}
 	})
+}
+
+func TestRun_PopulatesSourceCharterByIDAndNormalizeDeepClones(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+	charters := testCharters(t, "intent-requirements", "hostile-generalist")
+	charterIDs := []string{"intent-requirements", "hostile-generalist"}
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		SupportsReadOnlyTools: true,
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				f := makeValidFinding("Stage 2 defect from "+cid, "main.go:3", SeverityHigh, ConfidenceHigh, "correctness")
+				return mustJSONString(t, Stage2Output{Findings: []Finding{f}}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "hostile-generalist" {
+					nf := makeValidFinding("Emergent cross-finding race", "main.go:5", SeverityMedium, ConfidenceMedium, "concurrency")
+					return mustJSONString(t, Stage3Output{
+						Challenges:  []Challenge{},
+						NewFindings: []Finding{nf},
+					}), nil
+				}
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				i1 := makeAdjudicatedItem("Merged Stage 2 defects", "main.go:3", SeverityHigh, ConfidenceHigh, []string{"F-001", "F-002"})
+				i2 := makeAdjudicatedItem("Emergent cross-finding race", "main.go:5", SeverityMedium, ConfidenceMedium, []string{"S3-001"})
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{i1},
+					Concerns:      []AdjudicatedItem{i2},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit(charterIDs, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeCAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	// Both Stage 2 F-* and Stage 3 S3-* findings must have charter attribution.
+	wantCharters := map[string]string{
+		"F-001":  "hostile-generalist",
+		"F-002":  "intent-requirements",
+		"S3-001": "hostile-generalist",
+	}
+	if !reflect.DeepEqual(res.SourceCharterByID, wantCharters) {
+		t.Fatalf("SourceCharterByID = %v, want %v", res.SourceCharterByID, wantCharters)
+	}
+
+	// NormalizeResult must deep-clone SourceCharterByID.
+	cloned := NormalizeResult(res)
+	cloned.SourceCharterByID["F-001"] = "mutated-charter"
+	cloned.SourceCharterByID["NEW-999"] = "extra"
+	if res.SourceCharterByID["F-001"] != "hostile-generalist" {
+		t.Fatalf("mutating normalized SourceCharterByID mutated original: %v", res.SourceCharterByID)
+	}
+	if _, leaked := res.SourceCharterByID["NEW-999"]; leaked {
+		t.Fatalf("mutating normalized SourceCharterByID leaked key into original: %v", res.SourceCharterByID)
+	}
+
+	// Empty map normalizes to nil so omitempty omits "source_charters" in JSON.
+	emptyNorm := NormalizeResult(Result{SourceCharterByID: map[string]string{}})
+	if emptyNorm.SourceCharterByID != nil {
+		t.Fatalf("expected empty SourceCharterByID to normalize to nil, got %v", emptyNorm.SourceCharterByID)
+	}
 }

@@ -83,6 +83,7 @@ func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockCon
 
 				if n >= 1 {
 					findings = append(findings, review.AdjudicatedItem{
+						Title:                 "Missing input boundary check before state mutation",
 						Finding:               "Input boundary check is missing before state mutation",
 						Location:              "targets/01-input:1",
 						Severity:              review.SeverityHigh,
@@ -104,6 +105,7 @@ func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockCon
 					switch (i - 2) % 3 {
 					case 0:
 						concerns = append(concerns, review.AdjudicatedItem{
+							Title:                 fmt.Sprintf("Follow-up boundary verification needed (%s)", fid),
 							Finding:               fmt.Sprintf("Follow-up boundary verification needed (%s)", fid),
 							Location:              fmt.Sprintf("targets/01-input:%d", i),
 							Severity:              review.SeverityMedium,
@@ -120,6 +122,7 @@ func DefaultReviewMockConfig(selectedCharters func() []string) *provider.MockCon
 						})
 					case 1:
 						observations = append(observations, review.AdjudicatedItem{
+							Title:                 fmt.Sprintf("Clarify contract documentation for %s", fid),
 							Finding:               fmt.Sprintf("Clarify contract documentation for %s", fid),
 							Location:              fmt.Sprintf("targets/01-input:%d", i),
 							Severity:              review.SeverityLow,

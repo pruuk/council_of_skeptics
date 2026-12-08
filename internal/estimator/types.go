@@ -36,6 +36,14 @@ type ScopeMetrics struct {
 	ScanBytes   int64
 }
 
+// SignalMatch records a single matched activation signal along with whether it
+// matched a path or file content and a concise, single-line redacted snippet.
+type SignalMatch struct {
+	Signal  string `json:"signal"`
+	Kind    string `json:"kind"`    // "path" or "content"
+	Context string `json:"context"` // single-line, <= 120 runes
+}
+
 // Selection describes why a charter was selected or skipped by the Estimator.
 type Selection struct {
 	CharterID      string
@@ -43,6 +51,7 @@ type Selection struct {
 	Source         charter.Source
 	Reason         string
 	MatchedSignals []string
+	SignalContexts []SignalMatch
 }
 
 // Request provides the post-stage inputs to Estimate.
@@ -66,6 +75,7 @@ type Result struct {
 	Metrics         ScopeMetrics
 	MaxReviewers    int
 	MatchedSignals  []string
+	SignalContexts  []SignalMatch
 	Selected        []Selection
 	Skipped         []Selection
 }

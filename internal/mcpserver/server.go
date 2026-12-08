@@ -211,7 +211,7 @@ type probeInput struct {
 func (s *Server) registerTools() {
 	mcp.AddTool[reviewInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_review",
-		Description: "Run a synchronous multi-stage Skeptics' Council adversarial review (BAR for blind spec/plan review or CAR for context-aware code review) " +
+		Description: "Run a synchronous multi-stage Skeptics' Council adversarial review (BAR for blind spec/plan review, Plan CAR auto-selected when repo is provided with spec/plan targets under mode 'auto', or CAR for context-aware code review) " +
 			"and return a deduplicated 3-tier Markdown report (plus optional schema_version: 1 JSON report when include_json is true). " +
 			"For thorough multi-reviewer reviews that may exceed MCP host tool timeouts, prefer skeptics_start_review + skeptics_get_review instead. " +
 			"Emits monotonic progress notifications per stage when the client supplies a progressToken.",
@@ -220,7 +220,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool[reviewInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_start_review",
-		Description: "Start an asynchronous multi-stage Skeptics' Council adversarial review (BAR or CAR) in the background and return a job_id immediately (<1s). " +
+		Description: "Start an asynchronous multi-stage Skeptics' Council adversarial review (BAR, Plan CAR auto-selected when repo is provided with spec/plan targets under mode 'auto', or CAR) in the background and return a job_id immediately (<1s). " +
 			"Recommended for thorough multi-reviewer reviews to avoid MCP host tool-call timeouts; poll skeptics_get_review with the returned job_id.",
 		InputSchema: reviewInputSchema(),
 	}, s.handleStartReview)
@@ -241,8 +241,8 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool[estimateInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_estimate",
-		Description: "Preview resolved review mode (bar/car), access policy, target kind, scope tier, matched activation signals, " +
-			"loaded repo charters, selected reviewers, adjudicator, and skipped reviewers with zero LLM calls.",
+		Description: "Preview resolved review mode (bar/car — including Plan CAR auto-selection when repo is provided with spec/plan targets under mode 'auto'), access policy, target kind, scope tier, matched activation signals, " +
+			"signal match contexts, loaded repo charters, selected reviewers, adjudicator, and skipped reviewers with zero LLM calls.",
 		InputSchema: estimateInputSchema(),
 	}, s.handleEstimate)
 
@@ -616,6 +616,7 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 			effectiveMode, err := s.backend.ResolveEffectiveMode(service.ModeCheckRequest{
 				ConfigPath: s.cfg.ConfigPath,
 				Mode:       mode,
+				RepoRoot:   resolvedRepo,
 				Targets:    resolvedTargets,
 				DiffSpec:   diff,
 			})
@@ -656,7 +657,7 @@ func reviewInputSchema() map[string]any {
 			},
 			"repo": map[string]any{
 				"type":        "string",
-				"description": "Repository root path for CAR mode or diff resolution.",
+				"description": "Repository root path for CAR mode or diff resolution. Providing repo with spec/plan targets under mode 'auto' activates Plan CAR (omitting repo keeps blind BAR).",
 			},
 			"diff": map[string]any{
 				"type":        "string",
@@ -732,7 +733,7 @@ func estimateInputSchema() map[string]any {
 			},
 			"repo": map[string]any{
 				"type":        "string",
-				"description": "Repository root path for CAR mode or diff resolution.",
+				"description": "Repository root path for CAR mode or diff resolution. Providing repo with spec/plan targets under mode 'auto' activates Plan CAR (omitting repo keeps blind BAR).",
 			},
 			"diff": map[string]any{
 				"type":        "string",

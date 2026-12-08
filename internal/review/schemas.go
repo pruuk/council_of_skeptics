@@ -137,6 +137,7 @@ const rawStage4Schema = `{
         "type": "object",
         "additionalProperties": false,
         "required": [
+          "title",
           "finding",
           "location",
           "severity",
@@ -152,6 +153,7 @@ const rawStage4Schema = `{
           "adjudication_rationale"
         ],
         "properties": {
+          "title": {"type": "string", "minLength": 1},
           "finding": {"type": "string", "minLength": 1},
           "location": {"type": "string", "minLength": 1},
           "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
@@ -177,6 +179,7 @@ const rawStage4Schema = `{
         "type": "object",
         "additionalProperties": false,
         "required": [
+          "title",
           "finding",
           "location",
           "severity",
@@ -192,6 +195,7 @@ const rawStage4Schema = `{
           "adjudication_rationale"
         ],
         "properties": {
+          "title": {"type": "string", "minLength": 1},
           "finding": {"type": "string", "minLength": 1},
           "location": {"type": "string", "minLength": 1},
           "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
@@ -217,6 +221,7 @@ const rawStage4Schema = `{
         "type": "object",
         "additionalProperties": false,
         "required": [
+          "title",
           "finding",
           "location",
           "severity",
@@ -232,6 +237,7 @@ const rawStage4Schema = `{
           "adjudication_rationale"
         ],
         "properties": {
+          "title": {"type": "string", "minLength": 1},
           "finding": {"type": "string", "minLength": 1},
           "location": {"type": "string", "minLength": 1},
           "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},

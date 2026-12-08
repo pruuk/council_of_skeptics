@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pruuk/council_of_skeptics/internal/provider"
 )
 
 const (
+	// MaxTitleRunes is the single canonical rune limit for Stage 4 AdjudicatedItem.Title
+	// and fallback report headlines.
+	MaxTitleRunes             = 120
 	maxFieldBytes             = 8 << 10 // 8 KiB per text field
 	maxStage2Findings         = 50
 	maxStage3Challenges       = 100
@@ -59,6 +63,21 @@ func validateOptionalText(stage, field, val string) error {
 	}
 	if val != "" && isBlankOrPlaceholder(val) {
 		return semanticErr(stage, "%s must be empty or a concrete value, not a placeholder (%q)", field, val)
+	}
+	return nil
+}
+
+func validateTitle(stage, field, val string) error {
+	if err := validateRequiredText(stage, field, val); err != nil {
+		return err
+	}
+	if count := utf8.RuneCountInString(val); count > MaxTitleRunes {
+		return semanticErr(stage, "%s exceeds %d rune limit (%d runes)", field, MaxTitleRunes, count)
+	}
+	for _, r := range val {
+		if isDisallowedControlRune(r) {
+			return semanticErr(stage, "%s must be single-line without control characters", field)
+		}
 	}
 	return nil
 }
@@ -365,6 +384,9 @@ func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCha
 func validateAdjudicatedTier(tier string, items []AdjudicatedItem, allowEmptyFailureScenario bool, validFindingIDs map[string]struct{}, seenGlobal map[string]string) error {
 	for i, item := range items {
 		label := fmt.Sprintf("%s[%d]", tier, i)
+		if err := validateTitle("stage4", label+".title", item.Title); err != nil {
+			return err
+		}
 		f := Finding{
 			Finding:          item.Finding,
 			Location:         item.Location,

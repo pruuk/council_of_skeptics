@@ -933,3 +933,322 @@ func TestRenderEvidenceBasisVerificationHintAndCalibratedConsistency(t *testing.
 		t.Fatalf("CheckFailOn(norm, high) = %v, want ErrFindingsThreshold", err)
 	}
 }
+
+func TestFormatDurationBoundaries(t *testing.T) {
+	cases := []struct {
+		name string
+		d    time.Duration
+		want string
+	}{
+		{"negative clamped", -5 * time.Millisecond, "0ms"},
+		{"zero", 0, "0ms"},
+		{"320ms", 320 * time.Millisecond, "320ms"},
+		{"999ms", 999 * time.Millisecond, "999ms"},
+		{"999600us rounds to 1.0s", 999600 * time.Microsecond, "1.0s"},
+		{"1s", 1 * time.Second, "1.0s"},
+		{"48.2s", 48200 * time.Millisecond, "48.2s"},
+		{"59.95s promotes to 1m 00s", 59950 * time.Millisecond, "1m 00s"},
+		{"60s", 60 * time.Second, "1m 00s"},
+		{"299.6s promotes to 5m 00s", 299600 * time.Millisecond, "5m 00s"},
+		{"3599.9s promotes to 1h 00m 00s", 3599900 * time.Millisecond, "1h 00m 00s"},
+		{"3600s", 3600 * time.Second, "1h 00m 00s"},
+		{"1h 02m 05s", time.Hour + 2*time.Minute + 5*time.Second, "1h 02m 05s"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatDuration(tc.d); got != tc.want {
+				t.Fatalf("formatDuration(%v) = %q, want %q", tc.d, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderMarkdownTriageSummaryAndOmission(t *testing.T) {
+	// 0 items -> omit ## Triage Summary.
+	empty := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "mock",
+		Charters:      []string{"intent-requirements"},
+		Duration:      320 * time.Millisecond,
+	}
+	mdEmpty := RenderMarkdown(empty)
+	if strings.Contains(mdEmpty, "## Triage Summary") {
+		t.Fatalf("expected ## Triage Summary to be omitted when 0 items exist:\n%s", mdEmpty)
+	}
+	if !strings.Contains(mdEmpty, "- **Duration:** 320ms\n") {
+		t.Fatalf("expected human-readable duration 320ms:\n%s", mdEmpty)
+	}
+
+	// >= 1 items -> render ## Triage Summary immediately after Run Metadata / Warnings.
+	res := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "docs/plan.md",
+		Provider:      "mock",
+		Charters:      []string{"intent-requirements", "security-abuse"},
+		Duration:      307 * time.Second,
+		Warnings:      []string{"sample warning"},
+		Findings: []review.AdjudicatedItem{
+			{
+				Title:                 "Missing auth | guard",
+				Finding:               "Detailed explanation of missing auth guard.",
+				Location:              "api/handler.go:42",
+				Severity:              review.SeverityHigh,
+				Category:              "security",
+				Evidence:              "No auth check",
+				FailureScenario:       "Unauthorized access",
+				Impact:                "Data leak",
+				Recommendation:        "Add auth",
+				Confidence:            review.ConfidenceHigh,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				VerificationHint:      "Inspect api/handler.go:42",
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "Upheld.",
+			},
+		},
+		Concerns: []review.AdjudicatedItem{
+			{
+				Title:                 "Unbounded retry loop",
+				Finding:               "Retries have no cap.",
+				Location:              "client/retry.go:10",
+				Severity:              review.SeverityMedium,
+				Category:              "reliability",
+				Evidence:              "No max attempts",
+				FailureScenario:       "Retry storm",
+				Impact:                "CPU exhaustion",
+				Recommendation:        "Cap retries",
+				Confidence:            review.ConfidenceMedium,
+				EvidenceBasis:         review.EvidenceBasisTargetTextOnly,
+				VerificationHint:      "Check client/retry.go:10",
+				SourceFindingIDs:      []string{"S3-001"},
+				AdjudicationRationale: "Concern.",
+			},
+		},
+		Observations: []review.AdjudicatedItem{
+			{
+				Title:                 "Simplify helper name",
+				Finding:               "Helper name is verbose.",
+				Location:              "pkg/util.go:5",
+				Severity:              review.SeverityLow,
+				Category:              "clarity",
+				Evidence:              "Long identifier",
+				FailureScenario:       "",
+				Impact:                "Readability",
+				Recommendation:        "Rename helper",
+				Confidence:            review.ConfidenceLow,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				VerificationHint:      "Check pkg/util.go:5",
+				SourceFindingIDs:      []string{"F-002"},
+				AdjudicationRationale: "Observation.",
+			},
+		},
+	}
+
+	md := RenderMarkdown(res)
+	if !strings.Contains(md, "- **Duration:** 5m 07s\n") {
+		t.Fatalf("expected human-readable duration 5m 07s:\n%s", md)
+	}
+
+	idxWarn := strings.Index(md, "### Warnings")
+	idxTriage := strings.Index(md, "## Triage Summary")
+	idxFindings := strings.Index(md, "## Findings (Actionable)")
+	if idxWarn < 0 || idxTriage < 0 || idxFindings < 0 {
+		t.Fatalf("missing expected section markers:\n%s", md)
+	}
+	if !(idxWarn < idxTriage && idxTriage < idxFindings) {
+		t.Fatalf("expected ## Triage Summary between ### Warnings (%d) and ## Findings (%d), got %d", idxWarn, idxFindings, idxTriage)
+	}
+
+	wantHeader := "| ID | Tier | Severity | Confidence | Basis | Title | Location |"
+	if !strings.Contains(md, wantHeader) {
+		t.Fatalf("missing exact 7-column triage header %q:\n%s", wantHeader, md)
+	}
+	for _, wantRow := range []string{
+		`| A-001 | Finding | high | high | verified_source | Missing auth \| guard | api/handler.go:42 |`,
+		`| A-002 | Concern | medium | medium | target_text_only | Unbounded retry loop | client/retry.go:10 |`,
+		`| A-003 | Observation | low | low | verified_source | Simplify helper name | pkg/util.go:5 |`,
+	} {
+		if !strings.Contains(md, wantRow) {
+			t.Errorf("missing expected triage row %q:\n%s", wantRow, md)
+		}
+	}
+}
+
+func TestRenderMarkdownItemHeadlineAndInjectionSafety(t *testing.T) {
+	res := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "mock",
+		Charters:      []string{"security-abuse"},
+		Duration:      100 * time.Millisecond,
+		Findings: []review.AdjudicatedItem{
+			{
+				Title:                 "Direct title\r\n## Injected | col",
+				Finding:               "Full detailed finding body for A-001.",
+				Location:              "spec.md:10",
+				Severity:              review.SeverityCritical,
+				Category:              "security",
+				Evidence:              "ev",
+				FailureScenario:       "fs",
+				Impact:                "imp",
+				Recommendation:        "rec",
+				Confidence:            review.ConfidenceHigh,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				VerificationHint:      "hint",
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "rat",
+			},
+			{
+				Title:                 "", // empty title -> fallback to Finding
+				Finding:               "Fallback finding\r\n## Injected | col",
+				Location:              "spec.md:20",
+				Severity:              review.SeverityHigh,
+				Category:              "security",
+				Evidence:              "ev",
+				FailureScenario:       "fs",
+				Impact:                "imp",
+				Recommendation:        "rec",
+				Confidence:            review.ConfidenceHigh,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				VerificationHint:      "hint",
+				SourceFindingIDs:      []string{"F-002"},
+				AdjudicationRationale: "rat",
+			},
+		},
+	}
+
+	md := RenderMarkdown(res)
+
+	// Zero injected "## Injected" heading lines anywhere in the rendered Markdown.
+	for _, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "## Injected") {
+			t.Fatalf("markdown heading injection occurred: line=%q\nfull:\n%s", line, md)
+		}
+	}
+
+	// Both items render single-line headings via itemHeadline.
+	if !strings.Contains(md, "### A-001: Direct title ## Injected | col\n") {
+		t.Fatalf("expected sanitized single-line heading for A-001:\n%s", md)
+	}
+	if !strings.Contains(md, "### A-002: Fallback finding ## Injected | col\n") {
+		t.Fatalf("expected sanitized single-line fallback heading for A-002:\n%s", md)
+	}
+
+	// Triage Summary table rows remain intact with escaped pipes.
+	if !strings.Contains(md, `| A-001 | Finding | critical | high | verified_source | Direct title ## Injected \| col | spec.md:10 |`) {
+		t.Fatalf("expected intact escaped triage row for A-001:\n%s", md)
+	}
+	if !strings.Contains(md, `| A-002 | Finding | high | high | verified_source | Fallback finding ## Injected \| col | spec.md:20 |`) {
+		t.Fatalf("expected intact escaped triage row for A-002:\n%s", md)
+	}
+
+	// When Title != "", - **Finding:** is rendered right after - **Location:**.
+	wantLocFinding := "- **Location:** `spec.md:10`\n- **Finding:** Full detailed finding body for A-001.\n"
+	if !strings.Contains(md, wantLocFinding) {
+		t.Fatalf("expected - **Finding:** right after - **Location:** when Title is non-empty:\n%s", md)
+	}
+
+	// When Title == "", - **Finding:** is NOT duplicated.
+	idxA2 := strings.Index(md, "### A-002:")
+	idxConcerns := strings.Index(md, "## Concerns (Investigate)")
+	a2Block := md[idxA2:idxConcerns]
+	if strings.Contains(a2Block, "- **Finding:**") {
+		t.Fatalf("expected no duplicate - **Finding:** when Title is empty:\n%s", a2Block)
+	}
+}
+
+func TestRenderMarkdownCharterAttributionAndJSONContract(t *testing.T) {
+	res := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "docs/plan.md",
+		Provider:      "mock",
+		Charters:      []string{"security-abuse", "hostile-generalist"},
+		Duration:      48200 * time.Millisecond,
+		SourceCharterByID: map[string]string{
+			"F-001":  "security-abuse",
+			"S3-001": "hostile-generalist",
+			"F-003":  "security-abuse",
+		},
+		Findings: []review.AdjudicatedItem{
+			{
+				Title:                 "Missing auth check",
+				Finding:               "Full finding.",
+				Location:              "api.go:10",
+				Severity:              review.SeverityHigh,
+				Category:              "security",
+				Evidence:              "ev",
+				FailureScenario:       "fs",
+				Impact:                "imp",
+				Recommendation:        "rec",
+				Confidence:            review.ConfidenceHigh,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				VerificationHint:      "hint",
+				SourceFindingIDs:      []string{"F-001", "F-002", "S3-001"},
+				AdjudicationRationale: "rat",
+			},
+		},
+		Dismissed: []review.DismissedItem{
+			{
+				SourceFindingIDs: []string{"F-003", "F-004"},
+				Reason:           "Refuted by code.",
+			},
+		},
+	}
+
+	md := RenderMarkdown(res)
+	if !strings.Contains(md, "- **Source Findings:** `F-001 (security-abuse), F-002, S3-001 (hostile-generalist)`\n") {
+		t.Fatalf("expected charter attribution with bare fallback on Source Findings:\n%s", md)
+	}
+	if !strings.Contains(md, "| F-003 (security-abuse), F-004 | Refuted by code. |") {
+		t.Fatalf("expected charter attribution with bare fallback on Dismissed Candidates:\n%s", md)
+	}
+	if strings.Contains(md, "()") {
+		t.Fatalf("must never render empty parens () for missing charter:\n%s", md)
+	}
+
+	// JSON includes schema_version: 1, title on every AdjudicatedItem, and source_charters when non-empty.
+	raw, err := RenderJSON(res)
+	if err != nil {
+		t.Fatalf("RenderJSON error: %v", err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("unmarshal JSON: %v", err)
+	}
+	var ver int
+	if err := json.Unmarshal(top["schema_version"], &ver); err != nil || ver != 1 {
+		t.Fatalf("schema_version = %s, want 1", string(top["schema_version"]))
+	}
+	if _, ok := top["source_charters"]; !ok {
+		t.Fatalf("expected source_charters key when non-empty")
+	}
+	var charters map[string]string
+	if err := json.Unmarshal(top["source_charters"], &charters); err != nil {
+		t.Fatalf("unmarshal source_charters: %v", err)
+	}
+	if charters["F-001"] != "security-abuse" || charters["S3-001"] != "hostile-generalist" {
+		t.Fatalf("unexpected source_charters: %v", charters)
+	}
+	var findings []map[string]json.RawMessage
+	if err := json.Unmarshal(top["findings"], &findings); err != nil {
+		t.Fatalf("unmarshal findings: %v", err)
+	}
+	if strings.TrimSpace(string(findings[0]["title"])) != `"Missing auth check"` {
+		t.Fatalf("expected title in JSON finding, got %s", string(findings[0]["title"]))
+	}
+
+	// Empty SourceCharterByID -> omits source_charters key completely.
+	empty := res
+	empty.SourceCharterByID = map[string]string{}
+	rawEmpty, err := RenderJSON(empty)
+	if err != nil {
+		t.Fatalf("RenderJSON(empty charters): %v", err)
+	}
+	var topEmpty map[string]json.RawMessage
+	if err := json.Unmarshal(rawEmpty, &topEmpty); err != nil {
+		t.Fatalf("unmarshal empty JSON: %v", err)
+	}
+	if _, exists := topEmpty["source_charters"]; exists {
+		t.Fatalf("expected source_charters key to be omitted when empty, got %s", string(topEmpty["source_charters"]))
+	}
+}

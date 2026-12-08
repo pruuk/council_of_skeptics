@@ -3,12 +3,15 @@ package estimator
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // normalizePath converts both OS-native and Windows backslash paths to clean
@@ -238,17 +241,29 @@ func touchesSkepticsConfig(paths []string) bool {
 	return false
 }
 
+const (
+	SignalKindPath    = "path"
+	SignalKindContent = "content"
+
+	maxSignalContextRunes = 120
+)
+
+type scannedFile struct {
+	relPath string
+	content string
+}
+
 // matchSignal evaluates a single charter activation signal against normalized
-// extracted paths and scanned content:
+// extracted paths and per-file scanned content chunks (already redacted by Stage 1):
 //   - Signals containing "/" match case-insensitively against slash-normalized
-//     extracted paths on segment boundaries.
-//   - Signals without "/" match case-insensitively against BOTH normalized path
-//     segments/basenames AND scanned content using a smart word-boundary regex
-//     (adding \b only on leading/trailing ASCII word characters).
-func matchSignal(signal string, lowerPaths []string, pathSegments map[string]struct{}, content string) bool {
+//     extracted paths on segment boundaries (Context: "path:<relPath>").
+//   - Signals without "/" match case-insensitively against normalized path
+//     segments/basenames first (Context: "path:<relPath>"), then against scanned
+//     content lines using a smart word-boundary regex (Context: "<relPath>:<line>: <snippet>").
+func matchSignal(signal string, lowerPaths, origPaths []string, pathSegments map[string]string, files []scannedFile) (SignalMatch, bool) {
 	sig := strings.TrimSpace(signal)
 	if sig == "" {
-		return false
+		return SignalMatch{}, false
 	}
 	lowerSig := strings.ToLower(sig)
 
@@ -257,27 +272,108 @@ func matchSignal(signal string, lowerPaths []string, pathSegments map[string]str
 		if !strings.HasPrefix(needle, "/") {
 			needle = "/" + needle
 		}
-		for _, lp := range lowerPaths {
+		for i, lp := range lowerPaths {
 			if strings.Contains("/"+lp, needle) {
-				return true
+				rel := lp
+				if i < len(origPaths) && origPaths[i] != "" {
+					rel = origPaths[i]
+				}
+				return SignalMatch{
+					Signal:  sig,
+					Kind:    SignalKindPath,
+					Context: sanitizeContextSnippet("path:" + rel),
+				}, true
 			}
 		}
-		return false
+		return SignalMatch{}, false
 	}
 
 	// Non-slash signal: check normalized path segments/basenames first.
-	if _, ok := pathSegments[lowerSig]; ok {
-		return true
+	if rel, ok := pathSegments[lowerSig]; ok {
+		return SignalMatch{
+			Signal:  sig,
+			Kind:    SignalKindPath,
+			Context: sanitizeContextSnippet("path:" + rel),
+		}, true
 	}
 
-	if content == "" {
-		return false
+	if len(files) == 0 {
+		return SignalMatch{}, false
 	}
 	re, err := compileSmartSignalRegex(sig)
 	if err != nil {
-		return false
+		return SignalMatch{}, false
 	}
-	return re.MatchString(content)
+	for _, f := range files {
+		if f.content == "" || !re.MatchString(f.content) {
+			continue
+		}
+		lines := strings.Split(f.content, "\n")
+		for idx, rawLine := range lines {
+			line := strings.TrimRight(rawLine, "\r")
+			if re.MatchString(line) {
+				trimmed := strings.TrimSpace(line)
+				ctx := fmt.Sprintf("%s:%d: %s", f.relPath, idx+1, trimmed)
+				return SignalMatch{
+					Signal:  sig,
+					Kind:    SignalKindContent,
+					Context: sanitizeContextSnippet(ctx),
+				}, true
+			}
+		}
+	}
+	return SignalMatch{}, false
+}
+
+// specSafeTargetPath sanitizes an OriginalTargets entry for TargetSpec so:
+//   - absolute host paths (POSIX /... or Windows C:/... or UNC //...) reduce to
+//     their basename only (preventing host ancestor directories from leaking into
+//     signal_contexts or falsely activating specialists), and
+//   - a leading "docs/" prefix is stripped so standard docs/plans/... layouts do
+//     not falsely trigger specialists whose signals include "docs/".
+func specSafeTargetPath(raw string) string {
+	norm := normalizePath(raw)
+	if norm == "" {
+		return ""
+	}
+	isAbs := filepath.IsAbs(raw) || strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':')
+	if isAbs {
+		return path.Base(norm)
+	}
+	if strings.HasPrefix(strings.ToLower(norm), "docs/") {
+		return norm[len("docs/"):]
+	}
+	return norm
+}
+
+func isDisallowedControlRune(r rune) bool {
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Bidi_Control, r)
+}
+
+// sanitizeContextSnippet collapses newlines, tabs, control characters (ASCII, C1,
+// U+2028/U+2029, and Unicode bidi controls) into single spaces, trims surrounding
+// whitespace, and truncates on UTF-8 rune boundaries to at most maxSignalContextRunes (120) runes.
+func sanitizeContextSnippet(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	inSpace := true
+	for _, r := range raw {
+		if isDisallowedControlRune(r) || r == ' ' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		inSpace = false
+	}
+	s := strings.TrimRight(b.String(), " ")
+	if utf8.RuneCountInString(s) <= maxSignalContextRunes {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimRight(string(runes[:maxSignalContextRunes-3]), " ") + "..."
 }
 
 func compileSmartSignalRegex(sig string) (*regexp.Regexp, error) {

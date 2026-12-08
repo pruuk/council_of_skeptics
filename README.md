@@ -16,20 +16,20 @@ Every review runs in one of two modes (auto-selected by the Estimator or set exp
 | Mode | Best For | What Reviewers See | What Is Blocked |
 | :--- | :--- | :--- | :--- |
 | **BAR** *(Blind Adversarial Review)* | Specs, plans, PRDs, ADRs, isolated docs | Only the target file(s) and explicit rules | No repo tree, no git history, no prior conversation |
-| **CAR** *(Contextual Adversarial Review)* | Code diffs, branches, feature changes, packages | Diff, targets, surrounding repo files, `context.md` (in a read-only staged workspace) | No write access to your repo; secrets redacted before staging |
+| **CAR** *(Contextual Adversarial Review)* | Code diffs, branches, packages, and **Plan CAR** (`--target plan.md --repo .` under `--mode auto`) | Diff, targets, surrounding repo files, `context.md` (in a read-only staged workspace) | No write access to your repo; secrets redacted before staging |
 
 ### The 5-Stage Skeptics' Room Protocol
-1. **Stage 1 — Stage & Estimate:** Validates inputs, scores scope/risk signals (zero LLM calls), selects mode + reviewer charters, and freezes an isolated read-only workspace with secret redaction.
-2. **Stage 2 — Independent Investigation:** Runs selected specialist charters in parallel with **zero visibility** into each other's findings.
-3. **Stage 3 — Anonymized Challenge Round:** Shares anonymized Stage 2 findings across the panel so reviewers challenge unsupported claims, find interactions, and consolidate root causes.
-4. **Stage 4 — Adjudication & Coverage Audit:** A separate Adjudicator evaluates all findings and challenges without defaulting to majority vote, then audits charter coverage and blind spots.
-5. **Stage 5 — 3-Tier Report:** Outputs a deterministic Markdown report (and optional `schema_version: 1` JSON) separated into:
+1. **Stage 1 — Stage & Estimate:** Validates inputs, scores role-scoped risk signals with redacted match context (`signal_contexts`, zero LLM calls), selects mode (including Plan CAR when `--repo` is passed with spec/plan targets) + reviewer charters (promoting `ruleset-compliance` to Tier 1 when `--rules` are provided), and freezes an isolated read-only workspace with secret redaction.
+2. **Stage 2 — Independent Investigation:** Runs selected specialist charters in parallel with **zero visibility** into each other's findings, tagging every finding with `evidence_basis` (`verified_source` | `target_text_only`) and a mode-appropriate `verification_hint`.
+3. **Stage 3 — Anonymized Challenge Round:** Shares anonymized Stage 2 findings across the panel so reviewers challenge unsupported claims and flawed recommendations, consolidate root causes, and promote genuinely new cross-finding discoveries (`S3-*`) into Stage 4.
+4. **Stage 4 — Adjudication & Coverage Audit:** A separate Adjudicator evaluates all `F-*` and `S3-*` findings and challenges without defaulting to majority vote, enforces monotonic provenance and deterministic `target_text_only` confidence capping, writes concise single-line titles, and audits charter coverage and blind spots.
+5. **Stage 5 — 3-Tier Report:** Outputs a deterministic Markdown report (opening with a **Triage Summary Table**, human-readable duration, concise `### A-001: <title>` headings, `evidence_basis`, `verification_hint`, and charter-attributed `Source Findings`) plus optional `schema_version: 1` JSON separated into:
    - **Findings (Actionable):** Confirmed, evidence-backed defects worth fixing.
    - **Concerns (Investigate):** Plausible risks or ambiguities needing verification.
    - **Observations (Informational):** Non-blocking improvements and alternatives.
 
 ### 12 Built-In Charters (+ Repo-Local Custom Charters)
-- **Core (5):** `intent-requirements`, `ruleset-compliance`, `architecture-anti-sprawl`, `hostile-generalist`, `test-integrity` (code only)
+- **Core (5):** `intent-requirements`, `ruleset-compliance`, `architecture-anti-sprawl`, `hostile-generalist`, `test-integrity` (specs/plans & code)
 - **Specialists (7):** `security-abuse`, `state-data-integrity`, `concurrency-distributed`, `api-integration-contracts`, `rules-interactions-emergent`, `performance-resilience`, `product-ux-design`
 - **Custom Charters:** Repositories can add domain-specific specialists in `.skeptics/charters/*.yaml` (loaded in CAR mode only, with strict trust-boundary validation).
 
@@ -62,14 +62,16 @@ Make sure `$(go env GOPATH)/bin` is on your `PATH`.
    ```bash
    skeptics probe --provider claude --mode bar
    ```
-2. **Preview the reviewer panel (instant, zero LLM calls):**
+2. **Preview the reviewer panel and signal match contexts (instant, zero LLM calls):**
    ```bash
    skeptics estimate --target docs/my-spec.md
+   skeptics estimate --target docs/my-plan.md --repo . --json   # Plan CAR auto-selected
    skeptics estimate --repo . --diff HEAD~1..HEAD --json
    ```
-3. **Run a Blind Adversarial Review (BAR) on a spec or plan:**
+3. **Run a Blind Adversarial Review (BAR) on a spec or plan (omit `--repo`), or Plan CAR (`--repo .`):**
    ```bash
-   skeptics review --mode bar --target docs/my-spec.md --out review.md
+   skeptics review --target docs/my-spec.md --out review.md           # BAR (blind)
+   skeptics review --target docs/my-plan.md --repo . --out review.md  # Plan CAR (read-only repo)
    ```
 4. **Run a Contextual Adversarial Review (CAR) on a code diff or package:**
    ```bash
@@ -99,7 +101,7 @@ Make sure `$(go env GOPATH)/bin` is on your `PATH`.
 ### Available MCP Tools (7)
 - **Async review workflow (recommended for real multi-stage reviews):**
   - `skeptics_start_review` — Starts a 5-stage review in the background and returns a `job_id` immediately (`<1s`), avoiding host MCP tool timeouts (e.g., 3-minute deadlines).
-  - `skeptics_get_review` — Long-polls (`wait_seconds`, default `30`, max `60`) for live stage progress and returns the complete Markdown (+ optional JSON) report when finished.
+  - `skeptics_get_review` — Long-polls (`wait_seconds`, default `45`, max `120`) for live stage/reviewer progress + `next_action` guidance and returns the complete Markdown (+ optional JSON) report when finished.
   - `skeptics_cancel_review` — Cleanly cancels an in-flight review and removes staged temp files.
 - **Synchronous & utility tools:**
   - `skeptics_review` — Synchronous review (best for small/fast runs or CI mock tests).
@@ -108,7 +110,7 @@ Make sure `$(go env GOPATH)/bin` is on your `PATH`.
   - `skeptics_probe` — Verifies provider health and isolation.
 
 ### Auto-Saved Timestamped Reports
-By default (`--save-reports=true`), completed MCP reviews automatically save pure Markdown into `<target-dir>/skeptics-reviews/<stem>-<YYYYMMDD-HHMMSS>.md` (safely confined via `os.OpenRoot` + `O_EXCL` so existing files are never overwritten). Pass `--save-reports=false` to disable disk writes (e.g., in read-only Docker containers).
+By default (`--save-reports=true`), completed MCP reviews automatically save pure Markdown into `<target-dir>/skeptics-reviews/<stem>-<YYYYMMDD-HHMMSS>.md` (or `<first-stem>-plus-<N>-<YYYYMMDD-HHMMSS>.md` for multi-target reviews; safely confined via `os.OpenRoot` + `O_EXCL` so existing files are never overwritten). Pass `--save-reports=false` to disable disk writes (e.g., in read-only Docker containers).
 
 ### Antigravity Setup
 Add `"skeptics"` to `~/.gemini/config/mcp_config.json`:

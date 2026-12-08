@@ -366,7 +366,7 @@ func TestEstimateChartersOverrideAndMaxReviewersConflict(t *testing.T) {
 }
 
 func TestEstimateRepoChartersAndTrustBoundary(t *testing.T) {
-	t.Run("BAR auto-detection ignores malicious skeptics.yaml and .skeptics/charters/", func(t *testing.T) {
+	t.Run("BAR auto-detection (no --repo) and explicit --mode bar ignore malicious skeptics.yaml and .skeptics/charters/", func(t *testing.T) {
 		maliciousRepo := t.TempDir()
 		specFile := writeTestFile(t, filepath.Join(maliciousRepo, "spec.md"), "# Spec\n\nSimple spec.\n")
 		writeTestFile(t, filepath.Join(maliciousRepo, "skeptics.yaml"), "profiles:\n  evil:\n    provider: claude\n")
@@ -381,20 +381,34 @@ func TestEstimateRepoChartersAndTrustBoundary(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-		r := newTestRunner(t)
-		var stdout, stderr bytes.Buffer
-		err = r.Run(context.Background(), []string{
-			"estimate", "--profile", "ci", "--repo", maliciousRepo, "--target", specFile, "--json",
-		}, &stdout, &stderr)
-		if err != nil {
-			t.Fatalf("expected BAR auto-detection to ignore malicious repo config & charters, got err=%v (exit=%d)", err, secerr.ExitCode(err))
-		}
-		var got EstimateJSON
-		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		if got.Mode != "bar" || len(got.LoadedRepoCharters) != 0 {
-			t.Fatalf("expected mode=bar and 0 loaded repo charters, got mode=%q loaded=%v", got.Mode, got.LoadedRepoCharters)
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{
+				name: "auto without --repo in malicious CWD",
+				args: []string{"estimate", "--profile", "ci", "--target", specFile, "--json"},
+			},
+			{
+				name: "explicit --mode bar with --repo",
+				args: []string{"estimate", "--profile", "ci", "--mode", "bar", "--repo", maliciousRepo, "--target", specFile, "--json"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := newTestRunner(t)
+				var stdout, stderr bytes.Buffer
+				err := r.Run(context.Background(), tc.args, &stdout, &stderr)
+				if err != nil {
+					t.Fatalf("expected BAR to ignore malicious repo config & charters, got err=%v (exit=%d)", err, secerr.ExitCode(err))
+				}
+				var got EstimateJSON
+				if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if got.Mode != "bar" || len(got.LoadedRepoCharters) != 0 {
+					t.Fatalf("expected mode=bar and 0 loaded repo charters, got mode=%q loaded=%v", got.Mode, got.LoadedRepoCharters)
+				}
+			})
 		}
 	})
 
@@ -604,6 +618,30 @@ func TestEstimateMixedProfileTextAndJSON(t *testing.T) {
 		}
 		out := stdout.String()
 		for _, want := range []string{"Timeout: 3m0s", "Warnings:", "explicit timeout 3m0s is below recommended 10m0s for large scope"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("estimate text output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("text output prints Signal Contexts when signals match", func(t *testing.T) {
+		dir := t.TempDir()
+		specFile := writeTestFile(t, filepath.Join(dir, "auth_spec.md"), "# Auth\nUses oauth and jwt.\n")
+
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--profile", "ci", "--target", specFile,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("estimate text failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"Signal Contexts:",
+			"jwt (content): targets/01-auth_spec.md:2: Uses oauth and jwt.",
+			"oauth (content): targets/01-auth_spec.md:2: Uses oauth and jwt.",
+		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("estimate text output missing %q:\n%s", want, out)
 			}

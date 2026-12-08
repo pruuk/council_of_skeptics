@@ -23,15 +23,16 @@ type EstimateMetricsJSON struct {
 
 // EstimateSelectionJSON is the JSON representation of a selected or skipped charter.
 type EstimateSelectionJSON struct {
-	CharterID      string   `json:"charter_id"`
-	Group          string   `json:"group"`
-	Source         string   `json:"source"`
-	Reason         string   `json:"reason"`
-	MatchedSignals []string `json:"matched_signals"`
-	Provider       string   `json:"provider,omitempty"`
-	Model          string   `json:"model,omitempty"`
-	Access         string   `json:"access,omitempty"`
-	Timeout        string   `json:"timeout,omitempty"`
+	CharterID      string                  `json:"charter_id"`
+	Group          string                  `json:"group"`
+	Source         string                  `json:"source"`
+	Reason         string                  `json:"reason"`
+	MatchedSignals []string                `json:"matched_signals"`
+	SignalContexts []estimator.SignalMatch `json:"signal_contexts,omitempty"`
+	Provider       string                  `json:"provider,omitempty"`
+	Model          string                  `json:"model,omitempty"`
+	Access         string                  `json:"access,omitempty"`
+	Timeout        string                  `json:"timeout,omitempty"`
 }
 
 // EstimateJSON is the structured JSON output contract for `skeptics estimate --json`
@@ -48,6 +49,7 @@ type EstimateJSON struct {
 	MaxReviewers       int                     `json:"max_reviewers"`
 	Metrics            EstimateMetricsJSON     `json:"metrics"`
 	MatchedSignals     []string                `json:"matched_signals"`
+	SignalContexts     []estimator.SignalMatch `json:"signal_contexts,omitempty"`
 	LoadedRepoCharters []string                `json:"loaded_repo_charters"`
 	Selected           []EstimateSelectionJSON `json:"selected"`
 	Skipped            []EstimateSelectionJSON `json:"skipped"`
@@ -142,12 +144,17 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 			if sigs == nil {
 				sigs = []string{}
 			}
+			var sigContexts []estimator.SignalMatch
+			if len(s.SignalContexts) > 0 {
+				sigContexts = append([]estimator.SignalMatch(nil), s.SignalContexts...)
+			}
 			item := EstimateSelectionJSON{
 				CharterID:      s.CharterID,
 				Group:          string(s.Group),
 				Source:         string(s.Source),
 				Reason:         s.Reason,
 				MatchedSignals: sigs,
+				SignalContexts: sigContexts,
 			}
 			if withRoleMeta {
 				item.Provider, item.Model, item.Access = panel.resolveRoleInfo(s.CharterID)
@@ -163,6 +170,10 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 	matched := append([]string(nil), est.MatchedSignals...)
 	if matched == nil {
 		matched = []string{}
+	}
+	var signalContexts []estimator.SignalMatch
+	if len(est.SignalContexts) > 0 {
+		signalContexts = append([]estimator.SignalMatch(nil), est.SignalContexts...)
 	}
 	repoCharters := append([]string(nil), panel.repoCharterIDs...)
 	if repoCharters == nil {
@@ -214,6 +225,7 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 			ScanBytes:   est.Metrics.ScanBytes,
 		},
 		MatchedSignals:     matched,
+		SignalContexts:     signalContexts,
 		LoadedRepoCharters: repoCharters,
 		Selected:           toSelections(est.Selected, true),
 		Skipped:            toSelections(est.Skipped, false),

@@ -70,6 +70,17 @@ var docBasenames = map[string]struct{}{
 // ClassifyInputs performs Phase A pre-stage classification using only trusted
 // CLI target paths and diffSpec (never touching untrusted repo config).
 func ClassifyInputs(targets []string, diffSpec string) (InputClassification, error) {
+	return ClassifyInputsWithRepo(targets, diffSpec, "")
+}
+
+// ClassifyInputsWithRepo performs Phase A pre-stage classification using only
+// trusted target paths, diffSpec, and raw undefaulted repoRoot. When all
+// targets are spec/doc files with no diff, providing an explicit non-empty
+// repoRoot recommends ModeCAR (Plan CAR) while omitting repoRoot keeps ModeBAR.
+func ClassifyInputsWithRepo(targets []string, diffSpec, repoRoot string) (InputClassification, error) {
+	if repoRoot != "" && strings.TrimSpace(repoRoot) == "" {
+		return InputClassification{}, fmt.Errorf("%w: repo must not be whitespace-only", secerr.ErrValidation)
+	}
 	trimmedDiff := strings.TrimSpace(diffSpec)
 	for i, raw := range targets {
 		if strings.TrimSpace(raw) == "" {
@@ -93,6 +104,13 @@ func ClassifyInputs(targets []string, diffSpec string) (InputClassification, err
 				RecommendedMode: evidence.ModeCAR,
 			}, nil
 		}
+	}
+
+	if repoRoot != "" {
+		return InputClassification{
+			TargetKind:      charter.TargetSpec,
+			RecommendedMode: evidence.ModeCAR,
+		}, nil
 	}
 
 	return InputClassification{

@@ -141,6 +141,12 @@ func writeEstimateText(w io.Writer, e EstimateJSON) {
 	} else {
 		fmt.Fprintln(w, "Matched Signals: none")
 	}
+	if len(e.SignalContexts) > 0 {
+		fmt.Fprintln(w, "Signal Contexts:")
+		for _, sc := range e.SignalContexts {
+			fmt.Fprintf(w, "  - %s (%s): %s\n", sc.Signal, sc.Kind, sc.Context)
+		}
+	}
 	if len(e.LoadedRepoCharters) > 0 {
 		fmt.Fprintf(w, "Loaded Repo Charters: %s\n", strings.Join(e.LoadedRepoCharters, ", "))
 	} else {

@@ -317,9 +317,14 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	indexedFindings := sortAndIndexFindingsWithPrefix(rawFindings, "F")
 	validFindingIDs := make(map[string]struct{}, len(indexedFindings))
 	sourceBasis := make(map[string]EvidenceBasis, len(indexedFindings))
+	var sourceCharters map[string]string
+	if len(indexedFindings) > 0 {
+		sourceCharters = make(map[string]string, len(indexedFindings))
+	}
 	for _, f := range indexedFindings {
 		validFindingIDs[f.ID] = struct{}{}
 		sourceBasis[f.ID] = f.EvidenceBasis
+		sourceCharters[f.ID] = f.CharterID
 	}
 
 	// Stage 3: Parallel Anonymized Challenge Round (or clean short-circuit).
@@ -365,6 +370,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			for _, f := range indexedS3 {
 				validFindingIDs[f.ID] = struct{}{}
 				sourceBasis[f.ID] = f.EvidenceBasis
+				if sourceCharters == nil {
+					sourceCharters = make(map[string]string, len(indexedS3))
+				}
+				sourceCharters[f.ID] = f.CharterID
 			}
 		}
 		if len(stage3TimedOut) > 0 && len(stage3TimedOut) == len(validStage2Charters) {
@@ -415,8 +424,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		Concerns:      stage4Out.Concerns,
 		Observations:  stage4Out.Observations,
 		Dismissed:     stage4Out.Dismissed,
-		CoverageAudit: stage4Out.CoverageAudit,
-		Flagged:       flagged,
+		CoverageAudit:     stage4Out.CoverageAudit,
+		Flagged:           flagged,
+		SourceCharterByID: sourceCharters,
 	}
 	normRes, cappedIDs := normalizeResult(res)
 	if len(cappedIDs) > 0 {
