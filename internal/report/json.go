@@ -28,6 +28,7 @@ type JSONReport struct {
 	CoverageAudit  review.CoverageAudit     `json:"coverage_audit"`
 	FlaggedOutputs []review.FlaggedOutput   `json:"flagged_outputs"`
 	SourceCharters map[string]string        `json:"source_charters,omitempty"`
+	RuleAliases    map[string]string        `json:"rule_aliases,omitempty"`
 }
 
 // RenderJSON serializes res as a deterministic, schema_version: 1 JSON artifact.
@@ -54,6 +55,7 @@ func RenderJSON(res review.Result) ([]byte, error) {
 		CoverageAudit:  norm.CoverageAudit,
 		FlaggedOutputs: norm.Flagged,
 		SourceCharters: norm.SourceCharterByID,
+		RuleAliases:    norm.RuleAliases,
 	}
 
 	data, err := json.MarshalIndent(payload, "", "  ")

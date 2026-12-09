@@ -5,11 +5,103 @@ package report
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/pruuk/council_of_skeptics/internal/review"
 )
+
+const maxSingleLineDisplayRunes = 512
+
+type ruleAliasEntry struct {
+	key     string
+	display string
+}
+
+func isAliasLeftNonBoundary(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '/' || c == '-'
+}
+
+func isAliasRightNonBoundary(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '-'
+}
+
+func isTrailingPeriodBoundary(text string, dotIdx int) bool {
+	if dotIdx+1 >= len(text) {
+		return true
+	}
+	switch text[dotIdx+1] {
+	case ' ', '\t', '\n', '\r', ')', ']', '}', ',', ';', '\'', '"', '`':
+		return true
+	default:
+		return false
+	}
+}
+
+// RewriteRuleAliases replaces staged rule alias keys (e.g. "rules/01-plan.md")
+// in text with their sanitized single-line display paths in a single
+// non-chaining left-to-right pass, trying longest keys first (lexicographical
+// tie-break) and enforcing two-sided token boundaries.
+func RewriteRuleAliases(text string, aliases map[string]string) string {
+	if text == "" || len(aliases) == 0 {
+		return text
+	}
+	entries := make([]ruleAliasEntry, 0, len(aliases))
+	for k, v := range aliases {
+		if k == "" {
+			continue
+		}
+		display := review.SanitizeSingleLineRunes(v, maxSingleLineDisplayRunes)
+		if display == "" {
+			continue
+		}
+		entries = append(entries, ruleAliasEntry{key: k, display: display})
+	}
+	if len(entries) == 0 {
+		return text
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if len(entries[i].key) != len(entries[j].key) {
+			return len(entries[i].key) > len(entries[j].key)
+		}
+		return entries[i].key < entries[j].key
+	})
+
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		matched := false
+		if i == 0 || !isAliasLeftNonBoundary(text[i-1]) {
+			for _, e := range entries {
+				if !strings.HasPrefix(text[i:], e.key) {
+					continue
+				}
+				end := i + len(e.key)
+				rightOK := end == len(text) ||
+					!isAliasRightNonBoundary(text[end]) ||
+					(text[end] == '.' && isTrailingPeriodBoundary(text, end))
+				if rightOK {
+					b.WriteString(e.display)
+					i = end
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			b.WriteByte(text[i])
+			i++
+		}
+	}
+	return b.String()
+}
 
 var tableCellReplacer = strings.NewReplacer(
 	"\r\n", " ",
@@ -41,12 +133,12 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh %02dm %02ds", secs/3600, (secs%3600)/60, secs%60)
 }
 
-func itemHeadline(item review.AdjudicatedItem) string {
+func itemHeadline(item review.AdjudicatedItem, aliases map[string]string) string {
 	raw := item.Title
 	if strings.TrimSpace(raw) == "" {
 		raw = item.Finding
 	}
-	return review.SanitizeSingleLineRunes(raw, review.MaxTitleRunes)
+	return review.SanitizeSingleLineRunes(RewriteRuleAliases(raw, aliases), review.MaxTitleRunes)
 }
 
 func formatSourceIDs(ids []string, charters map[string]string) string {
@@ -61,7 +153,7 @@ func formatSourceIDs(ids []string, charters map[string]string) string {
 	return strings.Join(formatted, ", ")
 }
 
-func writeTriageRows(b *strings.Builder, tier string, items []review.AdjudicatedItem) {
+func writeTriageRows(b *strings.Builder, tier string, items []review.AdjudicatedItem, aliases map[string]string) {
 	for _, item := range items {
 		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s |\n",
 			escapeTableCell(item.ID),
@@ -69,8 +161,8 @@ func writeTriageRows(b *strings.Builder, tier string, items []review.Adjudicated
 			escapeTableCell(string(item.Severity)),
 			escapeTableCell(string(item.Confidence)),
 			escapeTableCell(string(item.EvidenceBasis)),
-			escapeTableCell(itemHeadline(item)),
-			escapeTableCell(item.Location),
+			escapeTableCell(itemHeadline(item, aliases)),
+			escapeTableCell(RewriteRuleAliases(item.Location, aliases)),
 		)
 	}
 }
@@ -122,6 +214,22 @@ func RenderMarkdown(res review.Result) string {
 	} else {
 		b.WriteString("- **Charters:** none\n")
 	}
+	if len(norm.RuleAliases) > 0 {
+		keys := make([]string, 0, len(norm.RuleAliases))
+		for k := range norm.RuleAliases {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		formatted := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if display := review.SanitizeSingleLineRunes(norm.RuleAliases[k], maxSingleLineDisplayRunes); display != "" {
+				formatted = append(formatted, fmt.Sprintf("`%s`", display))
+			}
+		}
+		if len(formatted) > 0 {
+			fmt.Fprintf(&b, "- **Rules:** %s\n", strings.Join(formatted, ", "))
+		}
+	}
 	if norm.Estimate != nil {
 		fmt.Fprintf(&b, "- **Target Kind:** `%s`\n", norm.Estimate.TargetKind)
 		fmt.Fprintf(&b, "- **Scope Tier:** `%s`\n", norm.Estimate.ScopeTier)
@@ -148,26 +256,33 @@ func RenderMarkdown(res review.Result) string {
 		}
 	}
 
+	if len(norm.CoverageAudit.UnansweredTaskQuestions) > 0 {
+		b.WriteString("\n## Unanswered Task Questions\n\n")
+		for _, q := range norm.CoverageAudit.UnansweredTaskQuestions {
+			fmt.Fprintf(&b, "- %s\n", review.SanitizeSingleLineRunes(q, maxSingleLineDisplayRunes))
+		}
+	}
+
 	if len(norm.Findings)+len(norm.Concerns)+len(norm.Observations) > 0 {
 		b.WriteString("\n## Triage Summary\n\n")
 		b.WriteString("| ID | Tier | Severity | Confidence | Basis | Title | Location |\n")
 		b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
-		writeTriageRows(&b, "Finding", norm.Findings)
-		writeTriageRows(&b, "Concern", norm.Concerns)
-		writeTriageRows(&b, "Observation", norm.Observations)
+		writeTriageRows(&b, "Finding", norm.Findings, norm.RuleAliases)
+		writeTriageRows(&b, "Concern", norm.Concerns, norm.RuleAliases)
+		writeTriageRows(&b, "Observation", norm.Observations, norm.RuleAliases)
 	}
 
 	// 2. Findings (Actionable)
 	b.WriteString("\n## Findings (Actionable)\n\n")
-	writeTierItems(&b, norm.Findings, false, norm.SourceCharterByID)
+	writeTierItems(&b, norm.Findings, false, norm.SourceCharterByID, norm.RuleAliases)
 
 	// 3. Concerns (Investigate)
 	b.WriteString("\n## Concerns (Investigate)\n\n")
-	writeTierItems(&b, norm.Concerns, false, norm.SourceCharterByID)
+	writeTierItems(&b, norm.Concerns, false, norm.SourceCharterByID, norm.RuleAliases)
 
 	// 4. Observations (Informational)
 	b.WriteString("\n## Observations (Informational)\n\n")
-	writeTierItems(&b, norm.Observations, true, norm.SourceCharterByID)
+	writeTierItems(&b, norm.Observations, true, norm.SourceCharterByID, norm.RuleAliases)
 
 	// 5. Coverage & Blind-Spot Audit
 	b.WriteString("\n## Coverage & Blind-Spot Audit\n\n")
@@ -237,7 +352,7 @@ func RenderMarkdown(res review.Result) string {
 		for _, d := range norm.Dismissed {
 			fmt.Fprintf(&b, "| %s | %s |\n",
 				escapeTableCell(formatSourceIDs(d.SourceFindingIDs, norm.SourceCharterByID)),
-				escapeTableCell(d.Reason),
+				escapeTableCell(RewriteRuleAliases(d.Reason, norm.RuleAliases)),
 			)
 		}
 	}
@@ -245,7 +360,7 @@ func RenderMarkdown(res review.Result) string {
 	return b.String()
 }
 
-func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmptyFailureScenario bool, sourceCharters map[string]string) {
+func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmptyFailureScenario bool, sourceCharters map[string]string, aliases map[string]string) {
 	if len(items) == 0 {
 		b.WriteString("_None._\n")
 		return
@@ -254,26 +369,26 @@ func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmpt
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(b, "### %s: %s\n", item.ID, itemHeadline(item))
+		fmt.Fprintf(b, "### %s: %s\n", item.ID, itemHeadline(item, aliases))
 		if item.EvidenceBasis != "" {
 			fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Evidence Basis:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.EvidenceBasis, item.Category)
 		} else {
 			fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.Category)
 		}
-		fmt.Fprintf(b, "- **Location:** `%s`\n", item.Location)
+		fmt.Fprintf(b, "- **Location:** `%s`\n", RewriteRuleAliases(item.Location, aliases))
 		if strings.TrimSpace(item.VerificationHint) != "" {
-			fmt.Fprintf(b, "- **Verification Hint:** %s\n", item.VerificationHint)
+			fmt.Fprintf(b, "- **Verification Hint:** %s\n", RewriteRuleAliases(item.VerificationHint, aliases))
 		}
 		if strings.TrimSpace(item.Title) != "" {
-			fmt.Fprintf(b, "- **Finding:** %s\n", item.Finding)
+			fmt.Fprintf(b, "- **Finding:** %s\n", RewriteRuleAliases(item.Finding, aliases))
 		}
-		fmt.Fprintf(b, "- **Evidence:** %s\n", item.Evidence)
+		fmt.Fprintf(b, "- **Evidence:** %s\n", RewriteRuleAliases(item.Evidence, aliases))
 		if !omitEmptyFailureScenario || strings.TrimSpace(item.FailureScenario) != "" {
-			fmt.Fprintf(b, "- **Failure Scenario:** %s\n", item.FailureScenario)
+			fmt.Fprintf(b, "- **Failure Scenario:** %s\n", RewriteRuleAliases(item.FailureScenario, aliases))
 		}
-		fmt.Fprintf(b, "- **Impact:** %s\n", item.Impact)
-		fmt.Fprintf(b, "- **Recommendation:** %s\n", item.Recommendation)
+		fmt.Fprintf(b, "- **Impact:** %s\n", RewriteRuleAliases(item.Impact, aliases))
+		fmt.Fprintf(b, "- **Recommendation:** %s\n", RewriteRuleAliases(item.Recommendation, aliases))
 		fmt.Fprintf(b, "- **Source Findings:** `%s`\n", formatSourceIDs(item.SourceFindingIDs, sourceCharters))
-		fmt.Fprintf(b, "- **Adjudication Rationale:** %s\n", item.AdjudicationRationale)
+		fmt.Fprintf(b, "- **Adjudication Rationale:** %s\n", RewriteRuleAliases(item.AdjudicationRationale, aliases))
 	}
 }

@@ -112,12 +112,17 @@ func (w *StagedWorkspace) InlinePack(maxBytes int64) (InlinePackResult, error) {
 }
 
 func formatInlineSection(sf StagedFile, data []byte) string {
+	src, hasSrc := sf.PromptSource()
 	var b strings.Builder
-	b.Grow(len(data) + len(sf.RelPath) + 48)
+	b.Grow(len(data) + len(sf.RelPath) + len(src) + 64)
 	b.WriteString("--- FILE: ")
 	b.WriteString(sf.RelPath)
 	b.WriteString(" (role: ")
 	b.WriteString(sf.Role)
+	if hasSrc {
+		b.WriteString(", source: ")
+		b.WriteString(src)
+	}
 	b.WriteString(") ---\n")
 	b.Write(data)
 	if len(data) == 0 || data[len(data)-1] != '\n' {

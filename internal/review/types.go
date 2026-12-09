@@ -263,10 +263,11 @@ type CharterCoverage struct {
 
 // CoverageAudit is the Stage 4 Coverage & Blind-Spot Audit section.
 type CoverageAudit struct {
-	OverallAssessment    string            `json:"overall_assessment"`
-	CharterCoverage      []CharterCoverage `json:"charter_coverage"`
-	BlindSpots           []string          `json:"blind_spots"`
-	RecommendedFollowups []string          `json:"recommended_followups"`
+	OverallAssessment       string            `json:"overall_assessment"`
+	CharterCoverage         []CharterCoverage `json:"charter_coverage"`
+	BlindSpots              []string          `json:"blind_spots"`
+	RecommendedFollowups    []string          `json:"recommended_followups"`
+	UnansweredTaskQuestions []string          `json:"unanswered_task_questions,omitempty"`
 }
 
 // Stage4Output is the validated JSON response from the Stage 4 Adjudicator.
@@ -424,4 +425,5 @@ type Result struct {
 	CoverageAudit     CoverageAudit
 	Flagged           []FlaggedOutput
 	SourceCharterByID map[string]string `json:"source_charters,omitempty"`
+	RuleAliases       map[string]string `json:"rule_aliases,omitempty"`
 }

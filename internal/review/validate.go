@@ -22,9 +22,11 @@ const (
 	maxTotalStage3NewFindings = 15
 	maxWarningTitles          = 5
 	maxWarningTitleBytes      = 80
-	maxStage4Verdicts         = 250
-	maxBlindSpots             = 50
-	maxFollowups              = 20
+	maxStage4Verdicts              = 250
+	maxBlindSpots                  = 50
+	maxFollowups                   = 20
+	maxUnansweredTaskQuestions     = 20
+	maxUnansweredTaskQuestionRunes = 500
 )
 
 func semanticErr(stage, format string, args ...any) error {
@@ -209,6 +211,8 @@ func validateStage3(raw []byte, validFindingIDs map[string]struct{}, forceTarget
 		return Stage3Output{}, nil, semanticErr("stage3", "challenges count %d exceeds limit %d", len(wire.Challenges), maxStage3Challenges)
 	}
 
+	selfRefStripped := 0
+	dupStripped := 0
 	for i, ch := range wire.Challenges {
 		prefix := fmt.Sprintf("challenges[%d]", i)
 		if _, ok := validFindingIDs[ch.TargetFindingID]; !ok {
@@ -220,26 +224,37 @@ func validateStage3(raw []byte, validFindingIDs map[string]struct{}, forceTarget
 		if err := validateRequiredText("stage3", prefix+".evidence", ch.Evidence); err != nil {
 			return Stage3Output{}, nil, err
 		}
-		if ch.Stance == StanceSharedRootCause && len(ch.RelatedFindingIDs) == 0 {
-			return Stage3Output{}, nil, semanticErr("stage3", "%s has stance %q but related_finding_ids is empty", prefix, ch.Stance)
-		}
+		cleaned := make([]string, 0, len(ch.RelatedFindingIDs))
 		seenRelated := make(map[string]struct{}, len(ch.RelatedFindingIDs))
 		for _, relID := range ch.RelatedFindingIDs {
 			if relID == ch.TargetFindingID {
-				return Stage3Output{}, nil, semanticErr("stage3", "%s related_finding_ids must not self-reference target_finding_id %q", prefix, relID)
+				selfRefStripped++
+				continue
 			}
 			if _, ok := validFindingIDs[relID]; !ok {
 				return Stage3Output{}, nil, semanticErr("stage3", "%s references unknown related_finding_id %q", prefix, relID)
 			}
 			if _, dup := seenRelated[relID]; dup {
-				return Stage3Output{}, nil, semanticErr("stage3", "%s contains duplicate related_finding_id %q", prefix, relID)
+				dupStripped++
+				continue
 			}
 			seenRelated[relID] = struct{}{}
+			cleaned = append(cleaned, relID)
+		}
+		wire.Challenges[i].RelatedFindingIDs = cleaned
+		if ch.Stance == StanceSharedRootCause && len(cleaned) == 0 {
+			return Stage3Output{}, nil, semanticErr("stage3", "%s has stance %q but related_finding_ids is empty", prefix, ch.Stance)
 		}
 	}
 
 	rawNew := wire.NewFindings
 	var warnings []string
+	if selfRefStripped > 0 {
+		warnings = append(warnings, fmt.Sprintf("stripped %d self-reference(s) from Stage 3 related_finding_ids", selfRefStripped))
+	}
+	if dupStripped > 0 {
+		warnings = append(warnings, fmt.Sprintf("deduplicated %d duplicate related_finding_ids entry/entries in Stage 3", dupStripped))
+	}
 	if len(rawNew) > maxStage3RawNewFindings {
 		warnings = append(warnings, fmt.Sprintf(
 			"ignored %d excess raw new_findings item(s) beyond pre-check cap %d",
@@ -334,6 +349,9 @@ func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCha
 	if len(out.CoverageAudit.RecommendedFollowups) > maxFollowups {
 		return Stage4Output{}, semanticErr("stage4", "coverage_audit.recommended_followups count %d exceeds limit %d", len(out.CoverageAudit.RecommendedFollowups), maxFollowups)
 	}
+	if len(out.CoverageAudit.UnansweredTaskQuestions) > maxUnansweredTaskQuestions {
+		return Stage4Output{}, semanticErr("stage4", "coverage_audit.unanswered_task_questions count %d exceeds limit %d", len(out.CoverageAudit.UnansweredTaskQuestions), maxUnansweredTaskQuestions)
+	}
 
 	if len(validFindingIDs) == 0 {
 		if totalVerdicts > 0 {
@@ -374,7 +392,7 @@ func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCha
 		}
 	}
 
-	if err := validateCoverageAudit(out.CoverageAudit, selectedCharters); err != nil {
+	if err := validateCoverageAudit(&out.CoverageAudit, selectedCharters); err != nil {
 		return Stage4Output{}, err
 	}
 
@@ -413,7 +431,7 @@ func validateAdjudicatedTier(tier string, items []AdjudicatedItem, allowEmptyFai
 	return nil
 }
 
-func validateCoverageAudit(audit CoverageAudit, selectedCharters []string) error {
+func validateCoverageAudit(audit *CoverageAudit, selectedCharters []string) error {
 	if err := validateRequiredText("stage4", "coverage_audit.overall_assessment", audit.OverallAssessment); err != nil {
 		return err
 	}
@@ -424,6 +442,13 @@ func validateCoverageAudit(audit CoverageAudit, selectedCharters []string) error
 	}
 	for i, fu := range audit.RecommendedFollowups {
 		if err := validateRequiredText("stage4", fmt.Sprintf("coverage_audit.recommended_followups[%d]", i), fu); err != nil {
+			return err
+		}
+	}
+	for i, rawQ := range audit.UnansweredTaskQuestions {
+		sanitized := SanitizeSingleLineRunes(rawQ, maxUnansweredTaskQuestionRunes)
+		audit.UnansweredTaskQuestions[i] = sanitized
+		if err := validateRequiredText("stage4", fmt.Sprintf("coverage_audit.unanswered_task_questions[%d]", i), sanitized); err != nil {
 			return err
 		}
 	}

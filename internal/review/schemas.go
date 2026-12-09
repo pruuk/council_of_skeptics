@@ -298,6 +298,11 @@ const rawStage4Schema = `{
         "recommended_followups": {
           "type": "array",
           "items": {"type": "string", "minLength": 1}
+        },
+        "unanswered_task_questions": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {"type": "string", "minLength": 1, "maxLength": 500}
         }
       }
     }

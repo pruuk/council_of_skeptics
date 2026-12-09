@@ -670,3 +670,65 @@ func TestBuildManifestSummaryTruncationPointerAndStage4UserPrompt(t *testing.T) 
 		t.Fatalf("Stage 4 user prompt missing Staging truncations or %q pointer:\n%s", truncationRuleTitle, s4User)
 	}
 }
+
+func TestBuildManifestSummary_PromptSourceAndStage4UnansweredQuestions(t *testing.T) {
+	m := evidence.Manifest{
+		Mode: evidence.ModeCAR,
+		StagedFiles: []evidence.StagedFile{
+			{
+				RelPath:        "rules/01-plan.md",
+				Role:           evidence.RoleRules,
+				Bytes:          256,
+				DisplayPath:    "docs/plans/m12-plan.md",
+				ExposeInPrompt: true,
+			},
+			{
+				RelPath:        "rules/02-ext.md",
+				Role:           evidence.RoleRules,
+				Bytes:          128,
+				DisplayPath:    "<external>/02-ext.md",
+				ExposeInPrompt: false,
+			},
+			{
+				RelPath:        "rules/03-redacted.md",
+				Role:           evidence.RoleRules,
+				Bytes:          512,
+				Redactions:     2,
+				DisplayPath:    "docs/specs/m12-spec.md",
+				ExposeInPrompt: true,
+			},
+		},
+		TotalBytes: 896,
+	}
+	summary, err := BuildManifestSummary(m)
+	if err != nil {
+		t.Fatalf("BuildManifestSummary: %v", err)
+	}
+	if !strings.Contains(summary, "rules/01-plan.md") || !strings.Contains(summary, "source: docs/plans/m12-plan.md") {
+		t.Fatalf("expected in-repo rule to include source: docs/plans/m12-plan.md, got:\n%s", summary)
+	}
+	if !strings.Contains(summary, "rules/03-redacted.md") || !strings.Contains(summary, "source: docs/specs/m12-spec.md") {
+		t.Fatalf("expected redacted in-repo rule to include source: docs/specs/m12-spec.md, got:\n%s", summary)
+	}
+	if strings.Contains(summary, "<external>/02-ext.md") {
+		t.Fatalf("external rule with ExposeInPrompt=false must NOT leak DisplayPath into manifest summary:\n%s", summary)
+	}
+	for _, line := range strings.Split(summary, "\n") {
+		if strings.Contains(line, "rules/02-ext.md") && strings.Contains(line, "source:") {
+			t.Fatalf("external rule line must NOT contain source:, got: %q", line)
+		}
+	}
+
+	// Stage 4 system prompt must mention unanswered_task_questions and remain <= 24 KiB.
+	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+		for _, tools := range []bool{false, true} {
+			p4 := BuildStage4SystemPrompt(mode, tools)
+			if !strings.Contains(p4, "unanswered_task_questions") {
+				t.Fatalf("BuildStage4SystemPrompt(%s, tools=%v) missing unanswered_task_questions guidance", mode, tools)
+			}
+		}
+		if err := ValidateStage4PromptBudget(mode); err != nil {
+			t.Fatalf("ValidateStage4PromptBudget(%s) failed: %v", mode, err)
+		}
+	}
+}

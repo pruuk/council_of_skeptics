@@ -117,10 +117,21 @@ type StageRequest struct {
 
 // StagedFile records metadata for a single file written into the staged workspace.
 type StagedFile struct {
-	RelPath    string
-	Role       string
-	Bytes      int64
-	Redactions int
+	RelPath        string
+	Role           string
+	Bytes          int64
+	Redactions     int
+	DisplayPath    string
+	ExposeInPrompt bool
+}
+
+// PromptSource returns the sanitized display path safe to include in LLM
+// prompts (InlinePack and BuildManifestSummary) when ExposeInPrompt is true.
+func (sf StagedFile) PromptSource() (string, bool) {
+	if sf.ExposeInPrompt && sf.DisplayPath != "" {
+		return sf.DisplayPath, true
+	}
+	return "", false
 }
 
 // ExcludedItem records a file or path skipped during staging and why.

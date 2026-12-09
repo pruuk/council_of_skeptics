@@ -411,22 +411,33 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	activeRoleIDs = append(activeRoleIDs, selectedCharterIDs...)
 	activeRoleIDs = append(activeRoleIDs, adjudicatorRoleID)
 
+	var ruleAliases map[string]string
+	for _, sf := range req.Workspace.Manifest.StagedFiles {
+		if sf.Role == evidence.RoleRules && sf.DisplayPath != "" {
+			if ruleAliases == nil {
+				ruleAliases = make(map[string]string)
+			}
+			ruleAliases[sf.RelPath] = sf.DisplayPath
+		}
+	}
+
 	res := Result{
-		Mode:          req.Mode,
-		TargetSummary: req.TargetSummary,
-		Provider:      summarizeProviders(activeRoleIDs, roleConfigs),
-		Model:         summarizeModels(activeRoleIDs, roleConfigs, observedModels),
-		Charters:      selectedCharterIDs,
-		Estimate:      req.Estimate,
-		Duration:      time.Since(start),
-		Warnings:      warnings,
-		Findings:      stage4Out.Findings,
-		Concerns:      stage4Out.Concerns,
-		Observations:  stage4Out.Observations,
-		Dismissed:     stage4Out.Dismissed,
+		Mode:              req.Mode,
+		TargetSummary:     req.TargetSummary,
+		Provider:          summarizeProviders(activeRoleIDs, roleConfigs),
+		Model:             summarizeModels(activeRoleIDs, roleConfigs, observedModels),
+		Charters:          selectedCharterIDs,
+		Estimate:          req.Estimate,
+		Duration:          time.Since(start),
+		Warnings:          warnings,
+		Findings:          stage4Out.Findings,
+		Concerns:          stage4Out.Concerns,
+		Observations:      stage4Out.Observations,
+		Dismissed:         stage4Out.Dismissed,
 		CoverageAudit:     stage4Out.CoverageAudit,
 		Flagged:           flagged,
 		SourceCharterByID: sourceCharters,
+		RuleAliases:       ruleAliases,
 	}
 	normRes, cappedIDs := normalizeResult(res)
 	if len(cappedIDs) > 0 {

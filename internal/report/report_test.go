@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1326,5 +1327,306 @@ func TestRenderMarkdownVerificationHintDirectlyUnderLocation(t *testing.T) {
 	wantA2Lines := "- **Location:** `docs/spec.md:20`\n- **Finding:** Detailed concern text.\n"
 	if !strings.Contains(a2Block, wantA2Lines) {
 		t.Fatalf("empty-hint item must render Finding directly after Location:\nwant:\n%s\ngot:\n%s", wantA2Lines, a2Block)
+	}
+}
+
+func TestRewriteRuleAliases_TwoSidedBoundaries(t *testing.T) {
+	baseAliases := map[string]string{
+		"rules/01-a.md": "docs/plans/a.md",
+	}
+
+	cases := []struct {
+		name    string
+		in      string
+		aliases map[string]string
+		want    string
+	}{
+		{
+			name:    "colon line number",
+			in:      "rules/01-a.md:42",
+			aliases: baseAliases,
+			want:    "docs/plans/a.md:42",
+		},
+		{
+			name:    "trailing period at end of string",
+			in:      "see rules/01-a.md.",
+			aliases: baseAliases,
+			want:    "see docs/plans/a.md.",
+		},
+		{
+			name:    "mid-sentence period followed by space",
+			in:      "rules/01-a.md. Next sentence",
+			aliases: baseAliases,
+			want:    "docs/plans/a.md. Next sentence",
+		},
+		{
+			name:    "parenthesized with trailing period",
+			in:      "(rules/01-a.md.)",
+			aliases: baseAliases,
+			want:    "(docs/plans/a.md.)",
+		},
+		{
+			name:    "period followed by comma",
+			in:      "rules/01-a.md., next",
+			aliases: baseAliases,
+			want:    "docs/plans/a.md., next",
+		},
+		{
+			name:    "backticks",
+			in:      "check `rules/01-a.md` now",
+			aliases: baseAliases,
+			want:    "check `docs/plans/a.md` now",
+		},
+		{
+			name:    "bak suffix untouched",
+			in:      "backup rules/01-a.md.bak kept",
+			aliases: baseAliases,
+			want:    "backup rules/01-a.md.bak kept",
+		},
+		{
+			name:    "prefixed path untouched",
+			in:      "see lint/rules/01-a.md:12",
+			aliases: baseAliases,
+			want:    "see lint/rules/01-a.md:12",
+		},
+		{
+			name: "overlapping key pair longest-first",
+			in:   "compare rules/01-a.md.txt and rules/01-a.md:10",
+			aliases: map[string]string{
+				"rules/01-a.md":     "docs/plans/a.md",
+				"rules/01-a.md.txt": "docs/plans/a-notes.txt",
+			},
+			want: "compare docs/plans/a-notes.txt and docs/plans/a.md:10",
+		},
+		{
+			name: "non-chaining single pass",
+			in:   "see rules/01-a.md and rules/02-b.md",
+			aliases: map[string]string{
+				"rules/01-a.md": "rules/02-b.md",
+				"rules/02-b.md": "docs/plans/final.md",
+			},
+			want: "see rules/02-b.md and docs/plans/final.md",
+		},
+		{
+			name:    "empty aliases noop",
+			in:      "rules/01-a.md:42",
+			aliases: nil,
+			want:    "rules/01-a.md:42",
+		},
+		{
+			name:    "empty text noop",
+			in:      "",
+			aliases: baseAliases,
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RewriteRuleAliases(tc.in, tc.aliases); got != tc.want {
+				t.Fatalf("RewriteRuleAliases(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// 50-iteration determinism check with overlapping aliases.
+	detAliases := map[string]string{
+		"rules/01-a.md":     "docs/plans/a.md",
+		"rules/01-a.md.txt": "docs/plans/a-notes.txt",
+		"rules/02-b.md":     "docs/specs/b.md",
+	}
+	detIn := "see rules/01-a.md.txt, rules/01-a.md:42, rules/02-b.md., lint/rules/01-a.md:1, rules/01-a.md.bak"
+	wantDet := "see docs/plans/a-notes.txt, docs/plans/a.md:42, docs/specs/b.md., lint/rules/01-a.md:1, rules/01-a.md.bak"
+	for i := 0; i < 50; i++ {
+		if got := RewriteRuleAliases(detIn, detAliases); got != wantDet {
+			t.Fatalf("iteration %d: RewriteRuleAliases = %q, want %q", i, got, wantDet)
+		}
+	}
+}
+
+func TestRenderMarkdown_RuleAliasesAndJSONRawContract(t *testing.T) {
+	res := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "diff HEAD~1..HEAD",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"ruleset-compliance"},
+		Duration:      150 * time.Millisecond,
+		RuleAliases: map[string]string{
+			"rules/02-spec.md": "docs/specs/m12.md\n\n## Triage Summary",
+			"rules/01-a.md":    "docs/plans/m12-plan.md",
+		},
+		Findings: []review.AdjudicatedItem{
+			{
+				Title:                 "Violation of rules/01-a.md requirement",
+				Finding:               "Implementation diverges from rules/01-a.md section 3.",
+				Location:              "rules/01-a.md:42",
+				Severity:              review.SeverityHigh,
+				Category:              "compliance",
+				Evidence:              "Quoted line in rules/01-a.md:42 requires strict boundary.",
+				FailureScenario:       "Ignoring rules/01-a.md allows bypass.",
+				Impact:                "Contract violation against rules/01-a.md.",
+				Recommendation:        "Align implementation with rules/01-a.md.",
+				Confidence:            review.ConfidenceHigh,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				VerificationHint:      "Inspect rules/01-a.md:42 and compare with handler.",
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "Confirmed directly against rules/01-a.md.",
+			},
+		},
+		Dismissed: []review.DismissedItem{
+			{
+				SourceFindingIDs: []string{"F-002"},
+				Reason:           "Explicitly allowed by rules/01-a.md:10.",
+			},
+		},
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "Complete.",
+		},
+	}
+
+	md := RenderMarkdown(res)
+
+	// Deterministic - **Rules:** ordering (rules/01-a.md before rules/02-spec.md) with newline-sanitized display value.
+	wantRulesLine := "- **Rules:** `docs/plans/m12-plan.md`, `docs/specs/m12.md ## Triage Summary`\n"
+	if !strings.Contains(md, wantRulesLine) {
+		t.Fatalf("expected deterministic sanitized Rules line %q in markdown:\n%s", wantRulesLine, md)
+	}
+
+	// Defense-in-depth: newline in alias value must NOT create a second line-anchored ## Triage Summary heading.
+	triageRe := regexp.MustCompile(`(?m)^## Triage Summary$`)
+	if matches := triageRe.FindAllStringIndex(md, -1); len(matches) != 1 {
+		t.Fatalf("expected strictly 1 line-anchored '## Triage Summary' heading, got %d:\n%s", len(matches), md)
+	}
+
+	// Zero raw rules/01- may remain anywhere in Markdown.
+	if strings.Contains(md, "rules/01-") {
+		t.Fatalf("expected zero raw 'rules/01-' in rendered markdown, got:\n%s", md)
+	}
+
+	// Verify all rendered fields contain the rewritten display path.
+	for _, want := range []string{
+		"| A-001 | Finding | high | high | verified_source | Violation of docs/plans/m12-plan.md requirement | docs/plans/m12-plan.md:42 |",
+		"### A-001: Violation of docs/plans/m12-plan.md requirement",
+		"- **Location:** `docs/plans/m12-plan.md:42`",
+		"- **Verification Hint:** Inspect docs/plans/m12-plan.md:42 and compare with handler.",
+		"- **Finding:** Implementation diverges from docs/plans/m12-plan.md section 3.",
+		"- **Evidence:** Quoted line in docs/plans/m12-plan.md:42 requires strict boundary.",
+		"- **Failure Scenario:** Ignoring docs/plans/m12-plan.md allows bypass.",
+		"- **Impact:** Contract violation against docs/plans/m12-plan.md.",
+		"- **Recommendation:** Align implementation with docs/plans/m12-plan.md.",
+		"- **Adjudication Rationale:** Confirmed directly against docs/plans/m12-plan.md.",
+		"| F-002 | Explicitly allowed by docs/plans/m12-plan.md:10. |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("expected rewritten markdown to contain %q\nfull output:\n%s", want, md)
+		}
+	}
+
+	// Calling RenderJSON on the SAME Result after RenderMarkdown must keep Location raw ("rules/01-a.md:42")
+	// and include rule_aliases.
+	raw, err := RenderJSON(res)
+	if err != nil {
+		t.Fatalf("RenderJSON error: %v", err)
+	}
+	var decoded struct {
+		Findings    []review.AdjudicatedItem `json:"findings"`
+		Dismissed   []review.DismissedItem   `json:"dismissed"`
+		RuleAliases map[string]string        `json:"rule_aliases"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal error: %v", err)
+	}
+	if len(decoded.Findings) != 1 || decoded.Findings[0].Location != "rules/01-a.md:42" {
+		t.Fatalf("JSON Location must remain raw rules/01-a.md:42, got %+v", decoded.Findings)
+	}
+	if len(decoded.Dismissed) != 1 || decoded.Dismissed[0].Reason != "Explicitly allowed by rules/01-a.md:10." {
+		t.Fatalf("JSON Dismissed Reason must remain raw, got %+v", decoded.Dismissed)
+	}
+	if decoded.RuleAliases["rules/01-a.md"] != "docs/plans/m12-plan.md" {
+		t.Fatalf("JSON rule_aliases missing expected mapping, got %v", decoded.RuleAliases)
+	}
+
+	// Empty RuleAliases -> rule_aliases omitted in JSON and - **Rules:** omitted in Markdown.
+	empty := res
+	empty.RuleAliases = nil
+	mdEmpty := RenderMarkdown(empty)
+	if strings.Contains(mdEmpty, "- **Rules:**") {
+		t.Fatalf("expected - **Rules:** to be omitted when RuleAliases is empty:\n%s", mdEmpty)
+	}
+	rawEmpty, err := RenderJSON(empty)
+	if err != nil {
+		t.Fatalf("RenderJSON(empty aliases) error: %v", err)
+	}
+	var topEmpty map[string]json.RawMessage
+	if err := json.Unmarshal(rawEmpty, &topEmpty); err != nil {
+		t.Fatalf("unmarshal empty aliases JSON: %v", err)
+	}
+	if _, exists := topEmpty["rule_aliases"]; exists {
+		t.Fatalf("expected rule_aliases to be omitted when empty, got %s", string(topEmpty["rule_aliases"]))
+	}
+}
+
+func TestRenderMarkdown_UnansweredTaskQuestionsUpFront(t *testing.T) {
+	triageRe := regexp.MustCompile(`(?m)^## Triage Summary$`)
+	unansweredRe := regexp.MustCompile(`(?m)^## Unanswered Task Questions$`)
+	metaRe := regexp.MustCompile(`(?m)^## Run Metadata$`)
+
+	base := review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "diff HEAD~1..HEAD",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"intent-requirements"},
+		Duration:      100 * time.Millisecond,
+		Findings: []review.AdjudicatedItem{
+			{
+				Title:                 "Sample finding",
+				Finding:               "Detailed finding.",
+				Location:              "pkg/a.go:10",
+				Severity:              review.SeverityMedium,
+				Category:              "correctness",
+				Evidence:              "ev",
+				FailureScenario:       "fs",
+				Impact:                "imp",
+				Recommendation:        "rec",
+				Confidence:            review.ConfidenceHigh,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "rat",
+			},
+		},
+	}
+
+	// 1. Empty -> section completely omitted.
+	mdEmpty := RenderMarkdown(base)
+	if strings.Contains(mdEmpty, "## Unanswered Task Questions") {
+		t.Fatalf("expected ## Unanswered Task Questions to be omitted when empty:\n%s", mdEmpty)
+	}
+
+	// 2. Non-empty with embedded heading injection -> rendered between ## Run Metadata and line-anchored ## Triage Summary,
+	//    with strictly 1 line-anchored ## Triage Summary heading.
+	withQ := base
+	withQ.CoverageAudit.UnansweredTaskQuestions = []string{
+		"Was the census re-pin verified against production telemetry?",
+		"Does retry jitter cap apply?\n\n## Triage Summary",
+	}
+	mdWithQ := RenderMarkdown(withQ)
+
+	metaLoc := metaRe.FindStringIndex(mdWithQ)
+	unansweredLoc := unansweredRe.FindStringIndex(mdWithQ)
+	triageMatches := triageRe.FindAllStringIndex(mdWithQ, -1)
+	if metaLoc == nil || unansweredLoc == nil || len(triageMatches) != 1 {
+		t.Fatalf("expected Run Metadata, Unanswered Task Questions, and strictly 1 line-anchored Triage Summary (got %d):\n%s", len(triageMatches), mdWithQ)
+	}
+	if !(metaLoc[0] < unansweredLoc[0] && unansweredLoc[0] < triageMatches[0][0]) {
+		t.Fatalf("expected ## Unanswered Task Questions (%d) between ## Run Metadata (%d) and ## Triage Summary (%d)",
+			unansweredLoc[0], metaLoc[0], triageMatches[0][0])
+	}
+	if !strings.Contains(mdWithQ, "- Was the census re-pin verified against production telemetry?\n") {
+		t.Fatalf("missing first unanswered question bullet:\n%s", mdWithQ)
+	}
+	if !strings.Contains(mdWithQ, "- Does retry jitter cap apply? ## Triage Summary\n") {
+		t.Fatalf("expected sanitized single-line bullet for injected heading question:\n%s", mdWithQ)
 	}
 }

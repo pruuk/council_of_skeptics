@@ -82,6 +82,7 @@ func normalizeResult(res Result) (Result, []string) {
 		out.Flagged = append([]FlaggedOutput(nil), res.Flagged...)
 	}
 	out.SourceCharterByID = cloneStringMap(res.SourceCharterByID)
+	out.RuleAliases = cloneStringMap(res.RuleAliases)
 
 	return out, cappedIDs
 }
@@ -220,6 +221,9 @@ func normalizeCoverageAudit(audit CoverageAudit, charterOrder []string) Coverage
 		OverallAssessment:    audit.OverallAssessment,
 		BlindSpots:           cloneStringSlice(audit.BlindSpots),
 		RecommendedFollowups: cloneStringSlice(audit.RecommendedFollowups),
+	}
+	if len(audit.UnansweredTaskQuestions) > 0 {
+		out.UnansweredTaskQuestions = cloneStringSlice(audit.UnansweredTaskQuestions)
 	}
 	if len(audit.CharterCoverage) == 0 {
 		out.CharterCoverage = []CharterCoverage{}

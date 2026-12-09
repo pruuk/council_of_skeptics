@@ -761,14 +761,14 @@ func (r *safeGitRunner) Diff(ctx context.Context, repoRoot, spec string, maxByte
 	var args []string
 	switch spec {
 	case "staged":
-		args = []string{"diff", "--cached", "--no-ext-diff", "--no-textconv"}
+		args = []string{"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"}
 	case "working":
-		args = []string{"diff", "--no-ext-diff", "--no-textconv"}
+		args = []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"}
 	default:
 		if err := validateDiffRef(spec); err != nil {
 			return nil, err
 		}
-		args = []string{"diff", "--no-ext-diff", "--no-textconv", spec}
+		args = []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", spec}
 	}
 
 	args = append(args, "--", ".")

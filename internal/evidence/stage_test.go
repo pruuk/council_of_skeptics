@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
@@ -447,10 +449,13 @@ func TestStageCARNonGitGitignore(t *testing.T) {
 	defer ws.Close()
 
 	paths := stagedPaths(ws.Manifest)
-	for _, want := range []string{"repo/app.go", "repo/keep.log", "repo/sub/root_only.txt"} {
+	for _, want := range []string{"targets/01-app.go", "repo/keep.log", "repo/sub/root_only.txt"} {
 		if !containsString(paths, want) {
 			t.Errorf("expected %q in non-git CAR manifest, got: %v", want, paths)
 		}
+	}
+	if containsString(paths, "repo/app.go") {
+		t.Errorf("explicit target app.go should not be double-staged as repo/app.go, got: %v", paths)
 	}
 	for _, unwanted := range []string{
 		"repo/sub/app.log",
@@ -787,6 +792,781 @@ func TestStageAndStageEmptyReadOnlyFailClosedOnReviewerCred(t *testing.T) {
 			}
 			t.Fatalf("Stage: got %v, want ErrIsolation", err)
 		}
+	})
+}
+
+func TestStageCAR_DiffPrioritySixTierOrdering(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a_full_six_tiers_and_doc_truncation", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "web", "app.go"), "package web\n// v1\n")
+		mustWriteFile(t, filepath.Join(repo, "web", "context.md"), "# web context\n")
+		mustWriteFile(t, filepath.Join(repo, "web", "sibling.go"), "package web\nfunc Sib() {}\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "sub", "context.md"), "# sub context\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "svc.go"), "package internal\nfunc Svc() {}\n")
+		for i := 0; i < 10; i++ {
+			mustWriteFile(t, filepath.Join(repo, "docs", "specs", "completed", fmt.Sprintf("spec_%02d.md", i)), fmt.Sprintf("# spec %02d\n", i))
+		}
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		// Modify web/app.go so working diff touches web/app.go (dir: web).
+		mustWriteFile(t, filepath.Join(repo, "web", "app.go"), "package web\n// v2\n")
+
+		caps := DefaultCaps()
+		// 1 diff + 5 non-doc/context tiers + 2 docs = 8 staged files; remaining 8 docs must truncate.
+		caps.MaxStagedFiles = 8
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			DiffSpec: "working",
+			Caps:     caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"diff/changes.patch",
+			"repo/web/app.go",                      // tier 1: diffTouchedFiles
+			"repo/web/context.md",                  // tier 2: priorityContext
+			"repo/web/sibling.go",                  // tier 3: touchedDirSourceSiblings
+			"repo/internal/sub/context.md",         // tier 4: otherContext
+			"repo/internal/svc.go",                 // tier 5: otherSourceFiles
+			"repo/docs/specs/completed/spec_00.md", // tier 6: otherDocFiles
+			"repo/docs/specs/completed/spec_01.md", // tier 6: otherDocFiles
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("6-tier staged order mismatch:\n got: %v\nwant: %v", got, want)
+		}
+		if len(ws.Manifest.Truncations) == 0 {
+			t.Fatalf("expected truncation warning for remaining doc files")
+		}
+	})
+
+	t.Run("b_diff_touching_doc_dir_keeps_untouched_doc_siblings_in_tier_6", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "docs", "specs", "completed", "m10.md"), "# m10 untouched sibling\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "specs", "completed", "m11.md"), "# m11 v1\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "svc.go"), "package internal\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		// Touch only docs/specs/completed/m11.md.
+		mustWriteFile(t, filepath.Join(repo, "docs", "specs", "completed", "m11.md"), "# m11 v2\n")
+
+		caps := DefaultCaps()
+		// 1 diff + 1 exact diff-touched doc (tier 1) + 1 source file (tier 5) = 3; m10.md (tier 6) must be truncated.
+		caps.MaxStagedFiles = 3
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			DiffSpec: "working",
+			Caps:     caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"diff/changes.patch",
+			"repo/docs/specs/completed/m11.md", // tier 1: exact diff-touched doc
+			"repo/internal/svc.go",             // tier 5: source ahead of untouched doc sibling
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("doc-dir diff order mismatch:\n got: %v\nwant: %v", got, want)
+		}
+		if containsString(got, "repo/docs/specs/completed/m10.md") {
+			t.Fatalf("untouched doc sibling m10.md must stay in tier 6 behind internal/svc.go; got %v", got)
+		}
+	})
+
+	t.Run("c_diff_touching_root_file_does_not_pull_docs_into_tier_3", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "go.mod"), "module example.com/test\n\ngo 1.24\n")
+		mustWriteFile(t, filepath.Join(repo, "README.md"), "# root readme\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "specs", "completed", "a.md"), "# archived\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "svc.go"), "package internal\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		// Touch root-level go.mod so "." is in touchedDirs.
+		mustWriteFile(t, filepath.Join(repo, "go.mod"), "module example.com/test\n\ngo 1.24.1\n")
+
+		caps := DefaultCaps()
+		caps.MaxStagedFiles = 3
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			DiffSpec: "working",
+			Caps:     caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"diff/changes.patch",
+			"repo/go.mod",
+			"repo/internal/svc.go",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("root-file diff order mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("d_explicit_target_inside_repo_also_touched_by_diff_not_double_staged", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "web", "app.go"), "package web\n// v1\n")
+		mustWriteFile(t, filepath.Join(repo, "web", "sibling.go"), "package web\n// sib\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		mustWriteFile(t, filepath.Join(repo, "web", "app.go"), "package web\n// v2\n")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			DiffSpec: "working",
+			Targets:  []string{filepath.Join(repo, "web", "app.go")},
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		if !containsString(got, "targets/01-app.go") {
+			t.Fatalf("expected explicit target targets/01-app.go in manifest, got %v", got)
+		}
+		if containsString(got, "repo/web/app.go") {
+			t.Fatalf("explicit target web/app.go must NOT be double-staged as repo/web/app.go, got %v", got)
+		}
+		if !containsString(got, "repo/web/sibling.go") {
+			t.Fatalf("expected sibling repo/web/sibling.go in manifest, got %v", got)
+		}
+	})
+
+	t.Run("e_directory_target_inside_repo_not_double_staged", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "web", "app.go"), "package web\n// app\n")
+		mustWriteFile(t, filepath.Join(repo, "web", "sub", "util.go"), "package sub\n// util\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "svc.go"), "package internal\n// svc\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{filepath.Join(repo, "web")},
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR with directory target failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		if !containsString(got, "targets/01-web/app.go") {
+			t.Fatalf("expected targets/01-web/app.go in manifest, got %v", got)
+		}
+		if !containsString(got, "targets/01-web/sub/util.go") {
+			t.Fatalf("expected targets/01-web/sub/util.go in manifest, got %v", got)
+		}
+		for _, p := range got {
+			if strings.HasPrefix(p, "repo/web/") {
+				t.Fatalf("directory target file must NOT be double-staged under repo/web/: found %q in %v", p, got)
+			}
+		}
+		if !containsString(got, "repo/internal/svc.go") {
+			t.Fatalf("expected surrounding repo/internal/svc.go in manifest, got %v", got)
+		}
+	})
+
+	t.Run("f_in_repo_rule_not_double_staged_even_when_modified_in_diff", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		rulePath := filepath.Join(repo, "docs", "plans", "m12-plan.md")
+		mustWriteFile(t, rulePath, "# Plan v1\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "svc.go"), "package internal\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		// Modify the in-repo rule so it also appears in the working diff.
+		mustWriteFile(t, rulePath, "# Plan v2\n")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			DiffSpec: "working",
+			Rules:    []string{rulePath},
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR with modified in-repo rule failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		if !containsString(got, "rules/01-m12-plan.md") {
+			t.Fatalf("expected rules/01-m12-plan.md in manifest, got %v", got)
+		}
+		if containsString(got, "repo/docs/plans/m12-plan.md") {
+			t.Fatalf("in-repo rule must NOT be double-staged as repo/docs/plans/m12-plan.md, got %v", got)
+		}
+		if !containsString(got, "repo/internal/svc.go") {
+			t.Fatalf("expected surrounding repo/internal/svc.go in manifest, got %v", got)
+		}
+	})
+
+	t.Run("g_mnemonic_prefix_pinned_to_ab_for_tier_1", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		runGitTest(t, repo, "config", "diff.mnemonicPrefix", "true")
+		mustWriteFile(t, filepath.Join(repo, "aaa", "other.go"), "package aaa\n")
+		mustWriteFile(t, filepath.Join(repo, "zzz", "mod.go"), "package zzz\n// v1\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		mustWriteFile(t, filepath.Join(repo, "zzz", "mod.go"), "package zzz\n// v2\n")
+
+		caps := DefaultCaps()
+		// 1 diff + 1 tier-1 modified file (zzz/mod.go); aaa/other.go is tier 5 and must truncate.
+		caps.MaxStagedFiles = 2
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			DiffSpec: "working",
+			Caps:     caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR with diff.mnemonicPrefix=true failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{"diff/changes.patch", "repo/zzz/mod.go"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mnemonicPrefix CAR tier-1 mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+}
+
+func TestIsRepoDocPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"docs/a.go", true},
+		{"Docs/x.go", true},
+		{"sub/doc/guide.go", true},
+		{"src/DOC/y.go", true},
+		{"internal/docker/x.go", false},
+		{"mydocs/x.go", false},
+		{"requirements.txt", false},
+		{"CMakeLists.txt", false},
+		{"README.MD", true},
+		{"guide.markdown", true},
+		{"notes.rst", true},
+		{"manual.adoc", true},
+	}
+	for _, tc := range cases {
+		if got := isRepoDocPath(tc.path); got != tc.want {
+			t.Errorf("isRepoDocPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestParseDiffTouchedPaths(t *testing.T) {
+	cases := []struct {
+		name      string
+		diff      string
+		wantFiles []string
+		wantDirs  []string
+	}{
+		{
+			name: "standard_plus_header",
+			diff: "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n",
+			wantFiles: []string{"pkg/a.go"},
+			wantDirs:  []string{"pkg"},
+		},
+		{
+			name: "deleted_file_minus_header_and_dev_null",
+			diff: "diff --git a/x/old.go b/x/old.go\n--- a/x/old.go\n+++ /dev/null\n",
+			wantFiles: []string{"x/old.go"},
+			wantDirs:  []string{"x"},
+		},
+		{
+			name: "unquoted_space_path",
+			diff: "+++ b/web/My Page.tsx\n",
+			wantFiles: []string{"web/My Page.tsx"},
+			wantDirs:  []string{"web"},
+		},
+		{
+			name: "c_quoted_space_path_and_tab_timestamp",
+			diff: "+++ \"b/web/My Page.tsx\"\t2026-12-09 12:00:00 +0000\n",
+			wantFiles: []string{"web/My Page.tsx"},
+			wantDirs:  []string{"web"},
+		},
+		{
+			name: "unquoted_tab_timestamp",
+			diff: "+++ b/internal/svc.go\t2026-12-09 12:00:00 +0000\n",
+			wantFiles: []string{"internal/svc.go"},
+			wantDirs:  []string{"internal"},
+		},
+		{
+			name: "rename_from_and_rename_to",
+			diff: "diff --git a/old/a.go b/new/b.go\nrename from old/a.go\nrename to new/b.go\n",
+			wantFiles: []string{"new/b.go", "old/a.go"},
+			wantDirs:  []string{"new", "old"},
+		},
+		{
+			name:      "diff_git_quoted_and_dev_null_only",
+			diff:      "diff --git \"a/dir/Two Words.go\" \"b/dir/Two Words.go\"\n--- /dev/null\n+++ /dev/null\n",
+			wantFiles: []string{"dir/Two Words.go"},
+			wantDirs:  []string{"dir"},
+		},
+		{
+			name:      "diff_git_ambiguous_space_b_slash_ignored_when_minus_plus_present",
+			diff:      "diff --git a/d b/x.go b/d b/x.go\n--- a/d b/x.go\n+++ b/d b/x.go\n",
+			wantFiles: []string{"d b/x.go"},
+			wantDirs:  []string{"d b"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotFiles, gotDirs := parseDiffTouchedPaths([]byte(tc.diff))
+			if !reflect.DeepEqual(gotFiles, tc.wantFiles) {
+				t.Errorf("files = %v, want %v", gotFiles, tc.wantFiles)
+			}
+			if !reflect.DeepEqual(gotDirs, tc.wantDirs) {
+				t.Errorf("dirs = %v, want %v", gotDirs, tc.wantDirs)
+			}
+		})
+	}
+}
+
+func TestStageCAR_DiffTouchedNegativeTrustBoundaries(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "init")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test User")
+
+	const (
+		sentinelOutside  = "SENTINEL_OUTSIDE_ESCAPE_9182"
+		sentinelDotEnv   = "SENTINEL_DOTENV_SECRET_4419"
+		sentinelExcluded = "SENTINEL_EXCLUDED_GLOB_7731"
+		sentinelSymlink  = "SENTINEL_SYMLINK_ESCAPE_6620"
+		sentinelDeleted  = "SENTINEL_DELETED_FILE_5510"
+	)
+
+	// 1. ../outside.txt on disk outside repo
+	outsideFile := filepath.Join(parent, "outside.txt")
+	mustWriteFile(t, outsideFile, sentinelOutside+"\n")
+
+	// 2. .env on disk inside repo
+	mustWriteFile(t, filepath.Join(repo, ".env"), "SECRET="+sentinelDotEnv+"\n")
+
+	// 3. excluded glob file on disk inside repo
+	mustWriteFile(t, filepath.Join(repo, "excluded", "skip.gen.go"), "package excluded\n// "+sentinelExcluded+"\n")
+
+	// 4. deleted tracked file
+	mustWriteFile(t, filepath.Join(repo, "deleted_gone.go"), "package main\n// "+sentinelDeleted+"\n")
+
+	// Normal file
+	mustWriteFile(t, filepath.Join(repo, "ok.go"), "package main\n// v1\n")
+
+	runGitTest(t, repo, "add", "ok.go", "excluded/skip.gen.go", "deleted_gone.go")
+	runGitTest(t, repo, "commit", "-m", "initial")
+
+	// Delete deleted_gone.go on disk.
+	if err := os.Remove(filepath.Join(repo, "deleted_gone.go")); err != nil {
+		t.Fatal(err)
+	}
+	// Modify ok.go.
+	mustWriteFile(t, filepath.Join(repo, "ok.go"), "package main\n// v2\n")
+
+	// 5. Escaping symlink (or NTFS junction on Windows) pointing to outside sentinel.
+	escapeRel := ""
+	outsideSymFile := filepath.Join(parent, "sym_secret.txt")
+	mustWriteFile(t, outsideSymFile, sentinelSymlink+"\n")
+	if err := os.Symlink(outsideSymFile, filepath.Join(repo, "escape_link.txt")); err == nil {
+		escapeRel = "escape_link.txt"
+	} else if runtime.GOOS == "windows" {
+		juncDir := filepath.Join(parent, "junc_target")
+		mustWriteFile(t, filepath.Join(juncDir, "junc_secret.txt"), sentinelSymlink+"\n")
+		juncPath := filepath.Join(repo, "escape_junc")
+		cmd := exec.Command("cmd", "/c", "mklink", "/J", juncPath, juncDir)
+		if out, jErr := cmd.CombinedOutput(); jErr != nil {
+			t.Fatalf("mklink /J failed: %v\n%s", jErr, string(out))
+		}
+		defer os.Remove(juncPath)
+		escapeRel = "escape_junc/junc_secret.txt"
+	} else {
+		t.Fatalf("os.Symlink failed: %v", err)
+	}
+
+	// Build a stager directly targeting repo with s.touchedFiles populated from an
+	// adversarial diff referencing ALL 5 negative trust-boundary paths.
+	canonRepo, err := CanonicalizePath(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := t.TempDir()
+	s := &stager{
+		wsDir:                  wsDir,
+		caps:                   DefaultCaps(),
+		manifest:               Manifest{Mode: ModeCAR},
+		canonRepoRoot:          canonRepo,
+		touchedDirs:            map[string]struct{}{".": {}, "excluded": {}},
+		touchedFiles:           make(map[string]struct{}),
+		explicitTargetRelPaths: make(map[string]struct{}),
+		git:                    newSafeGitRunner(RootPolicy{}),
+	}
+	adversarialPaths := []string{
+		"../outside.txt",
+		".env",
+		"excluded/skip.gen.go",
+		escapeRel,
+		"deleted_gone.go",
+	}
+	for _, p := range adversarialPaths {
+		s.touchedFiles[p] = struct{}{}
+	}
+	s.touchedFiles["ok.go"] = struct{}{}
+
+	if err := s.stageCARRepoContext(ctx, canonRepo, []string{"*.gen.go"}); err != nil {
+		t.Fatalf("stageCARRepoContext failed: %v", err)
+	}
+
+	ws := &StagedWorkspace{
+		Dir:                   wsDir,
+		Mode:                  ModeCAR,
+		Manifest:              s.manifest,
+		defaultMaxInlineBytes: DefaultCaps().MaxInlineBytes,
+	}
+
+	for _, sf := range ws.Manifest.StagedFiles {
+		for _, forbidden := range []string{"outside.txt", ".env", "skip.gen.go", "escape_link", "escape_junc", "deleted_gone.go"} {
+			if strings.Contains(sf.RelPath, forbidden) {
+				t.Errorf("forbidden path %q was staged as %q (role=%s)", forbidden, sf.RelPath, sf.Role)
+			}
+		}
+	}
+	if !containsString(stagedPaths(ws.Manifest), "repo/ok.go") {
+		t.Fatalf("expected repo/ok.go to be staged, got %v", stagedPaths(ws.Manifest))
+	}
+
+	pack, err := ws.InlinePack(64 << 10)
+	if err != nil {
+		t.Fatalf("InlinePack failed: %v", err)
+	}
+	for _, sentinel := range []string{sentinelOutside, sentinelDotEnv, sentinelExcluded, sentinelSymlink, sentinelDeleted} {
+		if strings.Contains(pack.Text, sentinel) {
+			t.Errorf("sentinel %q leaked into InlinePack output", sentinel)
+		}
+	}
+}
+
+func TestStageRules_DisplayPathAndPromptPrivacy(t *testing.T) {
+	ctx := context.Background()
+
+	// Helper to find the first RoleRules entry.
+	findRules := func(t *testing.T, m Manifest) []StagedFile {
+		t.Helper()
+		var out []StagedFile
+		for _, sf := range m.StagedFiles {
+			if sf.Role == RoleRules {
+				out = append(out, sf)
+			}
+		}
+		return out
+	}
+
+	t.Run("1_in_repo_rule", func(t *testing.T) {
+		repo := t.TempDir()
+		ruleFile := filepath.Join(repo, "docs", "plans", "m12-plan.md")
+		targetFile := filepath.Join(repo, "app.go")
+		mustWriteFile(t, ruleFile, "# Plan Rule\n")
+		mustWriteFile(t, targetFile, "package app\n")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{targetFile},
+			Rules:    []string{ruleFile},
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		rules := findRules(t, ws.Manifest)
+		if len(rules) != 1 {
+			t.Fatalf("expected 1 rule, got %d", len(rules))
+		}
+		if rules[0].DisplayPath != "docs/plans/m12-plan.md" {
+			t.Errorf("DisplayPath = %q, want %q", rules[0].DisplayPath, "docs/plans/m12-plan.md")
+		}
+		if !rules[0].ExposeInPrompt {
+			t.Errorf("ExposeInPrompt = false, want true")
+		}
+		if src, ok := rules[0].PromptSource(); !ok || src != "docs/plans/m12-plan.md" {
+			t.Errorf("PromptSource() = (%q, %v), want (%q, true)", src, ok, "docs/plans/m12-plan.md")
+		}
+		pack, err := ws.InlinePack(64 << 10)
+		if err != nil {
+			t.Fatalf("InlinePack failed: %v", err)
+		}
+		if !strings.Contains(pack.Text, "source: docs/plans/m12-plan.md") {
+			t.Errorf("expected source: docs/plans/m12-plan.md in InlinePack:\n%s", pack.Text)
+		}
+	})
+
+	t.Run("2_bar_without_repo", func(t *testing.T) {
+		dir := t.TempDir()
+		ruleFile := filepath.Join(dir, "bar_rule.md")
+		targetFile := filepath.Join(dir, "target.md")
+		mustWriteFile(t, ruleFile, "# BAR Rule\n")
+		mustWriteFile(t, targetFile, "# Target\n")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:    ModeBAR,
+			Targets: []string{targetFile},
+			Rules:   []string{ruleFile},
+		})
+		if err != nil {
+			t.Fatalf("Stage BAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		rules := findRules(t, ws.Manifest)
+		if len(rules) != 1 {
+			t.Fatalf("expected 1 rule, got %d", len(rules))
+		}
+		if rules[0].ExposeInPrompt {
+			t.Errorf("BAR rule must have ExposeInPrompt=false")
+		}
+		if _, ok := rules[0].PromptSource(); ok {
+			t.Errorf("BAR rule PromptSource() must be false")
+		}
+		pack, err := ws.InlinePack(64 << 10)
+		if err != nil {
+			t.Fatalf("InlinePack failed: %v", err)
+		}
+		if strings.Contains(pack.Text, "source:") {
+			t.Errorf("BAR rule must NOT emit source: in InlinePack:\n%s", pack.Text)
+		}
+		if strings.Contains(pack.Text, dir) || strings.Contains(pack.Text, filepath.ToSlash(dir)) {
+			t.Errorf("host path leaked into InlinePack:\n%s", pack.Text)
+		}
+	})
+
+	t.Run("3_external_rule_under_cwd", func(t *testing.T) {
+		cwdDir := t.TempDir()
+		repo := filepath.Join(cwdDir, "subrepo")
+		extRule := filepath.Join(cwdDir, "shared_rules", "ext.md")
+		targetFile := filepath.Join(repo, "app.go")
+		mustWriteFile(t, extRule, "# External CWD Rule\n")
+		mustWriteFile(t, targetFile, "package app\n")
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(cwdDir); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWD) }()
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{targetFile},
+			Rules:    []string{extRule},
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		rules := findRules(t, ws.Manifest)
+		if len(rules) != 1 {
+			t.Fatalf("expected 1 rule, got %d", len(rules))
+		}
+		if rules[0].DisplayPath != "shared_rules/ext.md" {
+			t.Errorf("DisplayPath = %q, want %q", rules[0].DisplayPath, "shared_rules/ext.md")
+		}
+		if rules[0].ExposeInPrompt {
+			t.Errorf("external rule under cwd must have ExposeInPrompt=false")
+		}
+		pack, err := ws.InlinePack(64 << 10)
+		if err != nil {
+			t.Fatalf("InlinePack failed: %v", err)
+		}
+		if strings.Contains(pack.Text, "source:") {
+			t.Errorf("external rule must NOT emit source: in InlinePack:\n%s", pack.Text)
+		}
+	})
+
+	t.Run("4_external_absolute_rule_outside_cwd", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := t.TempDir()
+		extRule := filepath.Join(outside, "secret_plan.md")
+		targetFile := filepath.Join(repo, "app.go")
+		mustWriteFile(t, extRule, "# Outside Rule\n")
+		mustWriteFile(t, targetFile, "package app\n")
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repo); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWD) }()
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{targetFile},
+			Rules:    []string{extRule},
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		rules := findRules(t, ws.Manifest)
+		if len(rules) != 1 {
+			t.Fatalf("expected 1 rule, got %d", len(rules))
+		}
+		if rules[0].DisplayPath != "<external>/01-secret_plan.md" {
+			t.Errorf("DisplayPath = %q, want %q", rules[0].DisplayPath, "<external>/01-secret_plan.md")
+		}
+		if rules[0].ExposeInPrompt {
+			t.Errorf("external rule outside cwd must have ExposeInPrompt=false")
+		}
+		if strings.Contains(rules[0].DisplayPath, outside) || strings.Contains(rules[0].DisplayPath, filepath.ToSlash(outside)) {
+			t.Errorf("absolute host path leaked into DisplayPath: %q", rules[0].DisplayPath)
+		}
+		pack, err := ws.InlinePack(64 << 10)
+		if err != nil {
+			t.Fatalf("InlinePack failed: %v", err)
+		}
+		if strings.Contains(pack.Text, outside) || strings.Contains(pack.Text, filepath.ToSlash(outside)) || strings.Contains(pack.Text, "source:") {
+			t.Errorf("external host path or source leaked into InlinePack:\n%s", pack.Text)
+		}
+	})
+
+	t.Run("5_two_external_rules_duplicate_basename", func(t *testing.T) {
+		repo := t.TempDir()
+		extA := filepath.Join(t.TempDir(), "plan.md")
+		extB := filepath.Join(t.TempDir(), "plan.md")
+		targetFile := filepath.Join(repo, "app.go")
+		mustWriteFile(t, extA, "# Plan A\n")
+		mustWriteFile(t, extB, "# Plan B\n")
+		mustWriteFile(t, targetFile, "package app\n")
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repo); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chdir(origWD) }()
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{targetFile},
+			Rules:    []string{extA, extB},
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		rules := findRules(t, ws.Manifest)
+		if len(rules) != 2 {
+			t.Fatalf("expected 2 rules, got %d", len(rules))
+		}
+		if rules[0].DisplayPath != "<external>/01-plan.md" || rules[1].DisplayPath != "<external>/02-plan.md" {
+			t.Errorf("DisplayPaths = [%q, %q], want [<external>/01-plan.md, <external>/02-plan.md]", rules[0].DisplayPath, rules[1].DisplayPath)
+		}
+		if rules[0].ExposeInPrompt || rules[1].ExposeInPrompt {
+			t.Errorf("external duplicate-basename rules must have ExposeInPrompt=false")
+		}
+	})
+
+	t.Run("6_newline_and_control_char_sanitization_both_branches", func(t *testing.T) {
+		rawInRepo := "docs/bad\r\n## Inject\u2028\u2029\x00\x1f\x7f.md"
+		cleanInRepo := sanitizeDisplayPath(rawInRepo)
+		for _, bad := range []string{"\r", "\n", "\u2028", "\u2029", "\x00", "\x1f", "\x7f"} {
+			if strings.Contains(cleanInRepo, bad) {
+				t.Errorf("sanitizeDisplayPath(%q) still contains %q: %q", rawInRepo, bad, cleanInRepo)
+			}
+		}
+
+		// Verify Unicode Bidi_Control (e.g. U+202E) is stripped by sanitizeDisplayPath.
+		cleanBidi := sanitizeDisplayPath("a\u202Eb.md")
+		if strings.Contains(cleanBidi, "\u202E") {
+			t.Errorf("sanitizeDisplayPath(%q) still contains U+202E: %q", "a\u202Eb.md", cleanBidi)
+		}
+
+		assertNoCtrlOrBidi := func(t *testing.T, label, s string) {
+			t.Helper()
+			for _, r := range s {
+				if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' || unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+					t.Errorf("%s leaked control/bidi rune %U in %q", label, r, s)
+				}
+			}
+		}
+
+		// Verify real in-repo resolveRuleDisplayPath branch with U+202E (cross-platform).
+		repo := t.TempDir()
+		canonRepo, err := CanonicalizePath(repo)
+		if err != nil {
+			t.Fatalf("CanonicalizePath(repo): %v", err)
+		}
+		bidiRule := filepath.Join(repo, "docs", "a\u202Eb.md")
+		mustWriteFile(t, bidiRule, "# Bidi Rule\n")
+		dispBidi, exposeBidi := resolveRuleDisplayPath(canonRepo, "", bidiRule, 0)
+		if !exposeBidi {
+			t.Errorf("in-repo bidi rule must have expose=true, got false (disp=%q)", dispBidi)
+		}
+		assertNoCtrlOrBidi(t, "in-repo bidi resolveRuleDisplayPath", dispBidi)
+
+		// Verify real in-repo resolveRuleDisplayPath branch with \n on non-Windows.
+		if runtime.GOOS != "windows" {
+			nlRule := filepath.Join(repo, "docs", "bad\n## Inject.md")
+			mustWriteFile(t, nlRule, "# Newline Rule\n")
+			dispNL, exposeNL := resolveRuleDisplayPath(canonRepo, "", nlRule, 0)
+			if !exposeNL {
+				t.Errorf("in-repo newline rule must have expose=true, got false (disp=%q)", dispNL)
+			}
+			assertNoCtrlOrBidi(t, "in-repo newline resolveRuleDisplayPath", dispNL)
+		}
+
+		// Verify external branch helper sanitizes control characters too.
+		cwdDir := t.TempDir()
+		extWithCtrl := filepath.Join(cwdDir, "sub\n## Inject\u2028dir", "rule\r\x7f\u202E.md")
+		disp, expose := resolveRuleDisplayPath("", cwdDir, extWithCtrl, 0)
+		if expose {
+			t.Errorf("external rule with control chars must have expose=false")
+		}
+		assertNoCtrlOrBidi(t, "external resolveRuleDisplayPath", disp)
 	})
 }
 

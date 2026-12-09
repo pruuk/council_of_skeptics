@@ -53,9 +53,15 @@ func BuildManifestSummary(m evidence.Manifest) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Staged workspace mode: %s\nTotal bytes: %d\nStaged files (%d):\n", m.Mode, m.TotalBytes, len(m.StagedFiles))
 	for _, sf := range m.StagedFiles {
-		if sf.Redactions > 0 {
+		src, hasSrc := sf.PromptSource()
+		switch {
+		case sf.Redactions > 0 && hasSrc:
+			fmt.Fprintf(&b, "- %s (role=%s, bytes=%d, redactions=%d, source: %s)\n", sf.RelPath, sf.Role, sf.Bytes, sf.Redactions, src)
+		case sf.Redactions > 0:
 			fmt.Fprintf(&b, "- %s (role=%s, bytes=%d, redactions=%d)\n", sf.RelPath, sf.Role, sf.Bytes, sf.Redactions)
-		} else {
+		case hasSrc:
+			fmt.Fprintf(&b, "- %s (role=%s, bytes=%d, source: %s)\n", sf.RelPath, sf.Role, sf.Bytes, src)
+		default:
 			fmt.Fprintf(&b, "- %s (role=%s, bytes=%d)\n", sf.RelPath, sf.Role, sf.Bytes)
 		}
 	}
@@ -235,6 +241,7 @@ func BuildStage4SystemPrompt(mode evidence.Mode, toolsEnabled bool) string {
 	b.WriteString("- ZERO-FINDING INVARIANT: When Stage 2 produced 0 findings, findings, concerns, observations, and dismissed MUST ALL be empty arrays []; record any gaps strictly in coverage_audit.\n")
 	b.WriteString("- COVERAGE AUDIT: charter_coverage MUST include every selected charter_id exactly once with status in {covered, partial, gap, unrepairable} and concrete notes.\n")
 	b.WriteString("- TIMED-OUT REVIEWERS: Mark any charter in stage2_timed_out with status \"gap\" in charter_coverage and record any Stage 2 or Stage 3 timeouts in blind_spots.\n")
+	b.WriteString("- UNANSWERED TASK QUESTIONS: When meta/task.md asks explicit verification questions that no reviewer examined or answered, list each unanswered question concisely in coverage_audit.unanswered_task_questions (omit or [] when all task questions were answered or none were asked).\n")
 	b.WriteString(evidenceCalibrationPromptRules(toolsEnabled))
 	fmt.Fprintf(&b, "- Every findings, concerns, and observations item MUST include a concise, single-line title (<= %d characters, no newlines or control chars) summarizing the defect; put the detailed explanation in finding.\n", MaxTitleRunes)
 	b.WriteString("- Simplification-first (L19): prefer deletion, consolidation, or simpler invariants over introducing new abstraction layers, wrappers, or config knobs.\n")

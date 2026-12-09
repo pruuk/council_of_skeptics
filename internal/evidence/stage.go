@@ -10,7 +10,9 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/pruuk/council_of_skeptics/internal/procutil"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
@@ -61,11 +63,13 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 	}()
 
 	s := &stager{
-		wsDir:       wsDir,
-		caps:        caps,
-		manifest:    Manifest{Mode: req.Mode},
-		touchedDirs: make(map[string]struct{}),
-		git:         newSafeGitRunner(req.RootPolicy),
+		wsDir:                  wsDir,
+		caps:                   caps,
+		manifest:               Manifest{Mode: req.Mode},
+		touchedDirs:            make(map[string]struct{}),
+		touchedFiles:           make(map[string]struct{}),
+		explicitTargetRelPaths: make(map[string]struct{}),
+		git:                    newSafeGitRunner(req.RootPolicy),
 	}
 
 	// Resolve canonical repo root if needed (CAR mode or diff requested).
@@ -154,12 +158,14 @@ func StageEmptyReadOnly() (*StagedWorkspace, error) {
 }
 
 type stager struct {
-	wsDir         string
-	caps          Caps
-	manifest      Manifest
-	canonRepoRoot string
-	touchedDirs   map[string]struct{}
-	git           *safeGitRunner
+	wsDir                  string
+	caps                   Caps
+	manifest               Manifest
+	canonRepoRoot          string
+	touchedDirs            map[string]struct{}
+	touchedFiles           map[string]struct{}
+	explicitTargetRelPaths map[string]struct{}
+	git                    *safeGitRunner
 }
 
 func (s *stager) stageTask(taskText, taskFile string) error {
@@ -182,6 +188,7 @@ func (s *stager) stageTask(taskText, taskFile string) error {
 }
 
 func (s *stager) stageRules(rules []string) error {
+	cwd, _ := os.Getwd()
 	for i, rulePath := range rules {
 		if matched, rule := IsSecretPath(rulePath); matched {
 			return fmt.Errorf("%w: rule file %q matches secret denylist (%s)", secerr.ErrIsolation, rulePath, rule)
@@ -191,8 +198,12 @@ func (s *stager) stageRules(rules []string) error {
 			return err
 		}
 		rel := fmt.Sprintf("rules/%02d-%s", i+1, sanitizeSegment(filepath.Base(rulePath)))
-		if _, err := s.writeStagedFile(rel, RoleRules, data, true); err != nil {
+		displayPath, exposeInPrompt := resolveRuleDisplayPath(s.canonRepoRoot, cwd, rulePath, i)
+		if _, err := s.writeStagedFileWithMeta(rel, RoleRules, data, true, displayPath, exposeInPrompt); err != nil {
 			return err
+		}
+		if relSlash, ok := repoRelSlash(s.canonRepoRoot, rulePath); ok {
+			s.explicitTargetRelPaths[relSlash] = struct{}{}
 		}
 	}
 	return nil
@@ -214,7 +225,11 @@ func (s *stager) stageDiff(ctx context.Context, repoRoot, diffSpec string, diffO
 		return nil
 	}
 
-	for _, dir := range parseDiffTouchedDirs(diffBytes) {
+	files, dirs := parseDiffTouchedPaths(diffBytes)
+	for _, f := range files {
+		s.touchedFiles[f] = struct{}{}
+	}
+	for _, dir := range dirs {
 		s.touchedDirs[dir] = struct{}{}
 	}
 	_, err = s.writeStagedFile("diff/changes.patch", RoleDiff, diffBytes, true)
@@ -357,6 +372,11 @@ func (s *stager) stageTargetDir(ctx context.Context, index int, targetPath strin
 		}
 
 		_, err = s.writeStagedFile(prefix+"/"+relSlash, RoleTarget, data, true)
+		if err == nil {
+			if repoRel, ok := repoRelSlash(s.canonRepoRoot, entryPath); ok {
+				s.explicitTargetRelPaths[repoRel] = struct{}{}
+			}
+		}
 		return err
 	})
 }
@@ -388,11 +408,13 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 	}
 
 	var (
-		priorityContext []string
-		otherContext    []string
-		touchedFiles    []string
-		otherFiles      []string
-		seen            = make(map[string]struct{}, len(candidates))
+		diffTouchedFiles         []string
+		priorityContext          []string
+		touchedDirSourceSiblings []string
+		otherContext             []string
+		otherSourceFiles         []string
+		otherDocFiles            []string
+		seen                     = make(map[string]struct{}, len(candidates))
 	)
 
 	for _, rawRel := range candidates {
@@ -404,6 +426,9 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			continue
 		}
 		seen[relSlash] = struct{}{}
+		if _, isExplicit := s.explicitTargetRelPaths[relSlash]; isExplicit {
+			continue
+		}
 
 		fullPath := filepath.Join(canonRepoRoot, filepath.FromSlash(relSlash))
 		info, err := os.Lstat(fullPath)
@@ -472,27 +497,35 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			} else {
 				otherContext = append(otherContext, relSlash)
 			}
+		} else if _, ok := s.touchedFiles[relSlash]; ok {
+			diffTouchedFiles = append(diffTouchedFiles, relSlash)
+		} else if isRepoDocPath(relSlash) {
+			otherDocFiles = append(otherDocFiles, relSlash)
 		} else if _, ok := s.touchedDirs[dir]; ok {
-			touchedFiles = append(touchedFiles, relSlash)
+			touchedDirSourceSiblings = append(touchedDirSourceSiblings, relSlash)
 		} else {
-			otherFiles = append(otherFiles, relSlash)
+			otherSourceFiles = append(otherSourceFiles, relSlash)
 		}
 	}
 
+	sort.Strings(diffTouchedFiles)
 	sort.Strings(priorityContext)
+	sort.Strings(touchedDirSourceSiblings)
 	sort.Strings(otherContext)
-	sort.Strings(touchedFiles)
-	sort.Strings(otherFiles)
+	sort.Strings(otherSourceFiles)
+	sort.Strings(otherDocFiles)
 
 	type tier struct {
 		role  string
 		files []string
 	}
 	tiers := []tier{
+		{RoleRepo, diffTouchedFiles},
 		{RoleContext, priorityContext},
+		{RoleRepo, touchedDirSourceSiblings},
 		{RoleContext, otherContext},
-		{RoleRepo, touchedFiles},
-		{RoleRepo, otherFiles},
+		{RoleRepo, otherSourceFiles},
+		{RoleRepo, otherDocFiles},
 	}
 
 	for _, t := range tiers {
@@ -605,6 +638,10 @@ func (s *stager) discoverRepoFiles(ctx context.Context, canonRepoRoot string, re
 }
 
 func (s *stager) writeStagedFile(relPath, role string, content []byte, isPrimary bool) (bool, error) {
+	return s.writeStagedFileWithMeta(relPath, role, content, isPrimary, "", false)
+}
+
+func (s *stager) writeStagedFileWithMeta(relPath, role string, content []byte, isPrimary bool, displayPath string, exposeInPrompt bool) (bool, error) {
 	// Redact secrets BEFORE writing to disk so CAR tool-capable providers never
 	// read unredacted secrets.
 	redacted, hits := RedactSecrets(content)
@@ -653,64 +690,275 @@ func (s *stager) writeStagedFile(relPath, role string, content []byte, isPrimary
 	}
 
 	s.manifest.StagedFiles = append(s.manifest.StagedFiles, StagedFile{
-		RelPath:    relPath,
-		Role:       role,
-		Bytes:      int64(len(redacted)),
-		Redactions: len(hits),
+		RelPath:        relPath,
+		Role:           role,
+		Bytes:          int64(len(redacted)),
+		Redactions:     len(hits),
+		DisplayPath:    displayPath,
+		ExposeInPrompt: exposeInPrompt,
 	})
 	s.manifest.TotalBytes += int64(len(redacted))
 	return true, nil
+}
+
+func repoRelSlash(canonRoot, p string) (string, bool) {
+	if canonRoot == "" {
+		return "", false
+	}
+	resolved, err := CheckContainedPath(canonRoot, p)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(canonRoot, resolved)
+	if err != nil {
+		return "", false
+	}
+	relSlash := normalizeSlashPath(filepath.ToSlash(rel))
+	if relSlash == "" || relSlash == "." {
+		return "", false
+	}
+	return relSlash, true
 }
 
 func (s *stager) recordTouchedPath(p string, isDir bool) {
 	if s.canonRepoRoot == "" {
 		return
 	}
-	resolved, err := CheckContainedPath(s.canonRepoRoot, p)
-	if err != nil {
-		return
-	}
-	rel, err := filepath.Rel(s.canonRepoRoot, resolved)
-	if err != nil {
-		return
-	}
-	relSlash := filepath.ToSlash(rel)
-	if isDir {
-		if relSlash == "" {
-			relSlash = "."
+	relSlash, ok := repoRelSlash(s.canonRepoRoot, p)
+	if !ok {
+		if isDir {
+			if resolved, err := CheckContainedPath(s.canonRepoRoot, p); err == nil {
+				if rel, err := filepath.Rel(s.canonRepoRoot, resolved); err == nil && normalizeSlashPath(filepath.ToSlash(rel)) == "." {
+					s.touchedDirs["."] = struct{}{}
+				}
+			}
 		}
+		return
+	}
+	if isDir {
 		s.touchedDirs[relSlash] = struct{}{}
 		return
 	}
+	s.explicitTargetRelPaths[relSlash] = struct{}{}
 	s.touchedDirs[path.Dir(relSlash)] = struct{}{}
 }
 
-func parseDiffTouchedDirs(diffBytes []byte) []string {
+func parseDiffTouchedPaths(diffBytes []byte) (files []string, dirs []string) {
+	fileSet := make(map[string]struct{})
 	dirSet := make(map[string]struct{})
+	addPath := func(rel string) bool {
+		if rel == "" || rel == "." {
+			return false
+		}
+		fileSet[rel] = struct{}{}
+		dirSet[path.Dir(rel)] = struct{}{}
+		return true
+	}
+
+	var pendingFallback []string
+	sectionHasExplicitPath := false
+	flushFallback := func() {
+		if !sectionHasExplicitPath {
+			for _, rel := range pendingFallback {
+				addPath(rel)
+			}
+		}
+		pendingFallback = nil
+		sectionHasExplicitPath = false
+	}
+
 	lines := strings.Split(strings.ReplaceAll(string(diffBytes), "\r\n", "\n"), "\n")
 	for _, line := range lines {
-		var rel string
 		switch {
-		case strings.HasPrefix(line, "+++ b/"):
-			rel = strings.TrimPrefix(line, "+++ b/")
-		case strings.HasPrefix(line, "--- a/"):
-			rel = strings.TrimPrefix(line, "--- a/")
-		default:
-			continue
+		case strings.HasPrefix(line, "diff --git "):
+			flushFallback()
+			pendingFallback = parseDiffGitHeader(strings.TrimPrefix(line, "diff --git "))
+		case strings.HasPrefix(line, "+++ "):
+			if addPath(parseDiffHeaderPath(strings.TrimPrefix(line, "+++ "), "b/")) {
+				sectionHasExplicitPath = true
+			}
+		case strings.HasPrefix(line, "--- "):
+			if addPath(parseDiffHeaderPath(strings.TrimPrefix(line, "--- "), "a/")) {
+				sectionHasExplicitPath = true
+			}
+		case strings.HasPrefix(line, "rename from "):
+			if addPath(parseDiffHeaderPath(strings.TrimPrefix(line, "rename from "), "")) {
+				sectionHasExplicitPath = true
+			}
+		case strings.HasPrefix(line, "rename to "):
+			if addPath(parseDiffHeaderPath(strings.TrimPrefix(line, "rename to "), "")) {
+				sectionHasExplicitPath = true
+			}
 		}
-		rel = strings.TrimSpace(rel)
-		if rel == "" || rel == "/dev/null" {
-			continue
-		}
-		rel = strings.Trim(rel, `"`)
-		dirSet[path.Dir(filepath.ToSlash(rel))] = struct{}{}
 	}
-	dirs := make([]string, 0, len(dirSet))
+	flushFallback()
+
+	files = make([]string, 0, len(fileSet))
+	for f := range fileSet {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+
+	dirs = make([]string, 0, len(dirSet))
 	for d := range dirSet {
 		dirs = append(dirs, d)
 	}
 	sort.Strings(dirs)
-	return dirs
+	return files, dirs
+}
+
+func parseDiffHeaderPath(raw, requiredPrefix string) string {
+	if tab := strings.IndexByte(raw, '\t'); tab >= 0 {
+		raw = raw[:tab]
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "/dev/null" {
+		return ""
+	}
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		if unq, err := strconv.Unquote(raw); err == nil {
+			raw = unq
+		} else {
+			raw = strings.Trim(raw, `"`)
+		}
+	}
+	if raw == "" || raw == "/dev/null" {
+		return ""
+	}
+	if requiredPrefix != "" {
+		if !strings.HasPrefix(raw, requiredPrefix) {
+			return ""
+		}
+		raw = strings.TrimPrefix(raw, requiredPrefix)
+	}
+	if raw == "" || raw == "/dev/null" {
+		return ""
+	}
+	return normalizeSlashPath(raw)
+}
+
+func parseDiffGitHeader(rest string) []string {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return nil
+	}
+	var leftRaw, rightRaw string
+	if rest[0] == '"' {
+		end := scanQuotedTokenEnd(rest)
+		if end <= 0 {
+			return nil
+		}
+		leftRaw = rest[:end]
+		rightRaw = strings.TrimSpace(rest[end:])
+	} else if idx := strings.Index(rest, " \"b/"); idx >= 0 {
+		leftRaw = rest[:idx]
+		rightRaw = strings.TrimSpace(rest[idx+1:])
+	} else if idx := strings.Index(rest, " b/"); idx >= 0 {
+		leftRaw = rest[:idx]
+		rightRaw = strings.TrimSpace(rest[idx+1:])
+	} else {
+		return nil
+	}
+
+	var out []string
+	if p := parseDiffHeaderPath(leftRaw, "a/"); p != "" {
+		out = append(out, p)
+	}
+	if p := parseDiffHeaderPath(rightRaw, "b/"); p != "" {
+		out = append(out, p)
+	}
+	return out
+}
+
+func scanQuotedTokenEnd(s string) int {
+	if len(s) < 2 || s[0] != '"' {
+		return -1
+	}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// isRepoDocPath reports whether relSlash is a documentation path (any whole
+// path segment equal to "docs" or "doc" case-insensitively, or file extension
+// .md, .markdown, .rst, or .adoc; .txt is intentionally excluded).
+func isRepoDocPath(relSlash string) bool {
+	norm := normalizeSlashPath(relSlash)
+	if norm == "" || norm == "." {
+		return false
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		lowerSeg := strings.ToLower(seg)
+		if lowerSeg == "docs" || lowerSeg == "doc" {
+			return true
+		}
+	}
+	switch strings.ToLower(path.Ext(norm)) {
+	case ".md", ".markdown", ".rst", ".adoc":
+		return true
+	default:
+		return false
+	}
+}
+
+// sanitizeDisplayPath collapses control characters (including \r, \n, ASCII
+// < 0x20, 0x7f, C1 0x80..0x9f, U+2028, U+2029, and Unicode Bidi_Control) and
+// runs of spaces into clean single-line text.
+func sanitizeDisplayPath(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	inSpace := true
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' || unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		if r == ' ' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		inSpace = false
+	}
+	return strings.TrimRight(b.String(), " ")
+}
+
+func resolveRuleDisplayPath(canonRepoRoot, cwd, rulePath string, index int) (string, bool) {
+	if relSlash, ok := repoRelSlash(canonRepoRoot, rulePath); ok {
+		return sanitizeDisplayPath(relSlash), true
+	}
+
+	// External rule (outside canonRepoRoot or BAR without repo): never expose in LLM prompts.
+	if cwd != "" {
+		if absRule, err := filepath.Abs(rulePath); err == nil {
+			if rel, err := filepath.Rel(cwd, absRule); err == nil {
+				if rel != "" && rel != "." && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					return sanitizeDisplayPath(filepath.ToSlash(rel)), false
+				}
+			}
+		}
+	}
+
+	fallback := fmt.Sprintf("<external>/%02d-%s", index+1, sanitizeSegment(filepath.Base(rulePath)))
+	return sanitizeDisplayPath(fallback), false
 }
 
 func sanitizeTargetDirName(rawPath string) string {

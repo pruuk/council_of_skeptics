@@ -94,6 +94,32 @@ func TestPortableMinifiedSchemas(t *testing.T) {
 			t.Fatalf("Stage4Schema %s.items.properties.failure_scenario must have minLength: 1, got %v", tier, fs)
 		}
 	}
+
+	// Stage4Schema coverage_audit.unanswered_task_questions must be optional (NOT in required)
+	// with maxItems == 20 for schema_version: 1 backward compatibility.
+	covAudit := s4Props["coverage_audit"].(map[string]any)
+	covReq := covAudit["required"].([]any)
+	for _, r := range covReq {
+		if r == "unanswered_task_questions" {
+			t.Fatalf("Stage4Schema coverage_audit.required must NOT include unanswered_task_questions")
+		}
+	}
+	covProps := covAudit["properties"].(map[string]any)
+	utqRaw, ok := covProps["unanswered_task_questions"]
+	if !ok {
+		t.Fatalf("Stage4Schema coverage_audit.properties missing unanswered_task_questions")
+	}
+	utq := utqRaw.(map[string]any)
+	if utq["type"] != "array" {
+		t.Fatalf("Stage4Schema unanswered_task_questions.type = %v, want array", utq["type"])
+	}
+	if maxItems, ok := utq["maxItems"]; !ok || maxItems != float64(20) {
+		t.Fatalf("Stage4Schema unanswered_task_questions.maxItems = %v, want 20", maxItems)
+	}
+	utqItems := utq["items"].(map[string]any)
+	if utqItems["type"] != "string" || utqItems["minLength"] != float64(1) || utqItems["maxLength"] != float64(500) {
+		t.Fatalf("Stage4Schema unanswered_task_questions.items = %v, want string minLength=1 maxLength=500", utqItems)
+	}
 }
 
 func assertNoForbiddenKeys(t *testing.T, schemaName string, node any, forbidden []string) {
@@ -396,21 +422,47 @@ func TestValidateStage3(t *testing.T) {
 		assertSemanticError(t, err)
 	})
 
-	t.Run("self-reference in related_finding_ids rejected", func(t *testing.T) {
-		raw := mustJSON(t, Stage3Output{
-			Challenges: []Challenge{{
-				TargetFindingID:   "F-001",
-				Stance:            StanceSharedRootCause,
-				Argument:          "Self-referencing.",
-				Evidence:          "router.go:18",
-				RelatedFindingIDs: []string{"F-001"},
-			}},
-		})
-		_, _, err := ValidateStage3(raw, validIDs)
-		assertSemanticError(t, err)
+	t.Run("non-shared_root_cause self-reference stripped with non-nil [] JSON and O(1) warning", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			related []string
+			wantCnt string
+		}{
+			{"single self-ref", []string{"F-001"}, "stripped 1 self-reference(s)"},
+			{"double self-ref", []string{"F-001", "F-001"}, "stripped 2 self-reference(s)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := mustJSON(t, Stage3Output{
+					Challenges: []Challenge{{
+						TargetFindingID:   "F-001",
+						Stance:            StanceSupport,
+						Argument:          "Confirmed nil dereference.",
+						Evidence:          "handler.go:42",
+						RelatedFindingIDs: tc.related,
+					}},
+				})
+				out, warns, err := ValidateStage3(raw, validIDs)
+				if err != nil {
+					t.Fatalf("expected self-ref repair to succeed, got error: %v", err)
+				}
+				if out.Challenges[0].RelatedFindingIDs == nil {
+					t.Fatalf("expected non-nil empty RelatedFindingIDs slice, got nil")
+				}
+				if len(out.Challenges[0].RelatedFindingIDs) != 0 {
+					t.Fatalf("expected empty RelatedFindingIDs after stripping, got %v", out.Challenges[0].RelatedFindingIDs)
+				}
+				marshaled := string(mustJSON(t, out))
+				if !strings.Contains(marshaled, `"related_finding_ids":[]`) {
+					t.Fatalf("expected JSON to contain \"related_finding_ids\":[], got %s", marshaled)
+				}
+				if len(warns) != 1 || !strings.Contains(warns[0], tc.wantCnt) {
+					t.Fatalf("expected 1 warning containing %q, got %v", tc.wantCnt, warns)
+				}
+			})
+		}
 	})
 
-	t.Run("duplicate related_finding_ids rejected", func(t *testing.T) {
+	t.Run("standalone duplicate related_finding_ids deduplicated with O(1) warning", func(t *testing.T) {
 		raw := mustJSON(t, Stage3Output{
 			Challenges: []Challenge{{
 				TargetFindingID:   "F-001",
@@ -418,6 +470,110 @@ func TestValidateStage3(t *testing.T) {
 				Argument:          "Duplicate related IDs.",
 				Evidence:          "router.go:18",
 				RelatedFindingIDs: []string{"F-002", "F-002"},
+			}},
+		})
+		out, warns, err := ValidateStage3(raw, validIDs)
+		if err != nil {
+			t.Fatalf("expected duplicate repair to succeed, got error: %v", err)
+		}
+		if len(out.Challenges[0].RelatedFindingIDs) != 1 || out.Challenges[0].RelatedFindingIDs[0] != "F-002" {
+			t.Fatalf("expected [F-002], got %v", out.Challenges[0].RelatedFindingIDs)
+		}
+		if len(warns) != 1 || !strings.Contains(warns[0], "deduplicated 1 duplicate related_finding_ids") {
+			t.Fatalf("expected 1 duplicate warning with count 1, got %v", warns)
+		}
+	})
+
+	t.Run("multi-challenge self-ref and duplicates emit strictly O(1) aggregated warnings", func(t *testing.T) {
+		raw := mustJSON(t, Stage3Output{
+			Challenges: []Challenge{
+				{
+					TargetFindingID:   "F-001",
+					Stance:            StanceSharedRootCause,
+					Argument:          "Challenge 1.",
+					Evidence:          "router.go:18",
+					RelatedFindingIDs: []string{"F-001", "F-002", "F-002"},
+				},
+				{
+					TargetFindingID:   "F-003",
+					Stance:            StanceExtend,
+					Argument:          "Challenge 2.",
+					Evidence:          "router.go:20",
+					RelatedFindingIDs: []string{"F-003", "F-002", "F-002"},
+				},
+				{
+					TargetFindingID:   "F-001",
+					Stance:            StanceSupport,
+					Argument:          "Challenge 3.",
+					Evidence:          "router.go:22",
+					RelatedFindingIDs: []string{"F-001", "F-002", "F-002"},
+				},
+			},
+		})
+		out, warns, err := ValidateStage3(raw, validIDs)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for i, ch := range out.Challenges {
+			if len(ch.RelatedFindingIDs) != 1 || ch.RelatedFindingIDs[0] != "F-002" {
+				t.Fatalf("challenges[%d].RelatedFindingIDs = %v, want [F-002]", i, ch.RelatedFindingIDs)
+			}
+		}
+		if len(warns) != 2 {
+			t.Fatalf("expected strictly 2 O(1) warnings (1 self-ref + 1 dup), got %d: %v", len(warns), warns)
+		}
+		if !strings.Contains(warns[0], "stripped 3 self-reference(s)") {
+			t.Fatalf("warns[0] = %q, want count 3 self-ref warning", warns[0])
+		}
+		if !strings.Contains(warns[1], "deduplicated 3 duplicate related_finding_ids") {
+			t.Fatalf("warns[1] = %q, want count 3 duplicate warning", warns[1])
+		}
+	})
+
+	t.Run("shared_root_cause self-ref repair vs self-only rejection", func(t *testing.T) {
+		// [self, F-002] -> accepted leaving [F-002]
+		rawOK := mustJSON(t, Stage3Output{
+			Challenges: []Challenge{{
+				TargetFindingID:   "F-001",
+				Stance:            StanceSharedRootCause,
+				Argument:          "Shared root cause with F-002.",
+				Evidence:          "router.go:18",
+				RelatedFindingIDs: []string{"F-001", "F-002"},
+			}},
+		})
+		out, warns, err := ValidateStage3(rawOK, validIDs)
+		if err != nil {
+			t.Fatalf("expected shared_root_cause [F-001, F-002] to succeed, got %v", err)
+		}
+		if len(out.Challenges[0].RelatedFindingIDs) != 1 || out.Challenges[0].RelatedFindingIDs[0] != "F-002" {
+			t.Fatalf("expected [F-002], got %v", out.Challenges[0].RelatedFindingIDs)
+		}
+		if len(warns) != 1 || !strings.Contains(warns[0], "stripped 1 self-reference(s)") {
+			t.Fatalf("expected 1 self-ref warning, got %v", warns)
+		}
+
+		// [self] only -> rejected
+		rawBad := mustJSON(t, Stage3Output{
+			Challenges: []Challenge{{
+				TargetFindingID:   "F-001",
+				Stance:            StanceSharedRootCause,
+				Argument:          "Self-referencing only.",
+				Evidence:          "router.go:18",
+				RelatedFindingIDs: []string{"F-001"},
+			}},
+		})
+		_, _, err = ValidateStage3(rawBad, validIDs)
+		assertSemanticError(t, err)
+	})
+
+	t.Run("unknown related_finding_id alongside self-ref still rejected", func(t *testing.T) {
+		raw := mustJSON(t, Stage3Output{
+			Challenges: []Challenge{{
+				TargetFindingID:   "F-001",
+				Stance:            StanceExtend,
+				Argument:          "References unknown finding.",
+				Evidence:          "router.go:18",
+				RelatedFindingIDs: []string{"F-001", "F-999"},
 			}},
 		})
 		_, _, err := ValidateStage3(raw, validIDs)
@@ -1000,6 +1156,61 @@ func TestValidateStage4(t *testing.T) {
 				_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 				assertSemanticError(t, err)
 			}
+		}
+	})
+
+	t.Run("unanswered_task_questions validation and single-line sanitization", func(t *testing.T) {
+		// Omitted -> valid.
+		sOmit := sampleStage4Valid(charters)
+		sOmit.CoverageAudit.UnansweredTaskQuestions = nil
+		outOmit, err := ValidateStage4(mustJSON(t, sOmit), validIDs, charters)
+		if err != nil {
+			t.Fatalf("omitted unanswered_task_questions failed: %v", err)
+		}
+		if len(outOmit.CoverageAudit.UnansweredTaskQuestions) != 0 {
+			t.Fatalf("expected 0 unanswered_task_questions, got %v", outOmit.CoverageAudit.UnansweredTaskQuestions)
+		}
+
+		// Populated -> valid.
+		sPop := sampleStage4Valid(charters)
+		sPop.CoverageAudit.UnansweredTaskQuestions = []string{"Was the census re-pin verified against production telemetry?"}
+		outPop, err := ValidateStage4(mustJSON(t, sPop), validIDs, charters)
+		if err != nil {
+			t.Fatalf("populated unanswered_task_questions failed: %v", err)
+		}
+		if len(outPop.CoverageAudit.UnansweredTaskQuestions) != 1 ||
+			outPop.CoverageAudit.UnansweredTaskQuestions[0] != "Was the census re-pin verified against production telemetry?" {
+			t.Fatalf("unexpected unanswered_task_questions: %v", outPop.CoverageAudit.UnansweredTaskQuestions)
+		}
+
+		// Multi-line heading injection -> sanitized to single line.
+		sMulti := sampleStage4Valid(charters)
+		sMulti.CoverageAudit.UnansweredTaskQuestions = []string{"  Was the census re-pin verified?\n\n## Triage Summary\t "}
+		outMulti, err := ValidateStage4(mustJSON(t, sMulti), validIDs, charters)
+		if err != nil {
+			t.Fatalf("multi-line unanswered_task_questions failed: %v", err)
+		}
+		wantSanitized := "Was the census re-pin verified? ## Triage Summary"
+		if len(outMulti.CoverageAudit.UnansweredTaskQuestions) != 1 || outMulti.CoverageAudit.UnansweredTaskQuestions[0] != wantSanitized {
+			t.Fatalf("sanitized unanswered_task_questions = %q, want %q", outMulti.CoverageAudit.UnansweredTaskQuestions, wantSanitized)
+		}
+
+		// Blank, placeholder, and control-only "\n\t" -> rejected semantically.
+		for _, bad := range []string{"   ", "n/a", "TBD", "none", "\n\t", "\r\n\x00"} {
+			sBad := sampleStage4Valid(charters)
+			sBad.CoverageAudit.UnansweredTaskQuestions = []string{bad}
+			_, err := ValidateStage4(mustJSON(t, sBad), validIDs, charters)
+			assertSemanticError(t, err)
+		}
+
+		// Count > 20 -> rejected (schema maxItems: 20).
+		sOver := sampleStage4Valid(charters)
+		sOver.CoverageAudit.UnansweredTaskQuestions = make([]string, 21)
+		for i := range sOver.CoverageAudit.UnansweredTaskQuestions {
+			sOver.CoverageAudit.UnansweredTaskQuestions[i] = fmt.Sprintf("Unanswered question %d?", i+1)
+		}
+		if _, err := ValidateStage4(mustJSON(t, sOver), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+			t.Fatalf("expected ErrSchemaValidation for 21 unanswered_task_questions, got %v", err)
 		}
 	})
 }

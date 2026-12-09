@@ -4702,3 +4702,104 @@ func TestBuildEvidenceContext_TruncationPointerBothToolModes(t *testing.T) {
 		}
 	}
 }
+
+func TestRun_RuleAliasesPopulatedAndOmittedWhenEmpty(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+	charters := testCharters(t, "intent-requirements")
+
+	makeMock := func() provider.Provider {
+		return provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Verified all requirements; no defects found.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+	}
+
+	t.Run("in-repo rule populates Result.RuleAliases", func(t *testing.T) {
+		repo := t.TempDir()
+		mainFile := filepath.Join(repo, "main.go")
+		if err := os.WriteFile(mainFile, []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+			t.Fatalf("write main.go: %v", err)
+		}
+		ruleFile := filepath.Join(repo, "docs", "plans", "m12-plan.md")
+		if err := os.MkdirAll(filepath.Dir(ruleFile), 0o755); err != nil {
+			t.Fatalf("mkdir rule dir: %v", err)
+		}
+		if err := os.WriteFile(ruleFile, []byte("# M12 Plan\n"), 0o600); err != nil {
+			t.Fatalf("write rule file: %v", err)
+		}
+
+		ws, err := evidence.Stage(context.Background(), evidence.StageRequest{
+			Mode:     evidence.ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{mainFile},
+			Rules:    []string{ruleFile},
+			Task:     "Check plan compliance.",
+		})
+		if err != nil {
+			t.Fatalf("evidence.Stage: %v", err)
+		}
+		t.Cleanup(func() { _ = ws.Close() })
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeCAR,
+			Workspace: ws,
+			Provider:  makeMock(),
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		want := map[string]string{
+			"rules/01-m12-plan.md": "docs/plans/m12-plan.md",
+		}
+		if !reflect.DeepEqual(res.RuleAliases, want) {
+			t.Fatalf("Result.RuleAliases = %v, want %v", res.RuleAliases, want)
+		}
+
+		// NormalizeResult must deep-clone RuleAliases.
+		cloned := NormalizeResult(res)
+		cloned.RuleAliases["rules/01-m12-plan.md"] = "mutated"
+		if res.RuleAliases["rules/01-m12-plan.md"] != "docs/plans/m12-plan.md" {
+			t.Fatalf("NormalizeResult did not deep-clone RuleAliases")
+		}
+	})
+
+	t.Run("no rules leaves Result.RuleAliases nil and omitted in JSON", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  makeMock(),
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.RuleAliases != nil {
+			t.Fatalf("expected nil RuleAliases when no rules staged, got %v", res.RuleAliases)
+		}
+		raw := string(mustJSON(t, res))
+		if strings.Contains(raw, `"rule_aliases"`) {
+			t.Fatalf("expected JSON to omit rule_aliases when empty, got: %s", raw)
+		}
+	})
+}
