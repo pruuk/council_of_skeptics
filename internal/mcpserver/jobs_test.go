@@ -1345,8 +1345,11 @@ func TestAsyncGetReviewStructuredProgressAndNextAction(t *testing.T) {
 }
 
 func TestABRealLongPollReduction(t *testing.T) {
-	const simulatedTotalUnits = 400 // 400 simulated seconds -> 400ms with waitUnit = 1ms
-	const unit = time.Millisecond
+	// Use a 4ms unit (30s -> 120ms, 45s -> 180ms, 400s -> 1.6s) so Windows'
+	// 15.625ms OS timer tick + -race overhead does not quantize 30*unit into
+	// ~45*unit and skew the baseline poll count.
+	const simulatedTotalUnits = 400
+	const unit = 4 * time.Millisecond
 
 	runScenario := func(t *testing.T, waitSec *int) (polls int) {
 		t.Helper()
