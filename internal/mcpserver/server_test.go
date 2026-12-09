@@ -410,8 +410,16 @@ func TestSkepticsReviewProgressMonotonicStage3Skip(t *testing.T) {
 		t.Fatalf("CallTool failed: err=%v res=%+v", err, res)
 	}
 
-	evs := env.getProgress()
 	want := []float64{1, 2, 4, 5}
+	deadline := time.Now().Add(2 * time.Second)
+	var evs []*mcp.ProgressNotificationParams
+	for {
+		evs = env.getProgress()
+		if len(evs) >= len(want) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if len(evs) != len(want) {
 		t.Fatalf("got %d progress events, want %d (%v)", len(evs), len(want), want)
 	}
