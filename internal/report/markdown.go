@@ -261,6 +261,9 @@ func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmpt
 			fmt.Fprintf(b, "- **Severity:** `%s` | **Confidence:** `%s` | **Category:** `%s`\n", item.Severity, item.Confidence, item.Category)
 		}
 		fmt.Fprintf(b, "- **Location:** `%s`\n", item.Location)
+		if strings.TrimSpace(item.VerificationHint) != "" {
+			fmt.Fprintf(b, "- **Verification Hint:** %s\n", item.VerificationHint)
+		}
 		if strings.TrimSpace(item.Title) != "" {
 			fmt.Fprintf(b, "- **Finding:** %s\n", item.Finding)
 		}
@@ -270,9 +273,6 @@ func writeTierItems(b *strings.Builder, items []review.AdjudicatedItem, omitEmpt
 		}
 		fmt.Fprintf(b, "- **Impact:** %s\n", item.Impact)
 		fmt.Fprintf(b, "- **Recommendation:** %s\n", item.Recommendation)
-		if strings.TrimSpace(item.VerificationHint) != "" {
-			fmt.Fprintf(b, "- **Verification Hint:** %s\n", item.VerificationHint)
-		}
 		fmt.Fprintf(b, "- **Source Findings:** `%s`\n", formatSourceIDs(item.SourceFindingIDs, sourceCharters))
 		fmt.Fprintf(b, "- **Adjudication Rationale:** %s\n", item.AdjudicationRationale)
 	}

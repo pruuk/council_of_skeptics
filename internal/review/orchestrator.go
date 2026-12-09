@@ -610,6 +610,13 @@ func buildEvidenceContext(ws *evidence.StagedWorkspace, toolsEnabled bool) (stri
 	if err != nil {
 		return "", err
 	}
+	if trBlock := formatStagingTruncations(ws.Manifest.Truncations); trBlock != "" {
+		framed, err := WrapUntrustedData("staging truncations", trBlock)
+		if err != nil {
+			return "", err
+		}
+		return framed + "\n\n" + pack.Text, nil
+	}
 	return pack.Text, nil
 }
 

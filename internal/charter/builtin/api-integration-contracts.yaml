@@ -26,6 +26,11 @@ activation_signals:
   - mcp
   - api/
   - proto/
+  - routes/
+  - handlers/
+  - ServeHTTP
+  - http.ResponseWriter
+  - StatusCode
 checklist:
   - Verify request/response schemas, required vs. optional fields, null vs. empty-array semantics, and strict unknown-field handling.
   - Check backward compatibility, version negotiation, deprecation paths, and whether additive fields break existing consumers.

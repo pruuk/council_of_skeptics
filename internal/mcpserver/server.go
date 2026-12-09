@@ -228,8 +228,11 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool[getReviewInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_get_review",
-		Description: "Long-poll an asynchronous review started by skeptics_start_review until completion, wait_seconds elapses (default 45, range 0..120), or caller cancels. " +
-			"Returns live stage progress JSON while running, the full Markdown (+ optional schema_version: 1 JSON) report once completed, or a categorized error if failed/canceled.",
+		Description: fmt.Sprintf(
+			"Long-poll an asynchronous review started by skeptics_start_review until completion, wait_seconds elapses (default %d, range 0..%d), or caller cancels. "+
+				"Returns live stage progress JSON while running, the full Markdown (+ optional schema_version: 1 JSON) report once completed, or a categorized error if failed/canceled.",
+			defaultWaitSeconds, maxWaitSeconds,
+		),
 		InputSchema: getReviewInputSchema(),
 	}, s.handleGetReview)
 
@@ -242,7 +245,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool[estimateInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_estimate",
-		Description: "Preview resolved review mode (bar/car — including Plan CAR auto-selection when repo is provided with spec/plan targets under mode 'auto'), access policy, target kind, scope tier, matched activation signals, " +
+		Description: "Fast zero-LLM preflight check: preview resolved review mode (bar/car — including Plan CAR auto-selection when repo is provided with spec/plan targets under mode 'auto'), access policy, target kind, scope tier, matched activation signals, " +
 			"signal match contexts, loaded repo charters, selected reviewers, adjudicator, and skipped reviewers with zero LLM calls.",
 		InputSchema: estimateInputSchema(),
 	}, s.handleEstimate)
@@ -695,7 +698,7 @@ func reviewInputSchema() map[string]any {
 			"rules": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Optional rule or convention file paths to include as review context.",
+				"description": "Optional rule or convention file paths to include as review context. For CAR reviews of planned work, pass the plan or spec file path here so reviewers can verify intentional-by-plan behavior.",
 			},
 			"task": map[string]any{
 				"type":        "string",
@@ -883,8 +886,11 @@ func getReviewInputSchema() map[string]any {
 				"description": "Job ID returned by skeptics_start_review.",
 			},
 			"wait_seconds": map[string]any{
-				"type":        "integer",
-				"description": "Seconds to long-poll before returning running status (default 45, max 120, 0 for immediate status; use 30-45 for Claude Code or up to 90-120 for hosts with 3m+ tool timeouts; clients with shorter request limits should pass a smaller value)",
+				"type": "integer",
+				"description": fmt.Sprintf(
+					"Seconds to long-poll before returning running status (default %d, range 0..%d, 0 for immediate status). %s",
+					defaultWaitSeconds, maxWaitSeconds, waitSecondsGuidance(),
+				),
 			},
 		},
 	}

@@ -11,6 +11,13 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
+const (
+	truncationRuleTitle        = "Truncation & absence claims"
+	truncationAbsenceClaimRule = "- " + truncationRuleTitle + ": when the manifest or warnings report staging/evidence truncation, any absence or dead-code claim (\"no callers\", \"unused\", \"dead code\", \"never set\", \"never called\") MUST use evidence_basis \"target_text_only\" (never \"verified_source\" or \"high\" confidence; cap confidence <= 0.50 / \"medium\" or \"low\") and cite the truncated file/section or staging truncation.\n"
+	stage4TruncationTierClause = "absence/dead-code claims made over a truncated workspace belong in Tier 2 (concerns)"
+	stage4MergeHygieneRule     = "- Do NOT merge a proven \"verified_source\" in-spec defect with an unverified \"target_text_only\" external-code speculation; keep the proven defect separate from the Tier 2 concern so its provenance is not downgraded.\n"
+)
+
 // Stage4PromptInput bundles all inputs needed to build the Stage 4 Adjudicator UserPrompt.
 type Stage4PromptInput struct {
 	EvidenceContext   string
@@ -23,6 +30,21 @@ type Stage4PromptInput struct {
 	Warnings          []string
 	Stage2TimedOut    []string
 	Stage3TimedOut    []string
+}
+
+// formatStagingTruncations formats the neutral staging-truncation notice
+// referencing truncationRuleTitle, or returns "" when there are no truncations.
+func formatStagingTruncations(truncations []string) string {
+	if len(truncations) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Staging truncations:\n")
+	for _, tr := range truncations {
+		fmt.Fprintf(&b, "- %s\n", tr)
+	}
+	fmt.Fprintf(&b, "Note: workspace is truncated; apply the %s rule.\n", truncationRuleTitle)
+	return b.String()
 }
 
 // BuildManifestSummary formats a concise summary of a staged CAR workspace
@@ -40,11 +62,8 @@ func BuildManifestSummary(m evidence.Manifest) (string, error) {
 	if len(m.Excluded) > 0 {
 		fmt.Fprintf(&b, "Excluded items: %d\n", len(m.Excluded))
 	}
-	if len(m.Truncations) > 0 {
-		b.WriteString("Staging truncations:\n")
-		for _, tr := range m.Truncations {
-			fmt.Fprintf(&b, "- %s\n", tr)
-		}
+	if trBlock := formatStagingTruncations(m.Truncations); trBlock != "" {
+		b.WriteString(trBlock)
 	}
 	return WrapUntrustedData("staged workspace manifest", b.String())
 }
@@ -81,8 +100,9 @@ func evidenceCalibrationPromptRules(toolsEnabled bool) string {
 	if toolsEnabled {
 		b.WriteString("- verification_hint MUST cite the exact staged file/symbol/line or command to verify or refute the claim.\n")
 	} else {
-		b.WriteString("- verification_hint MUST cite the framed artifact section/heading OR describe a concrete repo check command the author should run; NEVER fabricate unshown repo file paths, line numbers, or counts.\n")
+		b.WriteString("- verification_hint MUST cite the framed artifact section/heading OR describe a concrete repo check command prefixed with \"For the author: \" (making clear you did not run it); NEVER fabricate unshown repo file paths, line numbers, or counts.\n")
 	}
+	b.WriteString(truncationAbsenceClaimRule)
 	b.WriteString("- Prevalence (L11): state \"frequency unknown\" (or omit prevalence claims) whenever occurrences were not actually counted.\n")
 	b.WriteString("- Impact calibration (L15): explicitly distinguish shipped/reachable impact from theoretical or future-code impact; do not inflate severity for unreachable scenarios.\n")
 	return b.String()
@@ -204,10 +224,11 @@ func BuildStage4SystemPrompt(mode evidence.Mode, toolsEnabled bool) string {
 	b.WriteString("- Merge duplicates into a single verdict item listing all merged source_finding_ids.\n")
 	if !toolsEnabled {
 		b.WriteString("- When workspace tools are disabled, dismiss S3-* items that merely duplicate an existing F-* finding rather than merging them into the F-* finding.\n")
+		b.WriteString(stage4MergeHygieneRule)
 	}
 	b.WriteString("- Classify upheld items into 3 tiers (L20 severity/tier rubric):\n")
-	b.WriteString("  1. findings (Tier 1): actionable defects with concrete evidence and failure_scenario, including silent data/state corruption, broken invariants, security boundary flaws, or 3+ duplicated core invariants that can drift out of sync. Precedence: defects proven directly in the staged target/source belong in Tier 1 regardless of mode; target_text_only demotes to Tier 2 ONLY when the defect's existence depends on unverified external code/runtime assumptions.\n")
-	b.WriteString("  2. concerns (Tier 2): credible risks where key context is unverified (target_text_only or \"frequency unknown\") or runtime-conditional, plus unchallenged S3-* items unless independently conclusive, with concrete failure_scenario.\n")
+	b.WriteString("  1. findings (Tier 1): actionable defects with concrete evidence and failure_scenario, including silent data/state corruption, broken invariants, security boundary flaws, or 3+ duplicated core invariants that can drift out of sync. Precedence: defects proven directly in the staged target/source belong in Tier 1 regardless of mode, EXCEPT absence/dead-code claims over a truncated workspace (which belong in Tier 2); target_text_only demotes to Tier 2 ONLY when the defect's existence depends on unverified external code/runtime assumptions.\n")
+	b.WriteString("  2. concerns (Tier 2): credible risks where key context is unverified (target_text_only or \"frequency unknown\") or runtime-conditional, " + stage4TruncationTierClause + ", plus unchallenged S3-* items unless independently conclusive, with concrete failure_scenario.\n")
 	b.WriteString("  3. observations (Tier 3): informational improvements, optional simplifications, or ergonomic alternatives without a concrete failure path (failure_scenario may be \"\").\n")
 	b.WriteString("- Place rejected candidates in dismissed with concrete evidence-backed reason.\n")
 	b.WriteString("- STRICT PARTITION: When candidate findings exist, EVERY F-* and S3-* ID MUST appear in EXACTLY ONE entry across findings, concerns, observations, and dismissed (no silent drops, no overlap, no unknown or duplicate IDs).\n")

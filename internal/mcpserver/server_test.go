@@ -226,6 +226,27 @@ func TestToolsListSchemaAndForbiddenFields(t *testing.T) {
 					t.Fatalf("skeptics_list_charters mode description should explicitly state bar/car, got: %q", desc)
 				}
 			}
+			if tool.Name == "skeptics_get_review" {
+				waitProp, _ := props["wait_seconds"].(map[string]any)
+				desc, _ := waitProp["description"].(string)
+				wantGuidance := "Poll skeptics_get_review again with wait_seconds=45 (Claude Code: stay <= 90 to avoid host auto-backgrounding; Antigravity: up to 120)."
+				if !strings.Contains(desc, wantGuidance) {
+					t.Fatalf("skeptics_get_review wait_seconds description missing guidance %q, got: %q", wantGuidance, desc)
+				}
+			}
+			if tool.Name == "skeptics_start_review" || tool.Name == "skeptics_review" {
+				rulesProp, _ := props["rules"].(map[string]any)
+				desc, _ := rulesProp["description"].(string)
+				if !strings.Contains(desc, "CAR") || !strings.Contains(desc, "plan") || !strings.Contains(desc, "spec") {
+					t.Fatalf("%s rules description should mention passing plan/spec for CAR of planned work, got: %q", tool.Name, desc)
+				}
+			}
+			if tool.Name == "skeptics_estimate" {
+				lowerDesc := strings.ToLower(tool.Description)
+				if !strings.Contains(lowerDesc, "zero-llm") || !strings.Contains(lowerDesc, "preflight") {
+					t.Fatalf("skeptics_estimate description should mention zero-LLM preflight, got: %q", tool.Description)
+				}
+			}
 		}
 		for name, seen := range expectedTools {
 			if !seen {

@@ -4659,3 +4659,46 @@ func TestRun_PopulatesSourceCharterByIDAndNormalizeDeepClones(t *testing.T) {
 		t.Fatalf("expected empty SourceCharterByID to normalize to nil, got %v", emptyNorm.SourceCharterByID)
 	}
 }
+
+func TestBuildEvidenceContext_TruncationPointerBothToolModes(t *testing.T) {
+	ws := stageCARWorkspace(t, evidence.DefaultCaps(), nil)
+	const truncationEntry = "omitted 4 files after 16 MiB cap"
+
+	// Untruncated workspace: neither toolsEnabled=true nor toolsEnabled=false should emit truncation pointer.
+	ws.Manifest.Truncations = nil
+	for _, toolsEnabled := range []bool{true, false} {
+		ctxStr, err := buildEvidenceContext(ws, toolsEnabled)
+		if err != nil {
+			t.Fatalf("buildEvidenceContext(untruncated, toolsEnabled=%v): %v", toolsEnabled, err)
+		}
+		if strings.Contains(ctxStr, truncationRuleTitle) {
+			t.Errorf("untruncated buildEvidenceContext(toolsEnabled=%v) must NOT contain %q:\n%s", toolsEnabled, truncationRuleTitle, ctxStr)
+		}
+		if strings.Contains(ctxStr, "Staging truncations:") {
+			t.Errorf("untruncated buildEvidenceContext(toolsEnabled=%v) must NOT contain Staging truncations:\n%s", toolsEnabled, ctxStr)
+		}
+	}
+
+	// Truncated workspace: BOTH toolsEnabled=true and toolsEnabled=false must emit truncation pointer and entry.
+	ws.Manifest.Truncations = []string{truncationEntry}
+	for _, toolsEnabled := range []bool{true, false} {
+		ctxStr, err := buildEvidenceContext(ws, toolsEnabled)
+		if err != nil {
+			t.Fatalf("buildEvidenceContext(truncated, toolsEnabled=%v): %v", toolsEnabled, err)
+		}
+		if !strings.Contains(ctxStr, "Staging truncations:") {
+			t.Errorf("truncated buildEvidenceContext(toolsEnabled=%v) missing Staging truncations:\n%s", toolsEnabled, ctxStr)
+		}
+		if !strings.Contains(ctxStr, truncationEntry) {
+			t.Errorf("truncated buildEvidenceContext(toolsEnabled=%v) missing entry %q:\n%s", toolsEnabled, truncationEntry, ctxStr)
+		}
+		if !strings.Contains(ctxStr, truncationRuleTitle) {
+			t.Errorf("truncated buildEvidenceContext(toolsEnabled=%v) missing pointer %q:\n%s", toolsEnabled, truncationRuleTitle, ctxStr)
+		}
+		if !toolsEnabled {
+			if !strings.Contains(ctxStr, "package main") {
+				t.Errorf("truncated inline buildEvidenceContext(toolsEnabled=false) missing inline pack content:\n%s", ctxStr)
+			}
+		}
+	}
+}

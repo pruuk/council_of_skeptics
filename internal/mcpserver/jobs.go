@@ -20,14 +20,31 @@ import (
 )
 
 const (
-	maxFinishedJobs          = 32
-	finishedJobTTL           = time.Hour
-	maxActiveAsyncJobs       = 16
-	defaultWaitSeconds       = 45
-	maxWaitSeconds           = 120
-	defaultCancelWaitTimeout = 5 * time.Second
-	runningNextAction        = "Poll skeptics_get_review again with wait_seconds=45 (or up to 120 if your host timeout allows)."
+	maxFinishedJobs                 = 32
+	finishedJobTTL                  = time.Hour
+	maxActiveAsyncJobs              = 16
+	defaultWaitSeconds              = 45
+	recommendedClaudeMaxWaitSeconds = 90
+	maxWaitSeconds                  = 120
+	defaultCancelWaitTimeout        = 5 * time.Second
 )
+
+func resolveWaitSeconds(raw *int) (int, error) {
+	if raw == nil {
+		return defaultWaitSeconds, nil
+	}
+	if *raw < 0 || *raw > maxWaitSeconds {
+		return 0, fmt.Errorf("%w: wait_seconds must be between 0 and %d (got %d)", secerr.ErrValidation, maxWaitSeconds, *raw)
+	}
+	return *raw, nil
+}
+
+func waitSecondsGuidance() string {
+	return fmt.Sprintf(
+		"Poll skeptics_get_review again with wait_seconds=%d (Claude Code: stay <= %d to avoid host auto-backgrounding; Antigravity: up to %d).",
+		defaultWaitSeconds, recommendedClaudeMaxWaitSeconds, maxWaitSeconds,
+	)
+}
 
 type reviewJob struct {
 	id                 string
@@ -330,12 +347,9 @@ func (s *Server) handleGetReview(ctx context.Context, _ *mcp.CallToolRequest, in
 	if strings.TrimSpace(in.JobID) == "" {
 		return toolErrorResult(fmt.Errorf("%w: job_id must not be empty or whitespace", secerr.ErrValidation))
 	}
-	waitSec := defaultWaitSeconds
-	if in.WaitSeconds != nil {
-		if *in.WaitSeconds < 0 || *in.WaitSeconds > maxWaitSeconds {
-			return toolErrorResult(fmt.Errorf("%w: wait_seconds must be between 0 and %d (got %d)", secerr.ErrValidation, maxWaitSeconds, *in.WaitSeconds))
-		}
-		waitSec = *in.WaitSeconds
+	waitSec, err := resolveWaitSeconds(in.WaitSeconds)
+	if err != nil {
+		return toolErrorResult(err)
 	}
 
 	s.jobs.mu.Lock()
@@ -386,7 +400,7 @@ func (s *Server) handleGetReview(ctx context.Context, _ *mcp.CallToolRequest, in
 	case "running", "canceling":
 		nextAction := ""
 		if status == "running" {
-			nextAction = runningNextAction
+			nextAction = waitSecondsGuidance()
 		}
 		return marshalJSONToolResult(getReviewStatusResponse{
 			JobID:              in.JobID,

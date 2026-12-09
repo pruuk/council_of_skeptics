@@ -882,15 +882,15 @@ func TestRenderEvidenceBasisVerificationHintAndCalibratedConsistency(t *testing.
 		t.Fatalf("NormalizeResult expected calibrated confidence=medium, got %q", norm.Findings[0].Confidence)
 	}
 
-	// 1. Markdown renders calibrated confidence, Evidence Basis, and Verification Hint right after Recommendation.
+	// 1. Markdown renders calibrated confidence, Evidence Basis, and Verification Hint directly under Location.
 	md := RenderMarkdown(res)
 	wantMeta := "- **Severity:** `high` | **Confidence:** `medium` | **Evidence Basis:** `target_text_only` | **Category:** `security`\n"
 	if !strings.Contains(md, wantMeta) {
 		t.Errorf("Markdown missing expected calibrated metadata line:\nwant: %q\ngot:\n%s", wantMeta, md)
 	}
-	wantRecHint := "- **Recommendation:** Verify gateway config or enforce rate limit in service.\n- **Verification Hint:** Run git grep RateLimit across internal/gateway/ to confirm.\n"
-	if !strings.Contains(md, wantRecHint) {
-		t.Errorf("Markdown must render Verification Hint right after Recommendation:\nwant: %q\ngot:\n%s", wantRecHint, md)
+	wantLocHint := "- **Location:** `docs/spec.md:40`\n- **Verification Hint:** Run git grep RateLimit across internal/gateway/ to confirm.\n"
+	if !strings.Contains(md, wantLocHint) {
+		t.Errorf("Markdown must render Verification Hint directly under Location:\nwant: %q\ngot:\n%s", wantLocHint, md)
 	}
 
 	// 2. JSON (schema_version: 1) emits calibrated confidence AND always emits evidence_basis + verification_hint (no omitempty).
@@ -1142,10 +1142,10 @@ func TestRenderMarkdownItemHeadlineAndInjectionSafety(t *testing.T) {
 		t.Fatalf("expected intact escaped triage row for A-002:\n%s", md)
 	}
 
-	// When Title != "", - **Finding:** is rendered right after - **Location:**.
-	wantLocFinding := "- **Location:** `spec.md:10`\n- **Finding:** Full detailed finding body for A-001.\n"
-	if !strings.Contains(md, wantLocFinding) {
-		t.Fatalf("expected - **Finding:** right after - **Location:** when Title is non-empty:\n%s", md)
+	// When Title != "" and VerificationHint != "", - **Verification Hint:** appears directly under - **Location:** followed by - **Finding:**.
+	wantLocHintFinding := "- **Location:** `spec.md:10`\n- **Verification Hint:** hint\n- **Finding:** Full detailed finding body for A-001.\n"
+	if !strings.Contains(md, wantLocHintFinding) {
+		t.Fatalf("expected - **Verification Hint:** then - **Finding:** right after - **Location:** when Title is non-empty:\n%s", md)
 	}
 
 	// When Title == "", - **Finding:** is NOT duplicated.
@@ -1250,5 +1250,81 @@ func TestRenderMarkdownCharterAttributionAndJSONContract(t *testing.T) {
 	}
 	if _, exists := topEmpty["source_charters"]; exists {
 		t.Fatalf("expected source_charters key to be omitted when empty, got %s", string(topEmpty["source_charters"]))
+	}
+}
+
+func TestRenderMarkdownVerificationHintDirectlyUnderLocation(t *testing.T) {
+	res := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "mock",
+		Charters:      []string{"security-abuse"},
+		Duration:      100 * time.Millisecond,
+		Findings: []review.AdjudicatedItem{
+			{
+				Title:                 "Hinted finding with title",
+				Finding:               "Detailed finding text.",
+				Location:              "docs/spec.md:10",
+				Severity:              review.SeverityHigh,
+				Category:              "security",
+				Evidence:              "Missing auth clause.",
+				FailureScenario:       "Unauthorized call.",
+				Impact:                "Data exposure.",
+				Recommendation:        "Add auth clause.",
+				Confidence:            review.ConfidenceMedium,
+				EvidenceBasis:         review.EvidenceBasisTargetTextOnly,
+				VerificationHint:      "For the author: grep AuthMiddleware internal/api/",
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "Upheld.",
+			},
+		},
+		Concerns: []review.AdjudicatedItem{
+			{
+				Title:                 "Unhinted concern with title",
+				Finding:               "Detailed concern text.",
+				Location:              "docs/spec.md:20",
+				Severity:              review.SeverityMedium,
+				Category:              "clarity",
+				Evidence:              "Ambiguous timeout.",
+				FailureScenario:       "Timeout mismatch.",
+				Impact:                "Retries fail.",
+				Recommendation:        "Document timeout.",
+				Confidence:            review.ConfidenceMedium,
+				EvidenceBasis:         review.EvidenceBasisTargetTextOnly,
+				VerificationHint:      "",
+				SourceFindingIDs:      []string{"F-002"},
+				AdjudicationRationale: "Concern.",
+			},
+		},
+	}
+
+	md := RenderMarkdown(res)
+
+	idxA1 := strings.Index(md, "### A-001:")
+	idxConcerns := strings.Index(md, "## Concerns (Investigate)")
+	idxObs := strings.Index(md, "## Observations (Informational)")
+	if idxA1 < 0 || idxConcerns < 0 || idxObs < 0 {
+		t.Fatalf("missing expected section markers:\n%s", md)
+	}
+
+	a1Block := md[idxA1:idxConcerns]
+	a2Block := md[idxConcerns:idxObs]
+
+	// Hinted item: count == 1 and line immediately following Location is Verification Hint (before Finding and Evidence).
+	if got := strings.Count(a1Block, "- **Verification Hint:**"); got != 1 {
+		t.Fatalf("expected exactly 1 Verification Hint in hinted item, got %d:\n%s", got, a1Block)
+	}
+	wantA1Lines := "- **Location:** `docs/spec.md:10`\n- **Verification Hint:** For the author: grep AuthMiddleware internal/api/\n- **Finding:** Detailed finding text.\n- **Evidence:** Missing auth clause.\n"
+	if !strings.Contains(a1Block, wantA1Lines) {
+		t.Fatalf("hinted item lines out of order:\nwant:\n%s\ngot:\n%s", wantA1Lines, a1Block)
+	}
+
+	// Empty-hint item: count == 0 and Finding appears directly after Location.
+	if got := strings.Count(a2Block, "- **Verification Hint:**"); got != 0 {
+		t.Fatalf("expected 0 Verification Hint bullets when empty, got %d:\n%s", got, a2Block)
+	}
+	wantA2Lines := "- **Location:** `docs/spec.md:20`\n- **Finding:** Detailed concern text.\n"
+	if !strings.Contains(a2Block, wantA2Lines) {
+		t.Fatalf("empty-hint item must render Finding directly after Location:\nwant:\n%s\ngot:\n%s", wantA2Lines, a2Block)
 	}
 }

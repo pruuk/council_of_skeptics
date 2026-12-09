@@ -517,3 +517,156 @@ func TestPromptRequirementMatrixAndBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestM11TruncationCalibrationAndMergeHygieneMatrix(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	sampleCharter := builtins[0]
+
+	// Direct constant guards on canonical Stage 1 prompt rules.
+	for _, phrase := range []string{`"no callers"`, `"unused"`, `"dead code"`, `"never set"`, `"never called"`} {
+		if !strings.Contains(truncationAbsenceClaimRule, phrase) {
+			t.Fatalf("truncationAbsenceClaimRule missing required absence phrase %s", phrase)
+		}
+	}
+	for _, required := range []string{truncationRuleTitle, `"target_text_only"`, `<= 0.50`, "truncat"} {
+		if !strings.Contains(strings.ToLower(truncationAbsenceClaimRule), strings.ToLower(required)) {
+			t.Fatalf("truncationAbsenceClaimRule missing required token %q: %s", required, truncationAbsenceClaimRule)
+		}
+	}
+	if strings.Contains(strings.ToLower(truncationAbsenceClaimRule), "tier 2") {
+		t.Fatalf("truncationAbsenceClaimRule must not contain Stage 4 Tier 2 wording: %s", truncationAbsenceClaimRule)
+	}
+	if strings.Contains(strings.ToLower(stage4MergeHygieneRule), "dismiss") {
+		t.Fatalf("stage4MergeHygieneRule must not contain 'dismiss' wording/permission: %s", stage4MergeHygieneRule)
+	}
+
+	buildPrompt := func(stage string, mode evidence.Mode, tools bool) string {
+		switch stage {
+		case "stage2":
+			return BuildStage2SystemPrompt(sampleCharter, mode, tools)
+		case "stage3":
+			return BuildStage3SystemPrompt(sampleCharter, mode, tools)
+		case "stage4":
+			return BuildStage4SystemPrompt(mode, tools)
+		default:
+			t.Fatalf("unknown stage %q", stage)
+			return ""
+		}
+	}
+
+	modeVariants := []struct {
+		label string
+		mode  evidence.Mode
+		tools bool
+	}{
+		{"BAR_tools_false", evidence.ModeBAR, false},
+		{"CAR_tools_false", evidence.ModeCAR, false},
+		{"CAR_tools_true", evidence.ModeCAR, true},
+	}
+
+	// 9-row Stage (2, 3, 4) x (BAR/tools=false, CAR/tools=false, CAR/tools=true) matrix.
+	for _, stage := range []string{"stage2", "stage3", "stage4"} {
+		for _, mv := range modeVariants {
+			name := stage + "_" + mv.label
+			t.Run(name, func(t *testing.T) {
+				prompt := buildPrompt(stage, mv.mode, mv.tools)
+
+				// 1. Canonical truncation absence-claim rule present in ALL 9 combinations.
+				if !strings.Contains(prompt, truncationAbsenceClaimRule) {
+					t.Errorf("%s missing full truncationAbsenceClaimRule", name)
+				}
+
+				// 2. "For the author:" present when !toolsEnabled and absent when toolsEnabled == true.
+				hasForAuthor := strings.Contains(prompt, "For the author:")
+				if !mv.tools && !hasForAuthor {
+					t.Errorf("%s (!toolsEnabled) missing \"For the author:\" verification_hint guidance", name)
+				}
+				if mv.tools && hasForAuthor {
+					t.Errorf("%s (toolsEnabled) must NOT contain \"For the author:\" guidance", name)
+				}
+
+				// 3. Distinctive stage4TruncationTierClause and Tier 1 precedence exception present in Stage 4 only, absent in Stage 2/3.
+				hasTierClause := strings.Contains(prompt, stage4TruncationTierClause)
+				const tier1PrecedenceException = "EXCEPT absence/dead-code claims over a truncated workspace (which belong in Tier 2)"
+				hasTier1Exception := strings.Contains(prompt, tier1PrecedenceException)
+				if stage == "stage4" && !hasTierClause {
+					t.Errorf("%s missing stage4TruncationTierClause %q", name, stage4TruncationTierClause)
+				}
+				if stage == "stage4" && !hasTier1Exception {
+					t.Errorf("%s missing Tier 1 precedence exception %q", name, tier1PrecedenceException)
+				}
+				if stage != "stage4" && hasTierClause {
+					t.Errorf("%s must NOT contain stage4TruncationTierClause", name)
+				}
+				if stage != "stage4" && hasTier1Exception {
+					t.Errorf("%s must NOT contain Tier 1 precedence exception", name)
+				}
+				if stage != "stage4" && strings.Contains(prompt, "Tier 2") {
+					t.Errorf("%s must NOT contain \"Tier 2\" wording", name)
+				}
+
+				// 4. stage4MergeHygieneRule present in Stage 4 when !toolsEnabled and absent otherwise.
+				hasMergeHygiene := strings.Contains(prompt, stage4MergeHygieneRule)
+				wantMergeHygiene := stage == "stage4" && !mv.tools
+				if wantMergeHygiene && !hasMergeHygiene {
+					t.Errorf("%s missing stage4MergeHygieneRule", name)
+				}
+				if !wantMergeHygiene && hasMergeHygiene {
+					t.Errorf("%s must NOT contain stage4MergeHygieneRule", name)
+				}
+			})
+		}
+	}
+}
+
+func TestBuildManifestSummaryTruncationPointerAndStage4UserPrompt(t *testing.T) {
+	base := evidence.Manifest{
+		Mode: evidence.ModeCAR,
+		StagedFiles: []evidence.StagedFile{
+			{RelPath: "diff/changes.patch", Role: evidence.RoleDiff, Bytes: 120},
+		},
+		TotalBytes: 120,
+	}
+
+	// Untruncated manifest must omit the truncation pointer.
+	untruncatedSummary, err := BuildManifestSummary(base)
+	if err != nil {
+		t.Fatalf("BuildManifestSummary(untruncated): %v", err)
+	}
+	if strings.Contains(untruncatedSummary, truncationRuleTitle) {
+		t.Fatalf("untruncated manifest summary must NOT contain %q:\n%s", truncationRuleTitle, untruncatedSummary)
+	}
+	if strings.Contains(untruncatedSummary, "Staging truncations:") {
+		t.Fatalf("untruncated manifest summary must NOT contain Staging truncations:\n%s", untruncatedSummary)
+	}
+
+	// Truncated manifest must include Staging truncations and the neutral pointer referencing truncationRuleTitle.
+	truncated := base
+	truncated.Truncations = []string{"omitted 4 files after 16 MiB cap"}
+	truncatedSummary, err := BuildManifestSummary(truncated)
+	if err != nil {
+		t.Fatalf("BuildManifestSummary(truncated): %v", err)
+	}
+	if !strings.Contains(truncatedSummary, "Staging truncations:") {
+		t.Fatalf("truncated manifest summary missing Staging truncations:\n%s", truncatedSummary)
+	}
+	if !strings.Contains(truncatedSummary, truncationRuleTitle) {
+		t.Fatalf("truncated manifest summary missing pointer referencing %q:\n%s", truncationRuleTitle, truncatedSummary)
+	}
+
+	// Stage 4 user prompt built with truncated manifest summary preserves both.
+	s4User, err := BuildStage4UserPrompt(Stage4PromptInput{
+		EvidenceContext: truncatedSummary,
+		ToolsEnabled:    true,
+		Warnings:        truncated.Truncations,
+	})
+	if err != nil {
+		t.Fatalf("BuildStage4UserPrompt: %v", err)
+	}
+	if !strings.Contains(s4User, "Staging truncations:") || !strings.Contains(s4User, truncationRuleTitle) {
+		t.Fatalf("Stage 4 user prompt missing Staging truncations or %q pointer:\n%s", truncationRuleTitle, s4User)
+	}
+}

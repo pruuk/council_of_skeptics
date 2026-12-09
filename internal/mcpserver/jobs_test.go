@@ -889,6 +889,94 @@ func TestAsyncValidationGuards(t *testing.T) {
 	})
 }
 
+func TestAsyncGetReviewWaitSecondsBoundaries(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fb := &fakeBackend{
+		reviewFn: func(ctx context.Context, _ service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			close(entered)
+			select {
+			case <-release:
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+			case <-ctx.Done():
+				return service.ReviewOutput{}, ctx.Err()
+			}
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	env.srv.jobs.mu.Lock()
+	env.srv.jobs.waitUnit = time.Millisecond
+	env.srv.jobs.mu.Unlock()
+	t.Cleanup(func() { close(release) })
+
+	ctx := context.Background()
+	started := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend did not start")
+	}
+
+	intPtr := func(v int) *int { return &v }
+	wantNextAction := "Poll skeptics_get_review again with wait_seconds=45 (Claude Code: stay <= 90 to avoid host auto-backgrounding; Antigravity: up to 120)."
+
+	cases := []struct {
+		name        string
+		waitSeconds *int
+		wantReject  bool
+		minElapsed  time.Duration
+	}{
+		{name: "neg_1_rejected", waitSeconds: intPtr(-1), wantReject: true},
+		{name: "over_120_rejected", waitSeconds: intPtr(121), wantReject: true},
+		{name: "zero_accepted", waitSeconds: intPtr(0)},
+		{name: "claude_max_90_accepted", waitSeconds: intPtr(90)},
+		{name: "max_120_accepted", waitSeconds: intPtr(120)},
+		{name: "omitted_defaults_to_45", waitSeconds: nil, minElapsed: 25 * time.Millisecond},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"job_id": started.JobID}
+			if tc.waitSeconds != nil {
+				args["wait_seconds"] = *tc.waitSeconds
+			}
+			start := time.Now()
+			res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "skeptics_get_review",
+				Arguments: args,
+			})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("unexpected protocol error: %v", err)
+			}
+			txt := firstText(t, res)
+			if tc.wantReject {
+				if !res.IsError || !strings.HasPrefix(txt, "[validation]") {
+					t.Fatalf("expected [validation] rejection, got IsError=%v text=%q", res.IsError, txt)
+				}
+				return
+			}
+			if res.IsError {
+				t.Fatalf("expected accepted wait_seconds, got tool error: %s", txt)
+			}
+			var st getReviewStatusResponse
+			if err := json.Unmarshal([]byte(txt), &st); err != nil {
+				t.Fatalf("unmarshal status: %v", err)
+			}
+			if st.Status != "running" {
+				t.Fatalf("status = %q, want running", st.Status)
+			}
+			if st.NextAction != wantNextAction {
+				t.Fatalf("next_action = %q, want %q", st.NextAction, wantNextAction)
+			}
+			if tc.minElapsed > 0 && elapsed < tc.minElapsed {
+				t.Fatalf("omitted wait_seconds returned in %v (< %v); expected default 45 wait units", elapsed, tc.minElapsed)
+			}
+		})
+	}
+}
+
 func TestSaveReviewReport(t *testing.T) {
 	fixedTime := time.Date(2026, 12, 7, 14, 30, 5, 0, time.Local)
 	expectedTS := fixedTime.Local().Format(reportTimestampPattern)
@@ -1218,7 +1306,7 @@ func TestAsyncGetReviewStructuredProgressAndNextAction(t *testing.T) {
 	if st2.CompletedReviewers != 2 || st2.TotalReviewers != 3 || st2.TimedOutReviewers != 1 {
 		t.Fatalf("stage2 counts = (%d, %d, %d), want (2, 3, 1)", st2.CompletedReviewers, st2.TotalReviewers, st2.TimedOutReviewers)
 	}
-	wantNextAction := "Poll skeptics_get_review again with wait_seconds=45 (or up to 120 if your host timeout allows)."
+	wantNextAction := "Poll skeptics_get_review again with wait_seconds=45 (Claude Code: stay <= 90 to avoid host auto-backgrounding; Antigravity: up to 120)."
 	if st2.NextAction != wantNextAction {
 		t.Fatalf("next_action = %q, want %q", st2.NextAction, wantNextAction)
 	}
@@ -1566,4 +1654,40 @@ func TestMCPAsyncPlanCARAndBARIsolationMatrix(t *testing.T) {
 			t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount.Load())
 		}
 	})
+}
+
+func TestResolveWaitSeconds(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	tests := []struct {
+		name    string
+		raw     *int
+		want    int
+		wantErr error
+	}{
+		{name: "nil defaults to 45", raw: nil, want: 45},
+		{name: "zero immediate poll", raw: intPtr(0), want: 0},
+		{name: "recommended claude max 90", raw: intPtr(90), want: 90},
+		{name: "max 120", raw: intPtr(120), want: 120},
+		{name: "negative -1 rejected", raw: intPtr(-1), wantErr: secerr.ErrValidation},
+		{name: "above max 121 rejected", raw: intPtr(121), wantErr: secerr.ErrValidation},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveWaitSeconds(tc.raw)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("resolveWaitSeconds(%v) err = %v, want %v", tc.raw, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveWaitSeconds(%v) unexpected err: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveWaitSeconds(%v) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
 }

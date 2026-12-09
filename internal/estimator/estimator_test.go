@@ -2070,3 +2070,173 @@ func TestEstimate_TargetSpecSanitizesDocsAndAbsoluteHostPaths(t *testing.T) {
 		t.Fatalf("sanitizeContextSnippet(C1/bidi) = %q, want %q", got, "a b c d e")
 	}
 }
+
+func TestEstimate_APIIntegrationContractsNewHTTPSignals(t *testing.T) {
+	builtins := loadBuiltinsOrFatal(t)
+
+	runDiff := func(t *testing.T, diffContent string) Result {
+		t.Helper()
+		ws := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"diff/changes.patch": {role: evidence.RoleDiff, content: []byte(diffContent)},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeCAR,
+			TargetKind:   charter.TargetCode,
+			Catalog:      builtins,
+			MaxReviewers: 6,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		return res
+	}
+
+	// Paired baseline diff with zero pre-existing or new api-integration-contracts signals.
+	baselineDiff := strings.Join([]string{
+		"diff --git a/internal/web/format.go b/internal/web/format.go",
+		"--- a/internal/web/format.go",
+		"+++ b/internal/web/format.go",
+		"@@ -1,3 +1,5 @@",
+		" package web",
+		"+func FormatLabel(name string) string {",
+		"+    return name",
+		"+}",
+	}, "\n") + "\n"
+
+	baseRes := runDiff(t, baselineDiff)
+	if _, ok := findSelection(baseRes.Selected, "api-integration-contracts"); ok {
+		t.Fatalf("baseline diff must NOT activate api-integration-contracts; selected=%v", selectedIDs(baseRes))
+	}
+
+	// 5-row isolated per-signal table: each diff contains ONLY that single new signal and zero pre-existing API signals.
+	signalCases := []struct {
+		signal string
+		diff   string
+	}{
+		{
+			signal: "routes/",
+			diff: strings.Join([]string{
+				"diff --git a/internal/routes/items.go b/internal/routes/items.go",
+				"--- a/internal/routes/items.go",
+				"+++ b/internal/routes/items.go",
+				"@@ -1,2 +1,4 @@",
+				" package routes",
+				"+func RegisterItems() {}",
+			}, "\n") + "\n",
+		},
+		{
+			signal: "handlers/",
+			diff: strings.Join([]string{
+				"diff --git a/internal/handlers/items.go b/internal/handlers/items.go",
+				"--- a/internal/handlers/items.go",
+				"+++ b/internal/handlers/items.go",
+				"@@ -1,2 +1,4 @@",
+				" package handlers",
+				"+func HandleItems() {}",
+			}, "\n") + "\n",
+		},
+		{
+			signal: "ServeHTTP",
+			diff: strings.Join([]string{
+				"diff --git a/internal/web/items.go b/internal/web/items.go",
+				"--- a/internal/web/items.go",
+				"+++ b/internal/web/items.go",
+				"@@ -1,2 +1,4 @@",
+				" package web",
+				"+func (s *Server) ServeHTTP(w any, r any) {}",
+			}, "\n") + "\n",
+		},
+		{
+			signal: "http.ResponseWriter",
+			diff: strings.Join([]string{
+				"diff --git a/internal/web/items.go b/internal/web/items.go",
+				"--- a/internal/web/items.go",
+				"+++ b/internal/web/items.go",
+				"@@ -1,2 +1,4 @@",
+				" package web",
+				"+func WriteItem(w http.ResponseWriter) {}",
+			}, "\n") + "\n",
+		},
+		{
+			signal: "StatusCode",
+			diff: strings.Join([]string{
+				"diff --git a/internal/web/items.go b/internal/web/items.go",
+				"--- a/internal/web/items.go",
+				"+++ b/internal/web/items.go",
+				"@@ -1,2 +1,4 @@",
+				" package web",
+				"+func CheckReply(code int) bool { return resp.StatusCode == code }",
+			}, "\n") + "\n",
+		},
+	}
+
+	for _, tc := range signalCases {
+		t.Run("isolated_"+tc.signal, func(t *testing.T) {
+			res := runDiff(t, tc.diff)
+			sel, ok := findSelection(res.Selected, "api-integration-contracts")
+			if !ok {
+				t.Fatalf("signal %q failed to activate api-integration-contracts; selected=%v", tc.signal, selectedIDs(res))
+			}
+			if !slices.Contains(sel.MatchedSignals, tc.signal) {
+				t.Fatalf("api-integration-contracts matched %v, want signal %q", sel.MatchedSignals, tc.signal)
+			}
+			if len(sel.MatchedSignals) != 1 {
+				t.Fatalf("isolated fixture for %q matched extra signals %v; expected strictly 1 signal", tc.signal, sel.MatchedSignals)
+			}
+		})
+	}
+
+	// Representative spec negative fixture: natural prose mentioning route, handler,
+	// status code, and response writer without exact case-sensitive/path signals must NOT
+	// activate api-integration-contracts.
+	t.Run("spec_negative_fixture", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-spec.md": {
+				role: evidence.RoleTarget,
+				content: []byte(
+					"# Internal Dispatch Refactor Spec\n\n" +
+						"Each command route delegates to a dedicated handler that validates arguments,\n" +
+						"records a numeric status code, and flushes output through a buffered response writer.\n" +
+						"No external protocols or wire formats are modified.\n",
+				),
+			},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetSpec,
+			Catalog:      builtins,
+			MaxReviewers: 6,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		if _, ok := findSelection(res.Selected, "api-integration-contracts"); ok {
+			t.Fatalf("neutral spec fixture must NOT activate api-integration-contracts; selected=%v", selectedIDs(res))
+		}
+	})
+
+	// Explicit non-HTTP code-diff fixture documenting expected activation behavior of handlers/.
+	t.Run("non_http_ansible_handlers_documented", func(t *testing.T) {
+		ansibleDiff := strings.Join([]string{
+			"diff --git a/roles/web/handlers/main.yml b/roles/web/handlers/main.yml",
+			"--- a/roles/web/handlers/main.yml",
+			"+++ b/roles/web/handlers/main.yml",
+			"@@ -1,2 +1,4 @@",
+			"+- name: reload nginx",
+			"+  service: name=nginx state=reloaded",
+		}, "\n") + "\n"
+		res := runDiff(t, ansibleDiff)
+		sel, ok := findSelection(res.Selected, "api-integration-contracts")
+		if !ok || !slices.Contains(sel.MatchedSignals, "handlers/") {
+			t.Fatalf("expected roles/web/handlers/main.yml to match approved handlers/ signal; selected=%v", selectedIDs(res))
+		}
+	})
+}
