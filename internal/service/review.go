@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 )
 
@@ -30,6 +31,7 @@ type ReviewRequest struct {
 	MaxReviewers   *int
 	MaxConcurrency *int
 	AccessPolicy   review.AccessPolicy
+	RootPolicy     evidence.RootPolicy
 	OnProgress     func(review.ProgressEvent)
 }
 
@@ -68,6 +70,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 			repoRoot:       req.RepoRoot,
 			maxInlineBytes: req.MaxInlineBytes,
 			keepStage:      req.KeepStage,
+			rootPolicy:     req.RootPolicy,
 		},
 		pp: providerParams{
 			profile:    req.Profile,

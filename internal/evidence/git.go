@@ -32,14 +32,39 @@ var allowedGitEnvKeys = map[string]struct{}{
 	"USERPROFILE": {},
 }
 
-// safeGitRunner executes hardened git subcommands (diff and ls-files) after
-// pre-scanning .git/config for executable or remote-fetch directives.
-type safeGitRunner struct {
-	gitBinary string
+var (
+	errGitDirOutsideRoots    = fmt.Errorf("%w: linked worktree gitdir is outside allowed roots; include the parent repository root in --root", secerr.ErrTrustBoundary)
+	errCommonDirOutsideRoots = fmt.Errorf("%w: linked worktree commondir is outside allowed roots; include the parent repository root in --root", secerr.ErrTrustBoundary)
+)
+
+// gitLayout holds the validated, immutable git directory layout resolved once
+// per safeGitRunner/repo for the duration of a single Stage call.
+type gitLayout struct {
+	canonRoot string
+	gitDir    string
+	commonDir string
+	safeDirs  []string
 }
 
-func newSafeGitRunner() *safeGitRunner {
-	return &safeGitRunner{gitBinary: "git"}
+// safeGitRunner executes hardened git subcommands (diff and ls-files) after
+// pre-scanning git configuration files for executable or remote-fetch
+// directives. A fresh runner is constructed per Stage call so layouts are
+// reused across Diff and ListFiles within one request without cross-request
+// caching.
+type safeGitRunner struct {
+	gitBinary string
+	policy    RootPolicy
+
+	resolved     bool
+	resolvedRepo string
+	layout       gitLayout
+}
+
+func newSafeGitRunner(policy RootPolicy) *safeGitRunner {
+	return &safeGitRunner{
+		gitBinary: "git",
+		policy:    policy,
+	}
 }
 
 // canonicalRepoRoot validates and canonicalizes repoRoot and verifies that
@@ -48,11 +73,7 @@ func canonicalRepoRoot(repoRoot string) (string, error) {
 	if repoRoot == "" {
 		return "", fmt.Errorf("%w: empty repo root", secerr.ErrValidation)
 	}
-	absRoot, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return "", fmt.Errorf("%w: resolve repo root %q: %v", secerr.ErrValidation, repoRoot, err)
-	}
-	canonRoot, err := filepath.EvalSymlinks(absRoot)
+	canonRoot, err := CanonicalizePath(repoRoot)
 	if err != nil {
 		return "", fmt.Errorf("%w: canonicalize repo root %q: %v", secerr.ErrValidation, repoRoot, err)
 	}
@@ -66,97 +87,354 @@ func canonicalRepoRoot(repoRoot string) (string, error) {
 	return canonRoot, nil
 }
 
-// scanGitConfig resolves .git/config (including gitfile worktrees and
-// commondir/config) and fails closed with secerr.ErrTrustBoundary if any
-// executable, include, or remote-fetch directive is present.
-func scanGitConfig(repoRoot string) error {
+func isWithinAnyRoot(candAbs string, canonRoots []string) bool {
+	for _, root := range canonRoots {
+		if IsLexicallyContained(root, candAbs) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameCanonicalPath(a, b string) bool {
+	return IsLexicallyContained(a, b) && IsLexicallyContained(b, a)
+}
+
+// resolveAndScanGitLayout validates the .git entry (plain directory, contained
+// symlink, Case A contained gitfile, or Case B linked git worktree) against
+// policy, enforces worktree invariants, scans all 4 config files (config and
+// config.worktree in gitDir and commonDir), and returns the immutable gitLayout.
+func resolveAndScanGitLayout(repoRoot string, policy RootPolicy) (gitLayout, error) {
+	var canonRoots, absRoots []string
+	if policy.Enforce {
+		if len(policy.Roots) == 0 {
+			return gitLayout{}, fmt.Errorf("%w: root policy enforces containment with no allowed roots", secerr.ErrTrustBoundary)
+		}
+		canonRoots = make([]string, 0, len(policy.Roots))
+		absRoots = make([]string, 0, len(policy.Roots))
+		for _, r := range policy.Roots {
+			// Retain cleaned absRoots alongside canonRoots so lexical pre-checks
+			// accept Windows 8.3 short-path spellings (e.g. CALABE~1 vs Calabe Davis)
+			// before post-canonicalization containment against canonRoots runs.
+			ar, err := filepath.Abs(r)
+			if err != nil {
+				return gitLayout{}, fmt.Errorf("%w: resolve allowed root %q: %v", secerr.ErrTrustBoundary, r, err)
+			}
+			cr, err := CanonicalizePath(r)
+			if err != nil {
+				return gitLayout{}, fmt.Errorf("%w: canonicalize allowed root %q: %v", secerr.ErrTrustBoundary, r, err)
+			}
+			absRoots = append(absRoots, filepath.Clean(ar))
+			canonRoots = append(canonRoots, cr)
+		}
+	}
+
 	canonRoot, err := canonicalRepoRoot(repoRoot)
 	if err != nil {
-		return err
+		return gitLayout{}, err
 	}
 
 	gitEntry := filepath.Join(canonRoot, ".git")
 	info, err := os.Lstat(gitEntry)
 	if err != nil {
-		return fmt.Errorf("%w: lstat %q: %v", secerr.ErrTrustBoundary, gitEntry, err)
+		return gitLayout{}, fmt.Errorf("%w: lstat %q: %v", secerr.ErrTrustBoundary, gitEntry, err)
 	}
 
-	var gitDir string
+	var gitDir, commonDir string
 	switch {
-	case info.Mode()&os.ModeSymlink != 0:
+	case isSymlinkOrReparse(info.Mode()):
 		resolved, err := CheckContainedPath(canonRoot, gitEntry)
 		if err != nil {
-			return fmt.Errorf("%w: .git symlink escapes repo root: %v", secerr.ErrTrustBoundary, err)
+			return gitLayout{}, fmt.Errorf("%w: .git symlink escapes repo root: %v", secerr.ErrTrustBoundary, err)
 		}
 		targetInfo, err := os.Stat(resolved)
 		if err != nil || !targetInfo.IsDir() {
-			return fmt.Errorf("%w: .git symlink target is invalid", secerr.ErrTrustBoundary)
+			return gitLayout{}, fmt.Errorf("%w: .git symlink target is invalid", secerr.ErrTrustBoundary)
 		}
 		gitDir = resolved
+		commonDir, err = resolveContainedCommonDir(canonRoot, gitDir)
+		if err != nil {
+			return gitLayout{}, err
+		}
 
 	case info.IsDir():
 		gitDir = gitEntry
+		commonDir, err = resolveContainedCommonDir(canonRoot, gitDir)
+		if err != nil {
+			return gitLayout{}, err
+		}
 
 	case info.Mode().IsRegular():
 		data, err := ReadStandaloneFile(gitEntry, maxGitConfigBytes)
 		if err != nil {
-			return fmt.Errorf("%w: read .git gitfile: %v", secerr.ErrTrustBoundary, err)
+			return gitLayout{}, fmt.Errorf("%w: read .git gitfile: %v", secerr.ErrTrustBoundary, err)
 		}
 		rawTarget, ok := parseGitFileDir(string(data))
 		if !ok {
-			return fmt.Errorf("%w: invalid .git gitfile format", secerr.ErrTrustBoundary)
+			return gitLayout{}, fmt.Errorf("%w: invalid .git gitfile format", secerr.ErrTrustBoundary)
 		}
-		candidate := rawTarget
+		candidate := filepath.FromSlash(rawTarget)
 		if !filepath.IsAbs(candidate) {
 			candidate = filepath.Join(canonRoot, candidate)
 		}
-		resolved, err := CheckContainedPath(canonRoot, candidate)
-		if err != nil {
-			return fmt.Errorf("%w: .git gitdir %q escapes repo root: %v", secerr.ErrTrustBoundary, rawTarget, err)
+		candidate = filepath.Clean(candidate)
+
+		if IsLexicallyContained(canonRoot, candidate) {
+			// Case A: gitdir inside canonRoot.
+			resolved, err := CheckContainedPath(canonRoot, candidate)
+			if err != nil {
+				return gitLayout{}, fmt.Errorf("%w: .git gitdir escapes repo root: %v", secerr.ErrTrustBoundary, err)
+			}
+			targetInfo, err := os.Stat(resolved)
+			if err != nil || !targetInfo.IsDir() {
+				return gitLayout{}, fmt.Errorf("%w: .git gitdir is not a directory", secerr.ErrTrustBoundary)
+			}
+			gitDir = resolved
+			commonDir, err = resolveContainedCommonDir(canonRoot, gitDir)
+			if err != nil {
+				return gitLayout{}, err
+			}
+		} else {
+			// Case B: linked git worktree outside canonRoot (strict allowlist-first order).
+			gitDir, commonDir, err = resolveLinkedWorktree(canonRoot, candidate, policy.Enforce, canonRoots, absRoots)
+			if err != nil {
+				return gitLayout{}, err
+			}
 		}
-		targetInfo, err := os.Stat(resolved)
-		if err != nil || !targetInfo.IsDir() {
-			return fmt.Errorf("%w: .git gitdir %q is not a directory", secerr.ErrTrustBoundary, rawTarget)
-		}
-		gitDir = resolved
 
 	default:
-		return fmt.Errorf("%w: unsupported .git file mode %s", secerr.ErrTrustBoundary, info.Mode())
+		return gitLayout{}, fmt.Errorf("%w: unsupported .git file mode %s", secerr.ErrTrustBoundary, info.Mode())
 	}
 
-	if err := scanGitConfigFile(canonRoot, filepath.Join(gitDir, "config")); err != nil {
-		return err
+	// Scan all 4 config files (gitDir + commonDir; config + config.worktree)
+	// and aggregate all forbidden-directive violations into one bounded error.
+	type cfgTarget struct {
+		ownerDir string
+		path     string
+		label    string
+	}
+	hasSeparateCommon := commonDir != "" && !sameCanonicalPath(commonDir, gitDir)
+	targets := []cfgTarget{
+		{ownerDir: gitDir, path: filepath.Join(gitDir, "config"), label: "config"},
+		{ownerDir: gitDir, path: filepath.Join(gitDir, "config.worktree"), label: "config.worktree"},
+	}
+	if hasSeparateCommon {
+		targets[0].label = "worktree config"
+		targets[1].label = "worktree config.worktree"
+		targets = append(targets,
+			cfgTarget{ownerDir: commonDir, path: filepath.Join(commonDir, "config"), label: "common config"},
+			cfgTarget{ownerDir: commonDir, path: filepath.Join(commonDir, "config.worktree"), label: "common config.worktree"},
+		)
 	}
 
-	// If this is a linked worktree, also validate and scan <commondir>/config.
+	var violations []string
+	for _, tgt := range targets {
+		v, err := scanGitConfigFile(tgt.ownerDir, tgt.path, tgt.label)
+		if err != nil {
+			return gitLayout{}, err
+		}
+		violations = append(violations, v...)
+	}
+	if len(violations) > 0 {
+		return gitLayout{}, secerr.FormatTrustBoundaryViolations(
+			"forbidden git config directive(s)",
+			violations,
+			"remove or comment these directives in git config, or review from a clean clone without them",
+		)
+	}
+
+	safeDirs := []string{canonRoot}
+	if commonDir != "" {
+		safeDirs = append(safeDirs, gitDir, commonDir)
+	}
+	return gitLayout{
+		canonRoot: canonRoot,
+		gitDir:    gitDir,
+		commonDir: commonDir,
+		safeDirs:  safeDirs,
+	}, nil
+}
+
+// resolveContainedCommonDir probes <gitDir>/commondir for plain .git/ dirs,
+// .git symlinks, and Case A gitfiles. If present, commondir must be a regular
+// file inside gitDir whose target resolves inside canonRoot.
+func resolveContainedCommonDir(canonRoot, gitDir string) (string, error) {
 	commonDirFile := filepath.Join(gitDir, "commondir")
-	if _, err := os.Lstat(commonDirFile); err == nil {
-		if _, err := CheckContainedPath(canonRoot, commonDirFile); err != nil {
-			return fmt.Errorf("%w: commondir file escapes repo root: %v", secerr.ErrTrustBoundary, err)
+	info, err := os.Lstat(commonDirFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
 		}
-		rawCommon, err := ReadStandaloneFile(commonDirFile, maxGitConfigBytes)
-		if err != nil {
-			return fmt.Errorf("%w: read commondir: %v", secerr.ErrTrustBoundary, err)
+		return "", fmt.Errorf("%w: inspect commondir: %v", secerr.ErrTrustBoundary, err)
+	}
+	if isSymlinkOrReparse(info.Mode()) || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: commondir must be a regular file", secerr.ErrTrustBoundary)
+	}
+	if _, err := CheckContainedPath(gitDir, commonDirFile); err != nil {
+		return "", fmt.Errorf("%w: commondir file escapes gitdir: %v", secerr.ErrTrustBoundary, err)
+	}
+	rawCommon, err := ReadStandaloneFile(commonDirFile, maxGitConfigBytes)
+	if err != nil {
+		return "", fmt.Errorf("%w: read commondir: %v", secerr.ErrTrustBoundary, err)
+	}
+	commonTarget := strings.TrimSpace(string(rawCommon))
+	if commonTarget == "" {
+		return "", fmt.Errorf("%w: empty commondir file", secerr.ErrTrustBoundary)
+	}
+	commonCandidate := filepath.FromSlash(commonTarget)
+	if !filepath.IsAbs(commonCandidate) {
+		commonCandidate = filepath.Join(gitDir, commonCandidate)
+	}
+	resolvedCommon, err := CheckContainedPath(canonRoot, commonCandidate)
+	if err != nil {
+		return "", fmt.Errorf("%w: commondir escapes repo root: %v", secerr.ErrTrustBoundary, err)
+	}
+	commonInfo, err := os.Stat(resolvedCommon)
+	if err != nil || !commonInfo.IsDir() {
+		return "", fmt.Errorf("%w: commondir target is not a directory", secerr.ErrTrustBoundary)
+	}
+	return resolvedCommon, nil
+}
+
+// resolveLinkedWorktree validates a Case B linked git worktree in strict
+// allowlist-first order to prevent out-of-root existence oracles and cross-repo
+// worktree borrowing.
+func resolveLinkedWorktree(canonRoot, candidate string, enforce bool, canonRoots, absRoots []string) (string, string, error) {
+	// 1. Allowlist check on gitDir BEFORE any filesystem stat/canonicalization.
+	if enforce && !isWithinAnyRoot(candidate, canonRoots) && !isWithinAnyRoot(candidate, absRoots) {
+		return "", "", errGitDirOutsideRoots
+	}
+	resolvedGitDir, err := CanonicalizePath(candidate)
+	if err != nil {
+		if enforce {
+			return "", "", errGitDirOutsideRoots
 		}
-		commonTarget := strings.TrimSpace(string(rawCommon))
-		if commonTarget == "" {
-			return fmt.Errorf("%w: empty commondir file", secerr.ErrTrustBoundary)
-		}
-		if !filepath.IsAbs(commonTarget) {
-			commonTarget = filepath.Join(gitDir, commonTarget)
-		}
-		resolvedCommon, err := CheckContainedPath(canonRoot, commonTarget)
-		if err != nil {
-			return fmt.Errorf("%w: commondir %q escapes repo root: %v", secerr.ErrTrustBoundary, commonTarget, err)
-		}
-		if err := scanGitConfigFile(canonRoot, filepath.Join(resolvedCommon, "config")); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: inspect commondir: %v", secerr.ErrTrustBoundary, err)
+		return "", "", fmt.Errorf("%w: resolve linked worktree gitdir: %v", secerr.ErrTrustBoundary, err)
+	}
+	if enforce && !isWithinAnyRoot(resolvedGitDir, canonRoots) {
+		return "", "", errGitDirOutsideRoots
+	}
+	gitDirInfo, err := os.Stat(resolvedGitDir)
+	if err != nil || !gitDirInfo.IsDir() {
+		return "", "", fmt.Errorf("%w: linked worktree gitdir is not a directory", secerr.ErrTrustBoundary)
 	}
 
-	return nil
+	// 2. Read <gitDir>/commondir (regular file inside gitDir) and allowlist-check commonDir.
+	commonDirFile := filepath.Join(resolvedGitDir, "commondir")
+	cdInfo, err := os.Lstat(commonDirFile)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree missing commondir file: %v", secerr.ErrTrustBoundary, err)
+	}
+	if isSymlinkOrReparse(cdInfo.Mode()) || !cdInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%w: linked worktree commondir must be a regular file", secerr.ErrTrustBoundary)
+	}
+	if _, err := CheckContainedPath(resolvedGitDir, commonDirFile); err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree commondir escapes gitdir: %v", secerr.ErrTrustBoundary, err)
+	}
+	rawCommonBytes, err := ReadStandaloneFile(commonDirFile, maxGitConfigBytes)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: read linked worktree commondir: %v", secerr.ErrTrustBoundary, err)
+	}
+	rawCommon := strings.TrimSpace(string(rawCommonBytes))
+	if rawCommon == "" {
+		return "", "", fmt.Errorf("%w: empty linked worktree commondir file", secerr.ErrTrustBoundary)
+	}
+	commonCandidate := filepath.FromSlash(rawCommon)
+	if !filepath.IsAbs(commonCandidate) {
+		commonCandidate = filepath.Join(resolvedGitDir, commonCandidate)
+	}
+	commonCandidate = filepath.Clean(commonCandidate)
+
+	if enforce && !isWithinAnyRoot(commonCandidate, canonRoots) && !isWithinAnyRoot(commonCandidate, absRoots) {
+		return "", "", errCommonDirOutsideRoots
+	}
+	resolvedCommonDir, err := CanonicalizePath(commonCandidate)
+	if err != nil {
+		if enforce {
+			return "", "", errCommonDirOutsideRoots
+		}
+		return "", "", fmt.Errorf("%w: resolve linked worktree commondir: %v", secerr.ErrTrustBoundary, err)
+	}
+	if enforce && !isWithinAnyRoot(resolvedCommonDir, canonRoots) {
+		return "", "", errCommonDirOutsideRoots
+	}
+	commonInfo, err := os.Stat(resolvedCommonDir)
+	if err != nil || !commonInfo.IsDir() {
+		return "", "", fmt.Errorf("%w: linked worktree commondir is not a directory", secerr.ErrTrustBoundary)
+	}
+
+	// 3. Exact parent invariant: filepath.Dir(gitDir) == <commonDir>/worktrees.
+	gitDirParent, err := CanonicalizePath(filepath.Dir(resolvedGitDir))
+	if err != nil {
+		return "", "", fmt.Errorf("%w: resolve worktrees parent directory: %v", secerr.ErrTrustBoundary, err)
+	}
+	expectedWorktreesDir, err := CanonicalizePath(filepath.Join(resolvedCommonDir, "worktrees"))
+	if err != nil || !sameCanonicalPath(gitDirParent, expectedWorktreesDir) {
+		return "", "", fmt.Errorf("%w: linked worktree gitdir must reside directly under <commondir>/worktrees", secerr.ErrTrustBoundary)
+	}
+
+	// 4. Back-link invariant: <gitDir>/gitdir must resolve to <canonRoot>/.git.
+	backLinkFile := filepath.Join(resolvedGitDir, "gitdir")
+	blInfo, err := os.Lstat(backLinkFile)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree gitdir back-link missing (run git worktree repair): %v", secerr.ErrTrustBoundary, err)
+	}
+	if isSymlinkOrReparse(blInfo.Mode()) || !blInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%w: linked worktree gitdir back-link must be a regular file", secerr.ErrTrustBoundary)
+	}
+	if _, err := CheckContainedPath(resolvedGitDir, backLinkFile); err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree gitdir back-link escapes gitdir: %v", secerr.ErrTrustBoundary, err)
+	}
+	rawBackLinkBytes, err := ReadStandaloneFile(backLinkFile, maxGitConfigBytes)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: read linked worktree gitdir back-link: %v", secerr.ErrTrustBoundary, err)
+	}
+	rawBackLink := strings.TrimSpace(string(rawBackLinkBytes))
+	if rawBackLink == "" {
+		return "", "", fmt.Errorf("%w: empty linked worktree gitdir back-link (run git worktree repair)", secerr.ErrTrustBoundary)
+	}
+	backLinkCandidate := filepath.FromSlash(rawBackLink)
+	if !filepath.IsAbs(backLinkCandidate) {
+		backLinkCandidate = filepath.Join(resolvedGitDir, backLinkCandidate)
+	}
+	resolvedBackLink, err := CanonicalizePath(backLinkCandidate)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree gitdir back-link does not resolve to this worktree (run git worktree repair)", secerr.ErrTrustBoundary)
+	}
+	expectedDotGit, err := CanonicalizePath(filepath.Join(canonRoot, ".git"))
+	if err != nil {
+		return "", "", fmt.Errorf("%w: resolve worktree .git file: %v", secerr.ErrTrustBoundary, err)
+	}
+	if !sameCanonicalPath(resolvedBackLink, expectedDotGit) {
+		return "", "", fmt.Errorf("%w: linked worktree gitdir back-link mismatch (run git worktree repair)", secerr.ErrTrustBoundary)
+	}
+
+	// 5. Common git dir structure: HEAD regular file + objects directory.
+	headPath := filepath.Join(resolvedCommonDir, "HEAD")
+	headInfo, err := os.Lstat(headPath)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree commondir missing HEAD: %v", secerr.ErrTrustBoundary, err)
+	}
+	if isSymlinkOrReparse(headInfo.Mode()) || !headInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%w: linked worktree commondir HEAD must be a regular file", secerr.ErrTrustBoundary)
+	}
+	if _, err := CheckContainedPath(resolvedCommonDir, headPath); err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree commondir HEAD escapes commondir: %v", secerr.ErrTrustBoundary, err)
+	}
+
+	objectsPath := filepath.Join(resolvedCommonDir, "objects")
+	objInfo, err := os.Lstat(objectsPath)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree commondir missing objects directory: %v", secerr.ErrTrustBoundary, err)
+	}
+	if isSymlinkOrReparse(objInfo.Mode()) || !objInfo.IsDir() {
+		return "", "", fmt.Errorf("%w: linked worktree commondir objects must be a directory", secerr.ErrTrustBoundary)
+	}
+	if _, err := CheckContainedPath(resolvedCommonDir, objectsPath); err != nil {
+		return "", "", fmt.Errorf("%w: linked worktree commondir objects escapes commondir: %v", secerr.ErrTrustBoundary, err)
+	}
+
+	return resolvedGitDir, resolvedCommonDir, nil
 }
 
 func parseGitFileDir(content string) (string, bool) {
@@ -175,30 +453,39 @@ func parseGitFileDir(content string) (string, bool) {
 	return target, true
 }
 
-func scanGitConfigFile(canonRoot, cfgPath string) error {
-	if _, err := os.Lstat(cfgPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("%w: inspect git config %q: %v", secerr.ErrTrustBoundary, cfgPath, err)
-	}
-	resolved, err := CheckContainedPath(canonRoot, cfgPath)
+func scanGitConfigFile(ownerDir, cfgPath, label string) ([]string, error) {
+	info, err := os.Lstat(cfgPath)
 	if err != nil {
-		return fmt.Errorf("%w: git config %q escapes repo root: %v", secerr.ErrTrustBoundary, cfgPath, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: inspect git config %s: %v", secerr.ErrTrustBoundary, label, err)
+	}
+	if isSymlinkOrReparse(info.Mode()) {
+		return nil, fmt.Errorf("%w: git config %s must not be a symlink", secerr.ErrTrustBoundary, label)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: git config %s must be a regular file", secerr.ErrTrustBoundary, label)
+	}
+	resolved, err := CheckContainedPath(ownerDir, cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: git config %s escapes owning git dir: %v", secerr.ErrTrustBoundary, label, err)
 	}
 	data, err := ReadStandaloneFile(resolved, maxGitConfigBytes)
 	if err != nil {
-		return fmt.Errorf("%w: read git config %q: %v", secerr.ErrTrustBoundary, cfgPath, err)
+		return nil, fmt.Errorf("%w: read git config %s: %v", secerr.ErrTrustBoundary, label, err)
 	}
-	return scanGitConfigBytes(data, cfgPath)
+	return collectGitConfigViolations(data, label)
 }
 
-// scanGitConfigBytes parses git INI config case-insensitively and fails closed
-// with secerr.ErrTrustBoundary on dangerous sections or keys.
-func scanGitConfigBytes(data []byte, source string) error {
+// collectGitConfigViolations parses git INI config case-insensitively and
+// returns all forbidden directive violations (by key class + sanitized file
+// basename only, never echoing raw config values or subsection strings).
+func collectGitConfigViolations(data []byte, label string) ([]string, error) {
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	var currentSection string
 	var continued strings.Builder
+	var violations []string
 
 	for _, rawLine := range lines {
 		line := rawLine
@@ -224,13 +511,16 @@ func scanGitConfigBytes(data []byte, source string) error {
 		if strings.HasPrefix(s, "[") {
 			endIdx := findSectionHeaderEnd(s)
 			if endIdx < 0 {
-				return fmt.Errorf("%w: malformed git config section header in %q", secerr.ErrTrustBoundary, source)
+				return nil, fmt.Errorf("%w: malformed git config section header in %s", secerr.ErrTrustBoundary, label)
 			}
 			header := strings.TrimSpace(s[1:endIdx])
 			secName := extractGitSectionName(header)
 			currentSection = strings.ToLower(secName)
-			if currentSection == "include" || currentSection == "includeif" {
-				return fmt.Errorf("%w: forbidden git config section [%s] in %q", secerr.ErrTrustBoundary, secName, source)
+			switch currentSection {
+			case "include":
+				violations = append(violations, "[include] in "+label)
+			case "includeif":
+				violations = append(violations, "[includeIf] in "+label)
 			}
 			rest := strings.TrimSpace(s[endIdx+1:])
 			if rest == "" {
@@ -243,21 +533,21 @@ func scanGitConfigBytes(data []byte, source string) error {
 		if key == "" {
 			continue
 		}
-		if err := checkForbiddenGitDirective(currentSection, key, source); err != nil {
-			return err
+		if v := checkForbiddenGitDirective(currentSection, key, label); v != "" {
+			violations = append(violations, v)
 		}
 	}
 
 	if continued.Len() > 0 {
 		s := strings.TrimSpace(stripGitConfigComment(continued.String()))
 		if key := extractGitKeyName(s); key != "" {
-			if err := checkForbiddenGitDirective(currentSection, key, source); err != nil {
-				return err
+			if v := checkForbiddenGitDirective(currentSection, key, label); v != "" {
+				violations = append(violations, v)
 			}
 		}
 	}
 
-	return nil
+	return violations, nil
 }
 
 func stripGitConfigComment(line string) string {
@@ -325,37 +615,48 @@ func extractGitKeyName(line string) string {
 	return strings.ToLower(strings.TrimSpace(line))
 }
 
-func checkForbiddenGitDirective(section, key, source string) error {
+func checkForbiddenGitDirective(section, key, label string) string {
 	switch section {
-	case "include", "includeif":
-		return fmt.Errorf("%w: forbidden git config section [%s] in %q", secerr.ErrTrustBoundary, section, source)
 	case "filter":
 		if key == "clean" || key == "smudge" || key == "process" {
-			return fmt.Errorf("%w: forbidden git config filter.*.%s in %q", secerr.ErrTrustBoundary, key, source)
+			return fmt.Sprintf("filter.*.%s in %s", key, label)
 		}
 	case "remote":
 		if key == "promisor" {
-			return fmt.Errorf("%w: forbidden git config remote.*.promisor in %q", secerr.ErrTrustBoundary, source)
+			return "remote.*.promisor in " + label
 		}
 	case "extensions":
 		if key == "partialclone" {
-			return fmt.Errorf("%w: forbidden git config extensions.partialClone in %q", secerr.ErrTrustBoundary, source)
+			return "extensions.partialClone in " + label
 		}
 	case "core":
 		switch key {
-		case "sshcommand", "hookspath", "gitproxy", "askpass", "fsmonitor":
-			return fmt.Errorf("%w: forbidden git config core.%s in %q", secerr.ErrTrustBoundary, key, source)
+		case "sshcommand":
+			return "core.sshCommand in " + label
+		case "gitproxy":
+			return "core.gitProxy in " + label
+		case "askpass":
+			return "core.askPass in " + label
+		case "fsmonitor":
+			return "core.fsmonitor in " + label
+		case "worktree":
+			return "core.worktree in " + label
 		}
 	case "credential":
 		if key == "helper" {
-			return fmt.Errorf("%w: forbidden git config credential.helper in %q", secerr.ErrTrustBoundary, source)
+			return "credential.helper in " + label
 		}
 	case "diff":
-		if key == "external" || key == "command" || key == "textconv" {
-			return fmt.Errorf("%w: forbidden git config diff.%s in %q", secerr.ErrTrustBoundary, key, source)
+		switch key {
+		case "external":
+			return "diff.external in " + label
+		case "command":
+			return "diff.*.command in " + label
+		case "textconv":
+			return "diff.*.textconv in " + label
 		}
 	}
-	return nil
+	return ""
 }
 
 // buildSafeGitEnv constructs a minimal allowlisted environment stripping all
@@ -384,29 +685,50 @@ func buildSafeGitEnv(parentDir string) []string {
 	return env
 }
 
-// newCmd validates the repo root, pre-scans .git/config, and constructs a
-// hardened git exec.Cmd shared by Diff and ListFiles.
-func (r *safeGitRunner) newCmd(ctx context.Context, repoRoot string, args ...string) (*exec.Cmd, error) {
+func (r *safeGitRunner) resolveLayout(repoRoot string) (gitLayout, error) {
 	canonRoot, err := canonicalRepoRoot(repoRoot)
 	if err != nil {
-		return nil, err
+		return gitLayout{}, err
 	}
-	if err := scanGitConfig(canonRoot); err != nil {
+	if r.resolved && r.resolvedRepo == canonRoot {
+		return r.layout, nil
+	}
+	layout, err := resolveAndScanGitLayout(canonRoot, r.policy)
+	if err != nil {
+		return gitLayout{}, err
+	}
+	r.resolved = true
+	r.resolvedRepo = canonRoot
+	r.layout = layout
+	return layout, nil
+}
+
+// newCmd validates the repo root (once per runner/repo), pre-scans git config,
+// and constructs a hardened git exec.Cmd pinned to the validated gitLayout.
+func (r *safeGitRunner) newCmd(ctx context.Context, repoRoot string, args ...string) (*exec.Cmd, error) {
+	layout, err := r.resolveLayout(repoRoot)
+	if err != nil {
 		return nil, err
 	}
 
 	baseArgs := []string{
+		"--git-dir=" + filepath.ToSlash(layout.gitDir),
+		"--work-tree=" + filepath.ToSlash(layout.canonRoot),
 		"--no-pager",
-		"-c", "safe.directory=" + filepath.ToSlash(canonRoot),
-		"-c", "core.fsmonitor=false",
-		"-c", "core.hooksPath=" + os.DevNull,
-		"-c", "diff.external=",
 	}
+	for _, dir := range layout.safeDirs {
+		baseArgs = append(baseArgs, "-c", "safe.directory="+filepath.ToSlash(dir))
+	}
+	baseArgs = append(baseArgs,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "diff.external=",
+	)
 	fullArgs := append(baseArgs, args...)
 
 	cmd := exec.CommandContext(ctx, r.gitBinary, fullArgs...)
-	cmd.Dir = canonRoot
-	cmd.Env = buildSafeGitEnv(filepath.Dir(canonRoot))
+	cmd.Dir = layout.canonRoot
+	cmd.Env = buildSafeGitEnv(filepath.Dir(layout.canonRoot))
 	cmd.WaitDelay = 2 * time.Second
 	return cmd, nil
 }

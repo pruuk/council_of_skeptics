@@ -397,3 +397,42 @@ func TestRootAllowlistWindowsMixedCaseMissingLeaf(t *testing.T) {
 		t.Fatalf("expected ErrValidation for genuinely missing leaf with differing Windows case, got: %v", err)
 	}
 }
+
+func TestRootAllowlistRootPolicy(t *testing.T) {
+	// Nil/inactive allowlist returns Enforce: false.
+	var nilAL *RootAllowlist
+	if pol := nilAL.RootPolicy(); pol.Enforce || len(pol.Roots) != 0 {
+		t.Fatalf("nil RootAllowlist.RootPolicy() = %+v, want Enforce:false, empty Roots", pol)
+	}
+
+	r1 := t.TempDir()
+	r2 := t.TempDir()
+	al, err := ParseRoots([]string{r1, r2})
+	if err != nil {
+		t.Fatalf("ParseRoots failed: %v", err)
+	}
+
+	c1, err := evidence.CanonicalizePath(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := evidence.CanonicalizePath(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pol := al.RootPolicy()
+	if !pol.Enforce {
+		t.Fatalf("expected Enforce=true, got false")
+	}
+	if len(pol.Roots) != 2 || pol.Roots[0] != c1 || pol.Roots[1] != c2 {
+		t.Fatalf("pol.Roots = %v, want [%q, %q]", pol.Roots, c1, c2)
+	}
+
+	// Mutating returned slice must not affect subsequent RootPolicy() calls.
+	pol.Roots[0] = "mutated"
+	pol2 := al.RootPolicy()
+	if pol2.Roots[0] != c1 {
+		t.Fatalf("RootPolicy() did not clone Roots: got %q, want %q", pol2.Roots[0], c1)
+	}
+}

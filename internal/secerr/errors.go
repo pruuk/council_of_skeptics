@@ -2,7 +2,13 @@
 // mapping for Council of Skeptics.
 package secerr
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // Sentinel errors shared across internal packages.
 var (
@@ -42,4 +48,94 @@ func ExitCode(err error) int {
 		return 4
 	}
 	return 1
+}
+
+const (
+	maxTrustBoundaryViolations = 10
+	maxTrustBoundaryEntryRunes = 160
+)
+
+// FormatTrustBoundaryViolations formats one or more trust-boundary violations
+// into a single bounded, sanitized error wrapping ErrTrustBoundary.
+//
+// Each displayed violation has Unicode control characters (Cc), format
+// characters (Cf, including bidi controls, zero-width U+200B, and TAG
+// characters U+E0000..U+E007F), and line/paragraph separators (U+2028/U+2029)
+// stripped, whitespace runs collapsed to single spaces and trimmed, and its
+// length bounded to 160 runes (157 runes + "..." when exceeding 160 runes).
+// At most 10 violations are displayed, appending "; ... (+N more)" when
+// additional violations are omitted. When hint is non-empty, it is appended.
+func FormatTrustBoundaryViolations(prefix string, violations []string, hint string) error {
+	cleanPrefix := sanitizeTrustBoundaryText(prefix)
+	cleanHint := sanitizeTrustBoundaryText(hint)
+
+	limit := len(violations)
+	if limit > maxTrustBoundaryViolations {
+		limit = maxTrustBoundaryViolations
+	}
+
+	items := make([]string, 0, limit)
+	for _, v := range violations[:limit] {
+		cleaned := sanitizeTrustBoundaryText(v)
+		cleaned = truncateRunes(cleaned, maxTrustBoundaryEntryRunes)
+		items = append(items, cleaned)
+	}
+
+	var b strings.Builder
+	if cleanPrefix != "" {
+		b.WriteString(cleanPrefix)
+	}
+	if len(items) > 0 {
+		if b.Len() > 0 {
+			b.WriteString(": ")
+		}
+		b.WriteString(strings.Join(items, "; "))
+		if extra := len(violations) - limit; extra > 0 {
+			fmt.Fprintf(&b, "; ... (+%d more)", extra)
+		}
+	}
+	if cleanHint != "" {
+		if b.Len() > 0 {
+			b.WriteString(". ")
+		}
+		b.WriteString(cleanHint)
+	}
+
+	if b.Len() == 0 {
+		return fmt.Errorf("%w", ErrTrustBoundary)
+	}
+	return fmt.Errorf("%w: %s", ErrTrustBoundary, b.String())
+}
+
+func sanitizeTrustBoundaryText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	pendingSpace := false
+	wroteAny := false
+	for _, r := range s {
+		if unicode.IsSpace(r) || r == '\u2028' || r == '\u2029' {
+			if wroteAny {
+				pendingSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+		b.WriteRune(r)
+		wroteAny = true
+	}
+	return b.String()
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxRunes-3]) + "..."
 }

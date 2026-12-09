@@ -73,6 +73,23 @@ func (a *RootAllowlist) Active() bool {
 	return a != nil && len(a.roots) > 0
 }
 
+// RootPolicy returns an evidence.RootPolicy reflecting this allowlist.
+// When --root is active, Enforce is true and Roots contains a cloned slice of
+// canonical root paths; otherwise Enforce is false.
+func (a *RootAllowlist) RootPolicy() evidence.RootPolicy {
+	if !a.Active() {
+		return evidence.RootPolicy{Enforce: false}
+	}
+	roots := make([]string, len(a.roots))
+	for i, r := range a.roots {
+		roots[i] = r.canonRoot
+	}
+	return evidence.RootPolicy{
+		Enforce: true,
+		Roots:   roots,
+	}
+}
+
 // ResolveAndCheck validates that candidate resides inside at least one
 // configured --root directory and returns its canonical absolute path.
 //

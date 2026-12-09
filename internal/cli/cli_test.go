@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -52,6 +53,124 @@ func TestVersionSubcommand(t *testing.T) {
 	if !strings.Contains(stdout.String(), "skeptics") {
 		t.Fatalf("expected version output to mention skeptics, got %q", stdout.String())
 	}
+}
+
+func TestFormatVersion(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		base string
+		info *debug.BuildInfo
+		want string
+	}{
+		{
+			name: "clean 40-char SHA",
+			base: "0.1.0-dev",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "1a0e3f39876543210abcdef1234567890abcdef0"},
+					{Key: "vcs.modified", Value: "false"},
+				},
+			},
+			want: "skeptics 0.1.0-dev (1a0e3f3)",
+		},
+		{
+			name: "dirty 40-char SHA",
+			base: "0.1.0-dev",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "1a0e3f39876543210abcdef1234567890abcdef0"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			want: "skeptics 0.1.0-dev (1a0e3f3-dirty)",
+		},
+		{
+			name: "short 3-char SHA",
+			base: "0.1.0-dev",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "abc"},
+				},
+			},
+			want: "skeptics 0.1.0-dev (abc)",
+		},
+		{
+			name: "nil BuildInfo",
+			base: "0.1.0-dev",
+			info: nil,
+			want: "skeptics 0.1.0-dev",
+		},
+		{
+			name: "empty revision with vcs.modified true",
+			base: "0.1.0-dev",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: ""},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			want: "skeptics 0.1.0-dev",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := formatVersion(tc.base, tc.info); got != tc.want {
+				t.Fatalf("formatVersion(%q, ...) = %q, want %q", tc.base, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunVersion_UsesBuildInfo(t *testing.T) {
+	origReadBuildInfo := readBuildInfo
+	t.Cleanup(func() {
+		readBuildInfo = origReadBuildInfo
+	})
+
+	t.Run("embeds sha7 and dirty suffix from readBuildInfo", func(t *testing.T) {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "deadbeef1234567890"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			}, true
+		}
+
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		if err := r.Run(context.Background(), []string{"version"}, &stdout, &stderr); err != nil {
+			t.Fatalf("version failed: %v", err)
+		}
+		want := fmt.Sprintf("skeptics %s (deadbee-dirty)\n", Version)
+		if got := stdout.String(); got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("handles readBuildInfo returning ok=false", func(t *testing.T) {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "shouldnotappear"},
+				},
+			}, false
+		}
+
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		if err := r.Run(context.Background(), []string{"version"}, &stdout, &stderr); err != nil {
+			t.Fatalf("version failed: %v", err)
+		}
+		want := fmt.Sprintf("skeptics %s\n", Version)
+		if got := stdout.String(); got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestUnknownSubcommandAndValidationErrors(t *testing.T) {

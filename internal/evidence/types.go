@@ -92,6 +92,15 @@ func (c Caps) withDefaults() (Caps, error) {
 	return c, nil
 }
 
+// RootPolicy configures optional root-directory containment enforcement for
+// linked git worktrees whose parent repository resides outside RepoRoot.
+// When Enforce is true and Roots is empty, git layout validation fails closed
+// with secerr.ErrTrustBoundary.
+type RootPolicy struct {
+	Enforce bool
+	Roots   []string
+}
+
 // StageRequest describes the inputs for Stage().
 type StageRequest struct {
 	Mode              Mode
@@ -103,6 +112,7 @@ type StageRequest struct {
 	Rules             []string
 	ExtraExcludeGlobs []string
 	Caps              Caps
+	RootPolicy        RootPolicy
 }
 
 // StagedFile records metadata for a single file written into the staged workspace.

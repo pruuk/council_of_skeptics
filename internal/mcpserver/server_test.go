@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1315,6 +1316,261 @@ func TestMCPPlanCARAndBARIsolationMatrix(t *testing.T) {
 		}
 		if repoCount != 0 {
 			t.Fatalf("expected ZERO RoleRepo files, got %d", repoCount)
+		}
+	})
+}
+
+func runMCPGitHelper(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+}
+
+func createMCPLinkedWorktreeFixture(t *testing.T) (parentRoot, wtRoot, parentRepo, wtDir string) {
+	t.Helper()
+	base := t.TempDir()
+	parentRoot = filepath.Join(base, "parents-root")
+	wtRoot = filepath.Join(base, "worktrees-root")
+	if err := os.MkdirAll(parentRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	parentRepo = filepath.Join(parentRoot, "parent-repo")
+	if err := os.MkdirAll(parentRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runMCPGitHelper(t, parentRepo, "init", "-b", "main")
+	runMCPGitHelper(t, parentRepo, "config", "user.name", "Test")
+	runMCPGitHelper(t, parentRepo, "config", "user.email", "test@example.com")
+	runMCPGitHelper(t, parentRepo, "config", "core.autocrlf", "false")
+	runMCPGitHelper(t, parentRepo, "config", "core.hooksPath", ".githooks")
+
+	if err := os.WriteFile(filepath.Join(parentRepo, "app.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parentRepo, "context.md"), []byte("# Context\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runMCPGitHelper(t, parentRepo, "add", ".")
+	runMCPGitHelper(t, parentRepo, "commit", "-m", "initial")
+
+	wtDir = filepath.Join(wtRoot, "wt-feature")
+	runMCPGitHelper(t, parentRepo, "worktree", "add", "-b", "feature", wtDir)
+
+	if err := os.WriteFile(filepath.Join(wtDir, "app.go"), []byte("package main\n\nfunc main() { println(\"wt\") }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runMCPGitHelper(t, wtDir, "add", "app.go")
+	runMCPGitHelper(t, wtDir, "commit", "-m", "worktree change")
+
+	return parentRoot, wtRoot, parentRepo, wtDir
+}
+
+func TestMCPLinkedWorktreeRootPolicy(t *testing.T) {
+	parentRoot, wtRoot, _, wtDir := createMCPLinkedWorktreeFixture(t)
+
+	cases := []struct {
+		name             string
+		roots            []string
+		wantTrustFailure bool
+	}{
+		{
+			name:             "worktree_and_parent_both_inside_roots",
+			roots:            []string{wtRoot, parentRoot},
+			wantTrustFailure: false,
+		},
+		{
+			name:             "worktree_inside_root_parent_outside_root",
+			roots:            []string{wtRoot},
+			wantTrustFailure: true,
+		},
+	}
+
+	tools := []string{"skeptics_estimate", "skeptics_review", "skeptics_start_review"}
+
+	for _, tc := range cases {
+		for _, toolName := range tools {
+			t.Run(tc.name+"/"+toolName, func(t *testing.T) {
+				svc := isolatedService()
+				env := startInMemoryTestServer(t, Config{Roots: tc.roots}, svc)
+				ctx := context.Background()
+
+				args := map[string]any{
+					"mode":     "car",
+					"repo":     wtDir,
+					"diff":     "HEAD~1..HEAD",
+					"profile":  "ci",
+					"charters": []string{"intent-requirements"},
+				}
+
+				res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+					Name:      toolName,
+					Arguments: args,
+				})
+				if err != nil {
+					t.Fatalf("%s protocol error: %v", toolName, err)
+				}
+
+				// For async skeptics_start_review, poll skeptics_get_review to terminal result/error.
+				if toolName == "skeptics_start_review" && !res.IsError {
+					var started startReviewResponse
+					if err := json.Unmarshal([]byte(firstText(t, res)), &started); err != nil {
+						t.Fatalf("unmarshal startReviewResponse: %v", err)
+					}
+					res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+						Name: "skeptics_get_review",
+						Arguments: map[string]any{
+							"job_id":       started.JobID,
+							"wait_seconds": 15,
+						},
+					})
+					if err != nil {
+						t.Fatalf("skeptics_get_review protocol error: %v", err)
+					}
+				}
+
+				text := firstText(t, res)
+				if tc.wantTrustFailure {
+					if !res.IsError {
+						t.Fatalf("%s: expected [trust_boundary] error for out-of-root parent repo, got success:\n%s", toolName, text)
+					}
+					if !strings.HasPrefix(text, "[trust_boundary]") || !strings.Contains(text, "outside allowed roots") || !strings.Contains(text, "--root") {
+						t.Fatalf("%s: expected [trust_boundary] with 'outside allowed roots' and '--root' hint, got:\n%s", toolName, text)
+					}
+					return
+				}
+
+				if res.IsError {
+					t.Fatalf("%s: expected success when both worktree and parent are inside --root, got error:\n%s", toolName, text)
+				}
+				switch toolName {
+				case "skeptics_estimate":
+					var est service.EstimateJSON
+					if err := json.Unmarshal([]byte(text), &est); err != nil {
+						t.Fatalf("unmarshal EstimateJSON: %v", err)
+					}
+					if est.Mode != "car" || !est.Metrics.HasDiff {
+						t.Fatalf("unexpected estimate result: mode=%q has_diff=%v", est.Mode, est.Metrics.HasDiff)
+					}
+				default:
+					if !strings.Contains(text, "# Skeptics' Council Review Report") {
+						t.Fatalf("%s: expected Markdown report, got:\n%s", toolName, text)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMCPMultiPathRootAggregation(t *testing.T) {
+	allowedRoot := t.TempDir()
+	outsideDir := t.TempDir()
+
+	outsideRepo := filepath.Join(outsideDir, "repo-out")
+	if err := os.MkdirAll(outsideRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t1 := filepath.Join(outsideDir, "t1.go")
+	t2 := filepath.Join(outsideDir, "t2.go")
+	r1 := filepath.Join(outsideDir, "rule1.md")
+	for _, p := range []string{t1, t2, r1} {
+		if err := os.WriteFile(p, []byte("content\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("aggregates_repo_targets_and_rules_in_one_error", func(t *testing.T) {
+		fb := &modeTrackingBackend{modeToReturn: evidence.ModeCAR}
+		env := startInMemoryTestServer(t, Config{Roots: []string{allowedRoot}}, fb)
+
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"repo":    outsideRepo,
+				"targets": []string{t1, t2},
+				"rules":   []string{r1},
+				"profile": "ci",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected error, got success: %s", firstText(t, res))
+		}
+		text := firstText(t, res)
+		if !strings.HasPrefix(text, "[trust_boundary]") {
+			t.Fatalf("expected [trust_boundary] prefix, got: %s", text)
+		}
+		for _, want := range []string{
+			"repo:",
+			"targets[0]:",
+			"targets[1]:",
+			"rules[0]:",
+			"--root",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("aggregated error missing %q:\n%s", want, text)
+			}
+		}
+		if fb.modeCalled {
+			t.Fatal("ResolveEffectiveMode MUST NOT be called when explicit paths fail allowlist")
+		}
+	})
+
+	t.Run("caps_12_out_of_root_targets_at_10_plus_2_more", func(t *testing.T) {
+		fb := &modeTrackingBackend{modeToReturn: evidence.ModeCAR}
+		env := startInMemoryTestServer(t, Config{Roots: []string{allowedRoot}}, fb)
+
+		targets := make([]string, 12)
+		for i := range targets {
+			targets[i] = filepath.Join(outsideDir, fmt.Sprintf("file_%02d.go", i))
+		}
+
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"targets": targets,
+				"profile": "ci",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected error, got success: %s", firstText(t, res))
+		}
+		text := firstText(t, res)
+		if !strings.HasPrefix(text, "[trust_boundary]") {
+			t.Fatalf("expected [trust_boundary] prefix, got: %s", text)
+		}
+		for i := 0; i < 10; i++ {
+			want := fmt.Sprintf("targets[%d]:", i)
+			if !strings.Contains(text, want) {
+				t.Errorf("aggregated error missing %q:\n%s", want, text)
+			}
+		}
+		for i := 10; i < 12; i++ {
+			unwanted := fmt.Sprintf("targets[%d]:", i)
+			if strings.Contains(text, unwanted) {
+				t.Errorf("aggregated error should cap at 10 and omit %q:\n%s", unwanted, text)
+			}
+		}
+		if !strings.Contains(text, "(+2 more)") {
+			t.Errorf("aggregated error missing (+2 more):\n%s", text)
+		}
+		if !strings.Contains(text, "--root") {
+			t.Errorf("aggregated error missing --root hint:\n%s", text)
+		}
+		if fb.modeCalled {
+			t.Fatal("ResolveEffectiveMode MUST NOT be called when explicit paths fail allowlist")
 		}
 	})
 }

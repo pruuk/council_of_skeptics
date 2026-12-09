@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
@@ -218,4 +220,155 @@ func TestSentinelsDistinct(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestFormatTrustBoundaryViolations(t *testing.T) {
+	t.Parallel()
+
+	makeItems := func(n int) []string {
+		out := make([]string, n)
+		for i := range n {
+			out[i] = fmt.Sprintf("violation-%02d", i+1)
+		}
+		return out
+	}
+
+	t.Run("single item with hint wraps ErrTrustBoundary", func(t *testing.T) {
+		t.Parallel()
+		err := secerr.FormatTrustBoundaryViolations(
+			"forbidden git config",
+			[]string{"core.fsmonitor in config"},
+			"remove forbidden directives",
+		)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("expected errors.Is(err, ErrTrustBoundary), got %v", err)
+		}
+		if got := secerr.ExitCode(err); got != 3 {
+			t.Fatalf("expected ExitCode 3, got %d", got)
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			"forbidden git config",
+			"core.fsmonitor in config",
+			"remove forbidden directives",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error %q missing %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "more)") {
+			t.Errorf("unexpected overflow suffix in %q", msg)
+		}
+	})
+
+	t.Run("empty hint omits trailing hint", func(t *testing.T) {
+		t.Parallel()
+		err := secerr.FormatTrustBoundaryViolations(
+			"forbidden git config",
+			[]string{"core.fsmonitor in config"},
+			"",
+		)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("expected ErrTrustBoundary, got %v", err)
+		}
+		if strings.HasSuffix(err.Error(), ".") || strings.HasSuffix(err.Error(), " ") {
+			t.Errorf("unexpected trailing punctuation/space in %q", err.Error())
+		}
+	})
+
+	t.Run("exact 10 items has no overflow suffix", func(t *testing.T) {
+		t.Parallel()
+		err := secerr.FormatTrustBoundaryViolations("violations", makeItems(10), "fix all")
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("expected ErrTrustBoundary, got %v", err)
+		}
+		msg := err.Error()
+		for i := 1; i <= 10; i++ {
+			want := fmt.Sprintf("violation-%02d", i)
+			if !strings.Contains(msg, want) {
+				t.Errorf("error %q missing %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "more)") {
+			t.Errorf("exact 10 items must not include overflow suffix, got %q", msg)
+		}
+	})
+
+	t.Run("11 items caps at 10 with (+1 more)", func(t *testing.T) {
+		t.Parallel()
+		err := secerr.FormatTrustBoundaryViolations("violations", makeItems(11), "fix all")
+		msg := err.Error()
+		if !strings.Contains(msg, "violation-10") {
+			t.Errorf("expected violation-10 in %q", msg)
+		}
+		if strings.Contains(msg, "violation-11") {
+			t.Errorf("did not expect violation-11 in %q", msg)
+		}
+		if !strings.Contains(msg, "; ... (+1 more)") {
+			t.Errorf("expected '; ... (+1 more)' in %q", msg)
+		}
+	})
+
+	t.Run("15 items caps at 10 with (+5 more)", func(t *testing.T) {
+		t.Parallel()
+		err := secerr.FormatTrustBoundaryViolations("violations", makeItems(15), "")
+		msg := err.Error()
+		if !strings.Contains(msg, "violation-10") {
+			t.Errorf("expected violation-10 in %q", msg)
+		}
+		if strings.Contains(msg, "violation-11") || strings.Contains(msg, "violation-15") {
+			t.Errorf("did not expect items > 10 in %q", msg)
+		}
+		if !strings.Contains(msg, "; ... (+5 more)") {
+			t.Errorf("expected '; ... (+5 more)' in %q", msg)
+		}
+	})
+
+	t.Run("exact 160 runes kept intact without ellipsis", func(t *testing.T) {
+		t.Parallel()
+		exact160 := strings.Repeat("é", 160)
+		if utf8.RuneCountInString(exact160) != 160 {
+			t.Fatalf("test setup error: rune count = %d", utf8.RuneCountInString(exact160))
+		}
+		err := secerr.FormatTrustBoundaryViolations("cap", []string{exact160}, "")
+		msg := err.Error()
+		if !strings.Contains(msg, exact160) {
+			t.Errorf("expected exact 160-rune entry to be preserved intact, got %q", msg)
+		}
+		if strings.Contains(msg, "...") {
+			t.Errorf("did not expect ellipsis for exact 160-rune entry, got %q", msg)
+		}
+	})
+
+	t.Run("161 runes truncated to 157 runes plus ellipsis", func(t *testing.T) {
+		t.Parallel()
+		over161 := strings.Repeat("é", 161)
+		wantTrunc := strings.Repeat("é", 157) + "..."
+		err := secerr.FormatTrustBoundaryViolations("cap", []string{over161}, "")
+		msg := err.Error()
+		if !strings.Contains(msg, wantTrunc) {
+			t.Errorf("expected truncated 157-rune + '...' entry in %q", msg)
+		}
+		if strings.Contains(msg, strings.Repeat("é", 158)) {
+			t.Errorf("entry exceeded 157 runes before ellipsis in %q", msg)
+		}
+	})
+
+	t.Run("whitespace collapse and control/Cf stripping", func(t *testing.T) {
+		t.Parallel()
+		dirty := "  alpha\r\nbeta\t\t  gamma\x1b[31m\x7f\u009bdelta\u2028epsilon\u2029zeta\u200b\u202e\U000E0041omega  "
+		err := secerr.FormatTrustBoundaryViolations("sanitize", []string{dirty}, "")
+		msg := err.Error()
+		for _, forbidden := range []string{
+			"\r", "\n", "\t", "\x1b", "\x7f", "\u009b", "\u2028", "\u2029", "\u200b", "\u202e", "\U000E0041", "  ",
+		} {
+			if strings.Contains(msg, forbidden) {
+				t.Errorf("sanitized message %q still contains forbidden sequence %q", msg, forbidden)
+			}
+		}
+		want := "alpha beta gamma[31mdelta epsilon zetaomega"
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected sanitized content %q in %q", want, msg)
+		}
+	})
 }

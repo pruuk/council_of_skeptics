@@ -44,6 +44,10 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 		return nil, err
 	}
 
+	if req.RootPolicy.Enforce && len(req.RootPolicy.Roots) == 0 {
+		return nil, fmt.Errorf("%w: root policy enforces containment with no allowed roots", secerr.ErrTrustBoundary)
+	}
+
 	wsDir, err := os.MkdirTemp("", "skeptics-stage-*")
 	if err != nil {
 		return nil, fmt.Errorf("create staging directory: %w", err)
@@ -61,7 +65,7 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 		caps:        caps,
 		manifest:    Manifest{Mode: req.Mode},
 		touchedDirs: make(map[string]struct{}),
-		git:         newSafeGitRunner(),
+		git:         newSafeGitRunner(req.RootPolicy),
 	}
 
 	// Resolve canonical repo root if needed (CAR mode or diff requested).

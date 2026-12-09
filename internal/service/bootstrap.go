@@ -127,6 +127,7 @@ type stageParams struct {
 	repoRoot       string
 	maxInlineBytes int64
 	keepStage      bool
+	rootPolicy     evidence.RootPolicy
 }
 
 type providerParams struct {
@@ -315,6 +316,7 @@ func stageWorkspace(ctx context.Context, s *Service, sp stageParams, loaded load
 		TaskFile:          sp.taskFile,
 		Rules:             loaded.effectiveRules,
 		ExtraExcludeGlobs: loaded.cfg.ExtraExcludeGlobs,
+		RootPolicy:        sp.rootPolicy,
 		Caps: evidence.Caps{
 			MaxStagedFiles:      loaded.cfg.StagingCaps.MaxStagedFiles,
 			MaxFileBytes:        loaded.cfg.StagingCaps.MaxFileBytes,

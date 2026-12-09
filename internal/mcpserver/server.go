@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -298,6 +299,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 			MaxReviewers:   in.MaxReviewers,
 			MaxConcurrency: in.MaxConcurrency,
 			AccessPolicy:   review.AccessPolicy(in.Access),
+			RootPolicy:     s.allowlist.RootPolicy(),
 		},
 		includeJSON: in.IncludeJSON,
 	}, nil
@@ -421,6 +423,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 		Charters:     in.Charters,
 		MaxReviewers: in.MaxReviewers,
 		AccessPolicy: review.AccessPolicy(in.Access),
+		RootPolicy:   s.allowlist.RootPolicy(),
 	}, s.stderr)
 	if err != nil {
 		return toolErrorResult(err)
@@ -576,11 +579,24 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 
 	resolvedRepo := repo
 	resolvedMode := mode
+	var violations []string
+	var firstValidationErr error
+	recordPathErr := func(label string, err error) {
+		if errors.Is(err, secerr.ErrTrustBoundary) {
+			detail := strings.TrimPrefix(err.Error(), secerr.ErrTrustBoundary.Error()+": ")
+			violations = append(violations, fmt.Sprintf("%s: %s", label, detail))
+			return
+		}
+		if firstValidationErr == nil {
+			firstValidationErr = err
+		}
+	}
+
 	if resolvedRepo != "" {
 		var err error
 		resolvedRepo, err = s.allowlist.ResolveAndCheck(resolvedRepo)
 		if err != nil {
-			return "", nil, nil, "", err
+			recordPathErr("repo", err)
 		}
 	}
 
@@ -590,7 +606,8 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 		for i, t := range targets {
 			canon, err := s.allowlist.ResolveAndCheck(t)
 			if err != nil {
-				return "", nil, nil, "", err
+				recordPathErr(fmt.Sprintf("targets[%d]", i), err)
+				continue
 			}
 			resolvedTargets[i] = canon
 		}
@@ -602,10 +619,22 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 		for i, r := range rules {
 			canon, err := s.allowlist.ResolveAndCheck(r)
 			if err != nil {
-				return "", nil, nil, "", err
+				recordPathErr(fmt.Sprintf("rules[%d]", i), err)
+				continue
 			}
 			resolvedRules[i] = canon
 		}
+	}
+
+	if len(violations) > 0 {
+		return "", nil, nil, "", secerr.FormatTrustBoundaryViolations(
+			"path(s) outside configured --root allowlist",
+			violations,
+			"add the required directory to --root or move the target/worktree inside an allowed root",
+		)
+	}
+	if firstValidationErr != nil {
+		return "", nil, nil, "", firstValidationErr
 	}
 
 	// Implicit-CWD guard: only after all explicit host paths have passed

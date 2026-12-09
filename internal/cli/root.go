@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/config"
@@ -18,6 +19,9 @@ import (
 
 // Version is the CLI version string, overridable at build time via -ldflags.
 var Version = "0.1.0-dev"
+
+// readBuildInfo is injectable for testing runVersion.
+var readBuildInfo = debug.ReadBuildInfo
 
 // Runner executes CLI subcommands with injectable dependencies for testing.
 type Runner struct {
@@ -98,8 +102,38 @@ func (r *Runner) runVersion(args []string, stdout, stderr io.Writer) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("%w: unexpected arguments for version: %s", secerr.ErrValidation, strings.Join(fs.Args(), " "))
 	}
-	fmt.Fprintf(stdout, "skeptics %s\n", Version)
+	info, ok := readBuildInfo()
+	if !ok {
+		info = nil
+	}
+	fmt.Fprintln(stdout, formatVersion(Version, info))
 	return nil
+}
+
+func formatVersion(base string, info *debug.BuildInfo) string {
+	if info == nil {
+		return fmt.Sprintf("skeptics %s", base)
+	}
+	var rev string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return fmt.Sprintf("skeptics %s", base)
+	}
+	if len(rev) > 7 {
+		rev = rev[:7]
+	}
+	if modified {
+		rev += "-dirty"
+	}
+	return fmt.Sprintf("skeptics %s (%s)", base, rev)
 }
 
 // TranslateSignalError wraps err with secerr.ErrInterrupted when sigCtx was

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1628,4 +1629,85 @@ func TestCLIPlanCARAndBARIsolationMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func runCLIGitHelper(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+}
+
+func TestCLILinkedWorktreeEstimateAndReview(t *testing.T) {
+	base := t.TempDir()
+	parentRepo := filepath.Join(base, "parent-repo")
+	if err := os.MkdirAll(parentRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runCLIGitHelper(t, parentRepo, "init", "-b", "main")
+	runCLIGitHelper(t, parentRepo, "config", "user.name", "Test")
+	runCLIGitHelper(t, parentRepo, "config", "user.email", "test@example.com")
+	runCLIGitHelper(t, parentRepo, "config", "core.autocrlf", "false")
+	runCLIGitHelper(t, parentRepo, "config", "core.hooksPath", ".githooks")
+
+	writeTestFile(t, filepath.Join(parentRepo, "app.go"), "package main\n\nfunc main() {}\n")
+	writeTestFile(t, filepath.Join(parentRepo, "context.md"), "# Parent Context\n")
+	runCLIGitHelper(t, parentRepo, "add", ".")
+	runCLIGitHelper(t, parentRepo, "commit", "-m", "initial")
+
+	wtDir := filepath.Join(base, "wt-feature")
+	runCLIGitHelper(t, parentRepo, "worktree", "add", "-b", "feature", wtDir)
+
+	writeTestFile(t, filepath.Join(wtDir, "app.go"), "package main\n\nfunc main() { println(\"wt\") }\n")
+	runCLIGitHelper(t, wtDir, "add", "app.go")
+	runCLIGitHelper(t, wtDir, "commit", "-m", "worktree change")
+
+	t.Run("estimate_car_on_linked_worktree", func(t *testing.T) {
+		r := newTestRunner(t)
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--mode", "car", "--repo", wtDir, "--diff", "HEAD~1..HEAD",
+			"--profile", "ci", "--json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate on linked worktree failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		var est service.EstimateJSON
+		if err := json.Unmarshal(stdout.Bytes(), &est); err != nil {
+			t.Fatalf("unmarshal estimate JSON: %v\nstdout:\n%s", err, stdout.String())
+		}
+		if est.Mode != "car" || !est.Metrics.HasDiff {
+			t.Fatalf("unexpected estimate JSON: mode=%q has_diff=%v", est.Mode, est.Metrics.HasDiff)
+		}
+	})
+
+	t.Run("review_car_on_linked_worktree", func(t *testing.T) {
+		r := newTestRunner(t)
+		jsonOut := filepath.Join(t.TempDir(), "wt_review.json")
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--mode", "car", "--repo", wtDir, "--diff", "HEAD~1..HEAD",
+			"--profile", "ci", "--charters", "intent-requirements", "--json-out", jsonOut,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli review on linked worktree failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "# Skeptics' Council Review Report\n") {
+			t.Fatalf("expected Markdown report on stdout, got:\n%s", stdout.String())
+		}
+		raw, err := os.ReadFile(jsonOut)
+		if err != nil {
+			t.Fatalf("read json-out: %v", err)
+		}
+		var jr report.JSONReport
+		if err := json.Unmarshal(raw, &jr); err != nil {
+			t.Fatalf("unmarshal json-out: %v", err)
+		}
+		if jr.Mode != "car" {
+			t.Fatalf("review mode = %q, want %q", jr.Mode, "car")
+		}
+	})
 }

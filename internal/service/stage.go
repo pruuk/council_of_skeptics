@@ -19,6 +19,7 @@ type StageRequest struct {
 	TaskFile       string
 	MaxInlineBytes int64
 	KeepStage      bool
+	RootPolicy     evidence.RootPolicy
 }
 
 // StageOutput captures the staged manifest and workspace directory path.
@@ -59,6 +60,7 @@ func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer)
 		repoRoot:       req.RepoRoot,
 		maxInlineBytes: req.MaxInlineBytes,
 		keepStage:      req.KeepStage,
+		rootPolicy:     req.RootPolicy,
 	}
 
 	ws, cleanup, err := stageWorkspace(ctx, s, sp, loaded)
