@@ -241,6 +241,9 @@ func RenderMarkdown(res review.Result) string {
 		}
 	}
 	fmt.Fprintf(&b, "- **Duration:** %s\n", formatDuration(norm.Duration))
+	if !norm.CompletedAt.IsZero() {
+		fmt.Fprintf(&b, "- **Completed At:** `%s`\n", norm.CompletedAt.UTC().Format(time.RFC3339))
+	}
 	if len(norm.Flagged) > 0 {
 		fmt.Fprintf(&b, "- **Summary:** %d Findings (Actionable), %d Concerns (Investigate), %d Observations (Informational), %d Dismissed, %d Flagged\n",
 			len(norm.Findings), len(norm.Concerns), len(norm.Observations), len(norm.Dismissed), len(norm.Flagged))

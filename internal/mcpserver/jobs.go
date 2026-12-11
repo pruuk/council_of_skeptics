@@ -17,6 +17,7 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/report"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
+	"github.com/pruuk/council_of_skeptics/internal/service"
 )
 
 const (
@@ -44,6 +45,35 @@ func waitSecondsGuidance() string {
 		"Poll skeptics_get_review again with wait_seconds=%d (Claude Code: stay <= %d to avoid host auto-backgrounding; Antigravity: up to %d).",
 		defaultWaitSeconds, recommendedClaudeMaxWaitSeconds, maxWaitSeconds,
 	)
+}
+
+func startReviewMessage() string {
+	return "Review started in background. You will NOT be notified automatically when it finishes; call skeptics_get_review now to wait for results. " + waitSecondsGuidance()
+}
+
+func (p preparedReview) toEstimateRequest() service.EstimateRequest {
+	return service.EstimateRequest{
+		ConfigPath:     p.req.ConfigPath,
+		Mode:           p.req.Mode,
+		RepoRoot:       p.req.RepoRoot,
+		Targets:        p.req.Targets,
+		DiffSpec:       p.req.DiffSpec,
+		Rules:          p.req.Rules,
+		FocusPaths:     p.req.FocusPaths,
+		Task:           p.req.Task,
+		TaskFile:       p.req.TaskFile,
+		MaxInlineBytes: p.req.MaxInlineBytes,
+		KeepStage:      p.req.KeepStage,
+		Profile:        p.req.Profile,
+		Provider:       p.req.Provider,
+		Model:          p.req.Model,
+		Timeout:        p.req.Timeout,
+		MaxRetries:     p.req.MaxRetries,
+		Charters:       p.req.Charters,
+		MaxReviewers:   p.req.MaxReviewers,
+		AccessPolicy:   p.req.AccessPolicy,
+		RootPolicy:     p.req.RootPolicy,
+	}
 }
 
 type reviewJob struct {
@@ -252,7 +282,7 @@ func (s *Server) executeAsyncReviewSafe(jobCtx context.Context, prep preparedRev
 		return "", "", jobCtx.Err()
 	}
 
-	return s.renderReviewContent(out.Result, prep.includeJSON, prep.req.RepoRoot, prep.req.Targets)
+	return s.renderReviewContent(out.Result, prep.includeJSON, prep.req.RepoRoot, prep.req.Targets, prep.reportRoot, prep.reportRelDir)
 }
 
 func (s *Server) handleStartReview(ctx context.Context, _ *mcp.CallToolRequest, in reviewInput) (*mcp.CallToolResult, any, error) {
@@ -268,6 +298,26 @@ func (s *Server) handleStartReview(ctx context.Context, _ *mcp.CallToolRequest, 
 
 	prep, err := s.prepareReviewCall(in)
 	if err != nil {
+		return toolErrorResult(err)
+	}
+
+	// Advisory pre-Estimate guard: fail fast if shutting down or the active
+	// async job safety cap is already reached so we skip staging/Estimate work.
+	// The authoritative lock check and reviewSem acquire remain below after
+	// Estimate so callers still receive fast [validation] feedback before
+	// [busy] on reviewSem and there is no TOCTOU window.
+	s.jobs.mu.Lock()
+	if s.jobs.shuttingDown {
+		s.jobs.mu.Unlock()
+		return toolErrorResult(fmt.Errorf("%w: server is shutting down", context.Canceled))
+	}
+	if s.jobs.activeCountLocked() >= maxActiveAsyncJobs {
+		s.jobs.mu.Unlock()
+		return toolErrorResult(ErrBusy)
+	}
+	s.jobs.mu.Unlock()
+
+	if _, err := s.backend.Estimate(callCtx, prep.toEstimateRequest(), s.stderr); err != nil {
 		return toolErrorResult(err)
 	}
 
@@ -333,7 +383,7 @@ func (s *Server) handleStartReview(ctx context.Context, _ *mcp.CallToolRequest, 
 	return marshalJSONToolResult(startReviewResponse{
 		JobID:   jobID,
 		Status:  "running",
-		Message: "Review started; poll skeptics_get_review with this job_id.",
+		Message: startReviewMessage(),
 	})
 }
 

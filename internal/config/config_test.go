@@ -78,8 +78,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.StagingCaps.MaxTotalStagedBytes != 16<<20 {
 		t.Errorf("MaxTotalStagedBytes = %d, want %d", cfg.StagingCaps.MaxTotalStagedBytes, 16<<20)
 	}
-	if cfg.StagingCaps.MaxInlineBytes != 256<<10 {
-		t.Errorf("MaxInlineBytes = %d, want %d", cfg.StagingCaps.MaxInlineBytes, 256<<10)
+	if cfg.StagingCaps.MaxInlineBytes != 512<<10 {
+		t.Errorf("MaxInlineBytes = %d, want %d", cfg.StagingCaps.MaxInlineBytes, 512<<10)
 	}
 
 	daytime, err := cfg.ResolveProfile("daytime")

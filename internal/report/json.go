@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/pruuk/council_of_skeptics/internal/review"
 )
@@ -20,6 +21,7 @@ type JSONReport struct {
 	Charters       []string                 `json:"charters"`
 	Estimate       *review.EstimateSummary  `json:"estimate,omitempty"`
 	DurationMs     int64                    `json:"duration_ms"`
+	CompletedAt    string                   `json:"completed_at,omitempty"`
 	Warnings       []string                 `json:"warnings"`
 	Findings       []review.AdjudicatedItem `json:"findings"`
 	Concerns       []review.AdjudicatedItem `json:"concerns"`
@@ -56,6 +58,9 @@ func RenderJSON(res review.Result) ([]byte, error) {
 		FlaggedOutputs: norm.Flagged,
 		SourceCharters: norm.SourceCharterByID,
 		RuleAliases:    norm.RuleAliases,
+	}
+	if !norm.CompletedAt.IsZero() {
+		payload.CompletedAt = norm.CompletedAt.UTC().Format(time.RFC3339)
 	}
 
 	data, err := json.MarshalIndent(payload, "", "  ")

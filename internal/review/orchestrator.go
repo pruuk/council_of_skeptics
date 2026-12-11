@@ -438,6 +438,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		Charters:          selectedCharterIDs,
 		Estimate:          req.Estimate,
 		Duration:          time.Since(start),
+		CompletedAt:       time.Now().UTC(),
 		Warnings:          warnings,
 		Findings:          stage4Out.Findings,
 		Concerns:          stage4Out.Concerns,

@@ -73,6 +73,51 @@ func (a *RootAllowlist) Active() bool {
 	return a != nil && len(a.roots) > 0
 }
 
+// matchLexicalContainment checks whether absCand is lexically contained in
+// entry.canonRoot or entry.absRoot, returning the matched base path used for
+// relative path computation and the preferred canonical root path.
+func matchLexicalContainment(entry rootEntry, absCand string) (matchedBase, preferredRoot string, ok bool) {
+	preferredRoot = entry.canonRoot
+	if preferredRoot == "" {
+		preferredRoot = entry.absRoot
+	}
+	switch {
+	case entry.canonRoot != "" && evidence.IsLexicallyContained(entry.canonRoot, absCand):
+		return entry.canonRoot, preferredRoot, true
+	case entry.absRoot != "" && evidence.IsLexicallyContained(entry.absRoot, absCand):
+		return entry.absRoot, preferredRoot, true
+	default:
+		return "", "", false
+	}
+}
+
+func matchContainedEntry(entry rootEntry, absCand string) (matchedRoot, relDir string, ok bool) {
+	matchedBase, preferredRoot, matched := matchLexicalContainment(entry, absCand)
+	if !matched {
+		return "", "", false
+	}
+	rel, err := relPathWithinRoot(matchedBase, absCand)
+	if err != nil {
+		return "", "", false
+	}
+	return preferredRoot, rel, true
+}
+
+// MatchContainedRoot finds the first configured --root entry that lexically
+// contains absCand and returns its canonical root path and the normalized
+// relative path from that root to absCand.
+func (a *RootAllowlist) MatchContainedRoot(absCand string) (matchedRoot, relDir string, ok bool) {
+	if !a.Active() {
+		return "", "", false
+	}
+	for _, entry := range a.roots {
+		if root, rel, matched := matchContainedEntry(entry, absCand); matched {
+			return root, rel, true
+		}
+	}
+	return "", "", false
+}
+
 // RootPolicy returns an evidence.RootPolicy reflecting this allowlist.
 // When --root is active, Enforce is true and Roots contains a cloned slice of
 // canonical root paths; otherwise Enforce is false.
@@ -126,11 +171,8 @@ func (a *RootAllowlist) ResolveAndCheck(candidate string) (string, error) {
 	}
 	var matched []matchedRoot
 	for _, r := range a.roots {
-		switch {
-		case evidence.IsLexicallyContained(r.absRoot, absCand):
-			matched = append(matched, matchedRoot{entry: r, base: r.absRoot})
-		case evidence.IsLexicallyContained(r.canonRoot, absCand):
-			matched = append(matched, matchedRoot{entry: r, base: r.canonRoot})
+		if base, _, ok := matchLexicalContainment(r, absCand); ok {
+			matched = append(matched, matchedRoot{entry: r, base: base})
 		}
 	}
 	if len(matched) == 0 {

@@ -1630,3 +1630,63 @@ func TestRenderMarkdown_UnansweredTaskQuestionsUpFront(t *testing.T) {
 		t.Fatalf("expected sanitized single-line bullet for injected heading question:\n%s", mdWithQ)
 	}
 }
+
+func TestRenderCompletedAtMetadata(t *testing.T) {
+	completedAt := time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC)
+	base := review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/plan.md",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"intent-requirements"},
+		Duration:      1500 * time.Millisecond,
+	}
+
+	// 1. Non-zero CompletedAt -> Markdown renders directly after Duration; JSON emits "completed_at".
+	withTS := base
+	withTS.CompletedAt = completedAt
+
+	mdWithTS := RenderMarkdown(withTS)
+	wantSequence := "- **Duration:** 1.5s\n- **Completed At:** `2026-12-10T18:00:00Z`\n"
+	if !strings.Contains(mdWithTS, wantSequence) {
+		t.Fatalf("expected Markdown to contain %q directly after Duration:\n%s", wantSequence, mdWithTS)
+	}
+
+	rawWithTS, err := RenderJSON(withTS)
+	if err != nil {
+		t.Fatalf("RenderJSON(withTS) error: %v", err)
+	}
+	var topWithTS map[string]json.RawMessage
+	if err := json.Unmarshal(rawWithTS, &topWithTS); err != nil {
+		t.Fatalf("json.Unmarshal(withTS) error: %v", err)
+	}
+	rawCompletedAt, ok := topWithTS["completed_at"]
+	if !ok {
+		t.Fatalf("expected 'completed_at' key in JSON when CompletedAt is non-zero:\n%s", string(rawWithTS))
+	}
+	var gotCompletedAt string
+	if err := json.Unmarshal(rawCompletedAt, &gotCompletedAt); err != nil {
+		t.Fatalf("unmarshal completed_at: %v", err)
+	}
+	if gotCompletedAt != "2026-12-10T18:00:00Z" {
+		t.Fatalf("JSON completed_at = %q, want %q", gotCompletedAt, "2026-12-10T18:00:00Z")
+	}
+
+	// 2. Zero CompletedAt -> omitted from both Markdown and JSON (schema_version: 1 compatibility).
+	mdZero := RenderMarkdown(base)
+	if strings.Contains(mdZero, "- **Completed At:**") {
+		t.Fatalf("expected '- **Completed At:**' to be omitted when CompletedAt is zero:\n%s", mdZero)
+	}
+
+	rawZero, err := RenderJSON(base)
+	if err != nil {
+		t.Fatalf("RenderJSON(zero) error: %v", err)
+	}
+	var topZero map[string]json.RawMessage
+	if err := json.Unmarshal(rawZero, &topZero); err != nil {
+		t.Fatalf("json.Unmarshal(zero) error: %v", err)
+	}
+	if _, exists := topZero["completed_at"]; exists {
+		t.Fatalf("expected 'completed_at' key to be omitted from JSON when CompletedAt is zero:\n%s", string(rawZero))
+	}
+}

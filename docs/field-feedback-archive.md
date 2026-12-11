@@ -299,3 +299,354 @@ Archived entries from `docs/field-feedback.md` that were triaged into the v3 roa
 - Suggested change: let BAR take `diff` text directly (or a path outside the root, read-only), and
   print the grep that settles each target_text_only item as a checklist at the top.
 **Resolution:** Fixed (M10 `7ae3db1`: linked git worktrees accepted directly in CAR; M11 `9078890`: `Verification Hint` promoted directly under `Location`); Declined (v4 ruling: do not read diff files outside configured `--root` allowlist).
+
+---
+
+## v5 (M13 5874810 & M14 #19)
+
+### 2026-12-10 · ED DM Helper · BAR (failed twice in Stage 4) · spec (A9 Part 1: battlefield grid, backdrop, pan/zoom & terrain, 130 lines)
+- Build: 0.1.0-dev @ 23262da-dirty (`23262da7b4fe69d570553fc739ae90cc48afc264`, `vcs.modified=true`)
+- Call: Two back-to-back `skeptics_start_review` calls, `mode: "bar"`, `targets: ["docs/specs/2026-12-10-a9-part1-battlefield-grid-design.md"]`, `rules: ["docs/foundation/2026-10-24-ed-dm-helper-mvp.md", "docs/foundation/rulings.md"]`, default profile/provider, 6 charters auto-selected.
+  - Run 1 (`rev_5b1943cb3c5146d37c22e113afdb5e6c`): ~8m wall time; Stages 1–3 completed normally, then failed in Stage 4 with:
+    `[internal] stage4 adjudicator failed validation after repair retry: semantic validation failed (stage4): findings[4].title exceeds 120 rune limit (128 runes)`
+  - Run 2 (`rev_00622bb550a0a9883d851b230cdf6593`): ~8m wall time (~465s+); Stages 1–3 completed normally (6/6 reviewers), then failed in Stage 4 with the exact same class of error:
+    `[internal] stage4 adjudicator failed validation after repair retry: semantic validation failed (stage4): findings[4].title exceeds 120 rune limit (137 runes)`
+- Findings: 0 delivered (both runs threw away all 6 reviewers' Stage 2/3 work at the finish line because of an 8–17 rune title overrun on a single Stage 4 finding). Fell back to two blind `research` subagents to complete the BAR.
+- Tool friction:
+  1. **Hard-failing the entire 8-minute pipeline on a cosmetic field length (`title > 120 runes`):** Losing 6 reviewers' full Stage 2/3 work and ~16 minutes of wall time + token spend across two runs because `findings[4].title` was 128 or 137 runes instead of ≤120 is brutal.
+  2. **Repair retry did not fix a trivial length violation:** Even after the repair retry, the adjudicator still emitted 128 runes (run 1) and 137 runes (run 2) on `findings[4].title`, suggesting either the repair prompt isn't surfacing the exact offending field + current rune count + limit clearly enough, or the LLM struggles to count exact runes when rewriting a title.
+  3. **No partial/fallback artifact saved on Stage 4 failure:** Nothing was written to disk when Stage 4 failed, so none of the Stage 2/3 reviewer findings could be inspected or salvaged.
+- Suggested change:
+  1. **Deterministic post-processing instead of hard-fail for soft length limits:** For cosmetic limits like `title` (120 runes), deterministically truncate/normalize at a word boundary with `…` (and emit a warning in report metadata) rather than failing semantic validation and discarding the entire review. Reserve hard semantic-validation failures for structural/integrity invariants (missing required IDs, broken citations, provenance violations).
+  2. **Strengthen repair feedback when a length check does fire:** Include the exact offending value, its measured rune count, and the hard limit in the repair prompt (e.g., `findings[4].title is 137 runes (max 120): "..." — shorten by at least 17 characters`).
+  3. **Optionally raise the title rune cap slightly (e.g. 160 runes)** or keep 120 as a soft prompt target with deterministic truncation at 120.
+**Resolution:** Fixed (M13 5874810: Stage 4 word-boundary soft title truncation with `…` and O(1) warning instead of hard-failing semantic validation).
+
+### 2026-12-10 · DOGMud · CAR · diff (touch plan 3b-0a, 55 files, ~3.1k insertions)
+- Build: 0.1.0-dev @ 23262da-dirty
+- Call: `skeptics_start_review` mode car, repo = a linked worktree under `workspace/worktrees`,
+  diff `da0176c49..HEAD`, rules = the plan and the spec, a task naming six risk areas, timeout 15m.
+  6 charters, scope large, 8m 01s. Warning: staging cap (500 files) hit before
+  `internal/characters/effective_stats.go`.
+- Findings: 8 total / 7 acted on / 1 pushed back / 0 noise. All 8 verified against source by a fix
+  agent before any change; each fix has a test shown to fail without it.
+- Pushback: A-005 ("deck Sell pile ref can fall through to bandolier/bag copies") is real but
+  intended: the owner ruled the same day that a button press acts like typing its line, and typing
+  the name twice reaches the same copies (`sellFindItemInChar` falls through pack, bandolier,
+  bag). The review could not know that ruling, since it was in memory and not in the plan. Fair miss.
+- Good: A-001 (the bag finder silently widened typed `@<uuid>`) was exactly the risk area 1 I
+  named and the reviewers found it with a precise master-vs-branch comparison. A-002 (`%p` heap
+  address in a client-visible key) I had not considered at all; the reviewers' rejection of the
+  UUID-key fix (it would break the SameStack invariant) was correct and saved a wrong fix. A-004
+  (epsilon vs rounding) came with a concrete boundary pair that reproduced. A-007 proved real: the
+  fix agent swapped two marks and the golden still passed.
+- Missed: nothing found since, but the branch's own guard test (`bauble_finder_view_guard_test`)
+  broke mid-build and was caught by tests, not review; the review ran after, so no signal there.
+- Tool friction: the report saved into the reviewed worktree (`skeptics-reviews/`, untracked); in
+  DOGMud a prior session committed two such reports by accident, and they later showed up as
+  unexplained deletions in the main checkout. Blind spot "baubles.ItemIsHotIn not staged" was due
+  to the staging cap; a diff this size touches `internal/characters`, so the 500 cap starved the
+  package the riskiest finding (A-006) lived in.
+- Suggested change: (1) an option to write the saved report outside the repo (a scratch dir), or
+  default to a gitignored path and say so; (2) when the staging cap is hit, prefer files in the
+  packages of the diff's changed files over other repo files, and list in the report which
+  finding's evidence was cut by the cap.
+**Resolution:** Fixed (M13 5874810: `focus_paths` + 7-tier CAR staging; M14: optional `report_dir` override while keeping in-repo `skeptics-reviews/` default).
+
+### 2026-12-09 · ED DM Helper · Plan CAR (second pass) · plan (A8 part 2, revised, 3,194 lines)
+- Build: 0.1.0-dev @ d5b8be3
+- Call: `skeptics_start_review` mode auto + `repo` + access read-only (Plan CAR again, BAR still
+  impossible at this size), rules = the spec and the first pass's report, task naming the
+  revision's new pieces. 6 charters, scope large, 12m 41s. Staging cap hit again (500 files,
+  stopped before `internal/view/battle_test.go`), so `internal/web` and `internal/view` unstaged.
+- Triage done: 15 fixed, 1 mostly fixed (A-017: Go `case` lists cannot read a slice, so two switch
+  sites still name the kinds), 1 pushed back (A-015: its fix, the hub overwriting a drifted sheet
+  from the ledger, would hide the very bug that causes the drift; the hub fails loudly instead).
+  A-008 was a second compile break (`events` redeclared at `hub.go:507`). 0 noise.
+- Findings: 17 total (11 findings, 4 concerns, 2 observations). Two verified by
+  me at once: A-001 (the plan declares `Hub.active` with a bool return; `presence.go:61` already
+  declares it with two, so Task 3 would not compile) and A-002 (a DM's save of a submitted
+  character's sheet posts no Legend and stores 0/0, which the join's starting entry then freezes:
+  silent, permanent Legend loss). Both are high value; neither the author, the first pass, nor my
+  spot check caught them. A-004 (three plan decisions departing from spec D27 filed as "taken
+  without asking") was right and became a question to the owner.
+- Good: passing the first report as a rule file and naming the revision's new pieces in `task`
+  worked: no item repeated the first pass, and the review went straight at the new mechanisms.
+- Tool friction: the same staging cap blind spot as the first pass, on the same layer; the
+  adjudicator lists it as a blind spot each time but the run cannot be told to stage `internal/web`
+  first.
+- Suggested change: a `stage` (or `focus_paths`) parameter that is staged before the fill, so a
+  plan that names `internal/web` files gets them.
+**Resolution:** Fixed (M13 5874810: explicit `focus_paths` / `--focus` Tier 1 pinning and automatic Plan CAR target-cited seeding).
+
+### 2026-12-09 · ED DM Helper · BAR refused, Plan CAR · plan (A8 part 2, Legend ledger, 2,877 lines)
+- Build: 0.1.0-dev @ d5b8be3 (the version Calabe restarted onto this afternoon)
+- Call: (1) `skeptics_start_review` mode bar, target the plan, rules the spec and rulings.md: started,
+  then the first `skeptics_get_review` returned "[validation] primary evidence
+  (targets/01-...md) exceeds inline budget of 262144 bytes". The plan file is 166,761 bytes
+  (`wc -c`), so the budget is spent on something more than the file's own bytes (line numbering?
+  the rules folded in?), and the error does not say which. (2) Retried mode bar with access
+  read-only: "[isolation] access policy "read-only" is forbidden in BAR mode". (3) Fell back to mode
+  auto with `repo`, access read-only, which selects Plan CAR. That breaks the owner's rule (BAR for
+  plans), so this plan never had a blind review.
+- Plan CAR run: provider claude, 6 charters (ruleset-compliance, intent-requirements,
+  architecture-anti-sprawl, hostile-generalist, test-integrity, state-data-integrity), scope large,
+  11m 54s. Warning: staging stopped at the 500-file cap before `internal/view/leak_test.go`, so
+  all of `internal/web` was unstaged, the layer half the plan's tasks change.
+- Findings: 16 total (9 findings, 4 concerns, 3 observations) / 15 acted on / 1 partly pushed back
+  / 0 noise.
+- Good: A-001 was high value and verified: the plan's per-hub ledger cache is never evicted, and
+  `claimDraft` (`store/characters.go:598-608`) lets a withdrawn draft join another campaign of the
+  same system, so a returning character's sums go stale and its edits and awards fail until a
+  restart. Neither the author nor my spot check caught it. A-002 (two undo predicates that can
+  disagree), A-003 (no test of the note-privacy cases), A-004 (no link to owed awards while a later
+  session is open) and A-012 (leak hides that pass if the publish silently fails) were all real.
+- Pushback: A-015's second half (make `checkResult` accept the ledger event kind explicitly): the
+  DMs audience it borrows is accurate (DMs may read every entry, spec 3.3) and the hub strips the
+  event before publishing, so the change adds a special case for no gain. The constructor
+  unification in the same item was taken.
+- Calibration: A-005 was rated medium confidence because "whether the fallback is taken depends on
+  what the page already has". It was certain: the award page uses the account layout, which loads
+  no script (`ui/account.templ:6`). A-010 to A-013 were concerns only because web was unstaged;
+  all four checked out once read.
+- Missed: R52's measuring test (`threads_pool_test.go:100`) only logs the room left and never fails
+  on a changed figure, so the plan's "the test checks the size" step was unfounded; the author
+  found it while fixing A-009.
+- Staging: the cap fell alphabetically before `internal/web`, the package the plan touches most.
+  Staging the files the target names (paths and `file:line` references) first, then filling to the
+  cap, would have kept it.
+- Tool friction: (a) the size refusal arrives on the first poll, not at `start_review`, so a job
+  id is issued for a review that can never run; validate the budget at start. (b) The message
+  names a budget the target alone does not reach (167 KB file, 256 KiB budget): report the measured
+  size and what it counts. (c) A large plan has no BAR path at all: inline refuses it and read-only
+  is forbidden. Plans in this project run 2,700 to 2,900 lines; part 1's passed, part 2's did not.
+- Suggested change: check the inline budget in `start_review` and in `skeptics_estimate`; say the
+  measured bytes and their makeup; offer BAR a chunked inline mode (each reviewer sees the whole
+  plan in sections, or the plan is split by `### Task` headings with the header and contract
+  repeated in each chunk), or allow read-only access to the named targets only, which keeps BAR
+  blind to the rest of the repo.
+**Resolution:** Fixed (M13 5874810: Plan CAR target-cited seeding + `focus_paths`; M14: `512 KiB` default inline budget + fail-fast exact per-role byte breakdown in `skeptics_estimate` & `skeptics_start_review`); Declined (v5 ruling: no chunked BAR splitting or BAR `read-only` mode).
+
+### 2026-12-09 · DOGMud · CAR · code diff on a git worktree (quest early actions plan 1, PR #1028)
+- Call: skeptics_start_review, mode car, repo = the worktree, diff origin/master...HEAD, provider
+  claude, 6 charters, scope tier large, timeout 15m; 6m 12s. First run after the owner's worktree fix:
+  the gitdir trust-boundary refusal is gone, the worktree was accepted.
+- Findings: 4 total (2 findings, 2 concerns) / 2 acted on / 1 refuted / 1 not acted on.
+- Pushback: A-002 (the same-turn skip has only mock coverage, no test through quest 28): wrong,
+  `TestQuest28Early_LookHandsBeforeTheBareLook` loads quest 28 from YAML and asserts the hands paragraph
+  is absent and Dewey's lines play. The report itself says staging stopped at the 500-file cap before
+  that file. Its fix (capture output in the smoke harness) asks for helpers spineWalk does not have.
+  A-003: mirroring the two SKILL.md copies is the project convention; enforcement is in one place.
+- Good: A-001 (the search_at half of the rule untested) and A-004 (own-turn tests could pass vacuously
+  at turn counter 0, where an unstamped token also reads 0) were both real; the new search test fails
+  with search_at dropped from the rule. Both cheap. Adjudication kept severities honest (low).
+- Missed: nothing I know of; earlier source reviews had already found the real bug (a grant dropped
+  with a skipped actor line), fixed before this run.
+- Tool friction: (1) the 500-file staging cap cut off the very packages under review (questengine,
+  quests) while it staged unrelated files up to `characters/wear_slot_golden_test.go`, and the A-002
+  error came straight from that. Staging should start from the files the diff touches and their
+  package siblings, then widen. (2) The saved report landed in the worktree as an untracked
+  `skeptics-reviews/` folder; easy to commit by mistake.
+- Suggested change: stage diff-touched packages first under the cap; when a finding's claim depends on
+  an unstaged file, say "not staged" in the finding itself, not only in Blind Spots.
+**Resolution:** Fixed (M12 401adfa / M13 5874810: 6/7-tier diff-priority CAR staging; M14: optional `report_dir` override).
+
+### 2026-12-09 · CritBench · CAR (plan) on a git worktree · plan (#672 slice 4, typed verdicts for a builder)
+- Call: a BAR run was killed mid stage 3 by the MCP restart for the worktree fix. Re-run: skeptics_start_review,
+  mode auto with `repo` = the worktree and a plan target, so Plan CAR; rules = two specs and CLAUDE.md; 6
+  charters, standard; 12m 00s. The worktree was accepted (the fix works here too).
+- Findings: 18 total (9 findings, 7 concerns, 2 observations). I verified A-001..A-004 and A-006 against source;
+  all held. All 18 sent for revision; none refuted so far (dispositions pending the revision's source reads).
+- Good: Plan CAR with source was far better than the BAR on the sibling plan: 11 of 18 verified_source, with
+  file:line evidence that checked out (card.rs:217 sends every cantrip to OffList, so the plan's W6 test could
+  never reach its target; RECHOOSE_ON_REST's identity read in swap.rs; an option-level fold that would grey a
+  legal second Magic Initiate in the builder). A-004 is a real player-facing regression a text review could not
+  have found.
+- Friction: staging hit the 16 MiB cap ("stopped ... before level_5.rs") and never staged lower.rs, the file
+  behind A-010 and two blind spots. Same complaint as the DOGMud 500-file cap: stage the files the plan cites (it
+  has a facts table full of file:line) before alphabetical filler like the spell tables. The saved report again
+  lands as an untracked `skeptics-reviews/` folder in the worktree.
+- Suggested change: for Plan CAR, seed staging from every path the plan and its rules cite; say "not staged" in
+  the finding itself.
+**Resolution:** Fixed (M13 5874810: automatic Plan CAR target-cited file & multi-segment directory seeding into Tier 2; M14: optional `report_dir` override).
+
+### 2026-12-09 · DOGMud · CAR (plan) on the main checkout · plan (quest early actions, plan 2: content opt-ins)
+- Call: skeptics_start_review, mode auto, `repo` = main checkout, targets = the plan and its spec; 6 charters,
+  standard; 7m 39s. Staging hit the 500-file cap at `_datafiles/world/default/items/...`, so NONE of the 14 quest
+  YAML files the plan cites by file:line, and no Go under internal/questengine or questloop, were staged.
+- Findings: 15 (10 findings, 4 concerns, 1 observation). Applied 12 (A-001 to A-012, A-015, parts of A-013);
+  A-014 kept as a recorded decision; A-013 partly refuted.
+- Good: A-001 was a real wrong player line (a "once a scout is down" promise that fires after a scout was
+  already remembered) caught from the plan's own facts table, and the test locked it in. A-012 was the best
+  finding: it pointed at questloop's existing grant index (World.External) instead of my regex scan, and that
+  made the guard a boot-time rule; the unify rule would have demanded it. A-011 (plan 1's pinned test fails
+  under Task 1) was right even though the test file was not staged. A-002 (go test -overlay cannot reach YAML
+  read at runtime) was correct and sharp. A-004 (PATCH_NOTES) and A-009 (--merge) were cheap SOP catches.
+- Pushback: A-013's "plan 1 pins 17" read the plan 1 doc, not master: master pins 16 (`early_quest28_test.go:149`).
+  A-013's 41+56 double-count worry: memory is per token, two quests' tokens are independent. A-012's extension
+  (JS GiveQuest, grantsQuest) was a guess: `grep "PreGranted: *true"` shows only the tree and the engine's end step.
+- Missed: none of the reviewers checked the test event sequences against the YAML (they could not: not staged);
+  I found a wrong token list in my own quest 32 test (it asserted `32-sized_up` remembered) by grepping grants.
+- Friction: the 500-file cap staged default-world item YAML (not even this world) before the files the plan
+  cites. Same theme as the two entries above. The report landed untracked in `docs/superpowers/plans/
+  skeptics-reviews/` of the main checkout.
+- Suggested change: seed staging from every path in the targets' facts tables and Files lists, then the rest;
+  skip `_datafiles/world/default/` when the targets only cite `world/dogmud/`.
+**Resolution:** Fixed (M13 5874810: automatic Plan CAR target-cited seeding into Tier 2 ahead of unrelated repo filler; M14: optional `report_dir` override).
+
+### 2026-12-09 · DOGMud · CAR (code) on a worktree · diff origin/master...HEAD (quest early actions, plan 2 build)
+- Call: skeptics_start_review, mode car, `repo` = the worktree, target `diff:origin/master...HEAD`; 6 charters,
+  large tier; 7m 38s. Staging again stopped at the 500-file cap (`tools/playtest/goals/...`), so behaviortree,
+  hooks and usercommands were not staged; the review said so in its blind spots, which helped.
+- Findings: 13 (5 findings, 5 concerns, 3 observations), all low. Applied 9: A-001 (with the owner's ok),
+  A-002, A-003, A-004, A-005, A-006, A-009, A-012, plus the plan note. Left A-007, A-008, A-010, A-011, A-013.
+- Good: A-004 (bursts print "go do X" then "X done"; tests only check set membership) pointed at the right
+  family. A hands-on playtest found the same thing at the same time, and worse: the NPC's stale speech and hint
+  printed after the burst. That became an owner ruling and an engine order change. A-003 (an assertion on a
+  phrase only a hint carries, so it can never fail) was a sharp catch that a test-integrity charter exists for.
+  A-006 was right once I checked: flashbang and toxic flask throw too, so "your firebomb throw counts" lied.
+  A-009 was right, and I proved its point by removing the guard: the new negative test failed.
+- Pushback: A-008 (rule over-refuses when another step in `has` is not tree-granted) is speculative for shipped
+  data and the fail-closed rule is what the plan chose; A-010 asked for a cross-package test of tree PreGranted
+  that the plan's facts table already pins by grep. A-007's "resume may not raise quest_granted" is a fair
+  question, left as is: the test covers the engine's door, not the resume path.
+- Missed: no reviewer saw that the conversation layer prints the NPC's reply and hint AFTER topic_heard's quest
+  lines (talk.go `play`); that took the live seat. The test helper that drains queued messages walked a heap's
+  backing array out of delivery order; nobody flagged it (I found it writing the order test).
+- Friction: report lands untracked as `skeptics-reviews/` in the worktree root, easy to commit by accident.
+- Suggested change: for a code diff, stage the callers of changed functions (one hop) before unrelated files;
+  the talk.go ordering would have been in reach.
+**Resolution:** Fixed (M12 401adfa / M13 5874810: diff-priority staging + `focus_paths`; M14: optional `report_dir` override); Declined (v5 ruling: no one-hop AST call-graph staging per M13 §5).
+
+### 2026-12-09 · DOGMud · Plan CAR on a spec · touch 3b (More, Items, Companions, storage, wide decks)
+- Call: skeptics_start_review, mode auto (became car), `repo` = main checkout, one spec target, rules = parent
+  spec, CLAUDE.md, coverage.yaml; 6 charters, standard tier, timeout 15m; 8m 37s. Staging stopped at the 500-file
+  cap on `_datafiles/world/default/items/...` again, so storage.go, throw.go, layout.go were not staged.
+- Findings: 15 findings, 3 concerns, 1 observation. Applied 17 in some form. Verified against source first:
+  the five "Companions and Pets" coverage rows (A-003, exact lines right), the blank Target cell handed to 3b
+  (A-010, right: a real open owner decision I had missed), D35 still naming HintUntilLevel (A-014, right).
+- Good: A-001 (More stays reachable asleep, so People/Stealth lists would leak who is in the room against
+  R22) was the best catch: high severity, real, and it knew hiding More whole would also hide Wake's home.
+  A-016 (Take out bound to a slot number that shifts when a slot empties) was marked a concern for lack of
+  source; I confirmed it in storage.go (`GetSlots` order). A-018 also right: `storage add` reaches the
+  component bag, so my "pack only" was wrong.
+- Pushback: A-015's "focused quest narrows 'any active quest'" was wrong: GetFocusQuestId falls back to any
+  in-progress non-secret quest (quests.go:565-580). A-009 had already been fixed before the run finished (the
+  reviewers read an earlier draft).
+- Missed: nobody asked whether worn items should stack (they cannot: Remove names one slot); I found it drawing
+  the mockup.
+- Friction: same staging cap theme; the report lands untracked in `docs/superpowers/specs/skeptics-reviews/`.
+- Suggested change: seed staging from every file:line the target's facts table cites before anything else.
+**Resolution:** Fixed (M13 5874810: automatic Plan/Spec CAR target-cited seeding into Tier 2; M14: optional `report_dir` override).
+
+### 2026-12-10 · DOGMud · Plan CAR on a plan · touch 3b-0b (Wake, The Void's start exit, coverage rows)
+- Call: mode auto (became car), plan target, rules = the spec only (no source files passed, unlike 12-09),
+  6 charters, standard tier, timeout 15m; 6m 42s.
+- Findings: 8 findings, 1 concern, 1 observation; took 9, pushed back on 1.
+- Good: A-002 (the Void tests asserted "once" on one of three ways in and never finished onboarding, which
+  is the path the exit rewrite could break) was the most useful catch. A-003 (the helper's comment told 3b-1
+  to put Rest and Sleep where they would come forward into the stand cell) found a real contradiction
+  between spec 1.2 ("its first") and section 2's ordering. A-007 (moving the wake row to a pending plan
+  calls a shipped button unbuilt) right. A-008 (no press of an old Wake id while Stand shows) right.
+- Pushback: A-001 (Wake missing on the Map tab) is consistent with built behaviour: the Map grid has never
+  shown Stand while seated either; the finding read mapCells but did not ask what Stand does there.
+- Missed: nothing I found later. The fact table's Go claims went unchecked (its own "unanswered" section
+  says so), because I passed no source files as rules this time.
+- Friction: the staging cap again (500 files, cut at world/default/mutators), so G1-G8 and G10-G17 were
+  "target text only". The report says this honestly in its blind spots, which helped. Lesson for callers:
+  pass every file the fact table cites as rules, as I did on 12-09.
+- Suggested change: when a plan has a facts table with file:line cites, stage those files first
+  automatically; it would have turned A-009 from a concern into a verified finding.
+**Resolution:** Fixed (M13 5874810: automatic Plan CAR target-cited seeding from facts tables into Tier 2).
+
+### 2026-12-10 · DOGMud · CAR on a branch diff · touch 3b-0b build (Wake, The Void's start exit)
+- Call: mode car, diff `cacc56b08..HEAD`, rules = the plan + 5 source files, 6 charters, large tier,
+  timeout 15m; 4m 41s.
+- Findings: 1 finding, 4 concerns, 2 observations; took 3, verified-and-dropped 2, noted 2.
+- Good: A-001 (the test Void's start exit looped back to -1, so "the player is not moved" could not
+  fail) was exactly right; I proved it by deleting Go's `return`: the old test passed, the fixed one
+  fails. A-002 (Wake's no-edge check could not fail without a cast at risk) right; a seated sleeper
+  is the case where it bites. A-003 (decline route not walked through the exit) cheap and useful.
+- Dropped after checking: A-004 (`command_issued` now says `go`): no quest or room trigger keys on
+  command `start` (the only hit is a `28-start` token). A-005 (the shipped Void might be dark): the
+  live playtest on this branch showed "Exits: start" to a new character; a 30-second grep or the
+  playtest log would have settled it, but neither is staged.
+- Missed: nothing found later. Coverage rows went unreviewed (its own blind-spot list says so).
+- Friction: the report lands in a `skeptics-reviews/` folder at the worktree ROOT, which I then
+  move into the repo's docs; the 500-file staging cap again.
+- Suggested change: a `report_dir` argument, so the caller names where the report goes.
+**Resolution:** Fixed (M14: optional `report_dir` override on `skeptics_start_review`/`skeptics_review`).
+
+### 2026-12-10 · DOGMud · Plan CAR on a spec · private stack-identity exploit fix
+- Call: mode auto (became car), spec target, rules = 8 source files, 5 charters, small tier,
+  timeout 15m; 7m 48s.
+- Findings: 8 findings, 3 concerns, 4 observations; took 11 in some form, dropped 2, noted 2.
+- Good: A-001 was the best catch of the day: my "guard lists every field" design was tautological,
+  since nothing tied the list to the code. Moving the reflection walk INTO the identity function is
+  clearly right. A-005 (deciding the craft-round exception from live aging config would let a later
+  content change reopen the exploit) was subtle and real; it also correctly rejected the obvious
+  alternative because CraftedRound 0 means "never ages". A-002 found a real nil-vs-empty slice in
+  SetAdjective. A-009 (take-out acquires first and ignores the removal result) right.
+- Dropped after checking: A-011 (auction lots may clone a non-twin): a player auction is one item;
+  only seized lots have counts. A-010 partly: nothing assigns DropChance at all.
+- Pushback: A-006 recommends "deploy on merge"; the owner had already ruled to wait, a ruling the
+  reviewers could not see. A-007's "key changes in place" applies equally to Uses, compared today.
+- Missed: nothing found later.
+- Friction: the 500-file cap again (cut at world/default/mobs); 6 of the facts it could not check
+  were in files I could have passed as rules. My lesson: pass every file the facts table cites.
+**Resolution:** Fixed (M13 5874810: automatic Plan/Spec CAR target-cited seeding + `focus_paths`).
+
+### 2026-12-10 · DOGMud · Plan review · private stack-identity implementation plan
+- Call: mode auto (became car, target kind "spec" for a plan), rules = the spec + 11 source files,
+  5 charters, standard tier, timeout 15m; 10m 17s.
+- Findings: 9 findings, 2 concerns, 1 observation; took all 12 in some form, dropped none.
+- Good: A-001 (`i.GetSpec().IsStackable()` on a value with a pointer receiver; does not compile)
+  and A-007 (stale imports) are the compile checks a plan reviewer should do, both right.
+  A-003 was the best: my field-by-field test read its expected answer from the production ignore
+  set, so it was tautological again, the same failure the spec review caught one level up. A-010
+  (the quest-gear guard counts `RemoveItem` calls per function, so a raw slice delete would slip
+  past it) was right and led to a better design (a named `RemoveItemAt` the guard also counts).
+  A-009 (quest gear fades off the holder, so "drop a quest copy" is impossible) right.
+- Partly wrong: A-009's suggested replacement ("a part-used copy next to a full copy") assumed
+  multi-use potions; every potion and ration here is single use. Only ammo works. A-008's fix
+  (restore the potion brew) does not fit either: maker names stamp only at craft skill 30, so no
+  new character reaches the storage case. Both were content facts it had no files for.
+- Missed: nothing found yet.
+- Friction: it labelled a plan as target kind `spec`. The 500-file cap again, but this time every
+  cited file was passed as a rule and all but two findings were `verified_source`: the lesson
+  from the morning held.
+- Suggested change: when a finding proposes a player-facing check, flag "content facts unverified"
+  if no content files were staged.
+- Idle time (owner caught it): I called `skeptics_start_review`, said "I'll fold in what holds",
+  and ended my turn. Nothing woke me when the job finished, so the report sat unread until the
+  owner asked "still running the review?". Caller error first: an async review needs a blocking
+  `skeptics_get_review` (long `wait_seconds`) or a monitor in the same turn. Tool side: nothing
+  in `start_review`'s result says "the caller is NOT notified; block on get_review now".
+  Suggested changes: (1) the `start_review` reply tells the caller in plain words to call
+  `get_review` with a long wait next, and how long the run is estimated to take; (2) allow
+  `wait_seconds` up to the run's timeout, so one call can block until done; (3) if the MCP client
+  supports it, send a completion notification. Each run would also benefit from finished-at
+  times in the report header (it has the duration but not the end time), so a caller can see how
+  long a result sat.
+**Resolution:** Fixed (M13 5874810: Plan CAR target-cited seeding; M14: explicit blocking guidance in `skeptics_start_review` + UTC `Completed At` metadata); Declined (v5 ruling: keep `wait_seconds` capped at `120` and no MCP server-initiated completion notifications).
+
+### 2026-12-10 · DOGMud · CAR on a branch diff · private stack-identity build
+- Call: mode car, diff `1f61950ec..HEAD`, rules = plan, spec + 4 source files, 6 charters, large
+  tier, timeout 15m; 7m 31s. This time I blocked on get_review (3 polls at 90 s) and ran the
+  boot check meanwhile: no idle gap.
+- Findings: 4 findings, 3 concerns; took 4, asked the owner about 2, dropped 1.
+- Good: A-001 was outside the diff and real: a regular auction won by an online player whose
+  pack refuses the item is neither delivered nor mailed, and the seller is still paid
+  (`auctions.go:574`, unchanged since the #375 acquire seam). Exactly the "path that can lose
+  one" the task asked for. A-003 (undo test only covers the tail slot, where insert and append
+  agree) is a precise "test that cannot fail" catch. A-002 (floor passes a nil spoiled check,
+  against the spec's own words) right. A-007 (the craft storage pull is maker-blind, so with
+  makers now kept apart it can pull a stranger's component and guarantee a refusal) right on
+  reading `planAgainstStorage`.
+- Dropped after checking: A-006 (shared Spec pointer mutated by Rename/Redescribe): the only
+  production callers are the admin rename and redescribe commands; it predates the diff.
+- Friction: the report again lands in `skeptics-reviews/` at the worktree root. The 500-file cap
+  cut `internal/crafting`, which turned A-007 into "target text only" although it was right.
+- Suggested change: stage the files the diff's changed functions call (one hop) before
+  surrounding repo files; `PlanStoragePull` is called from a changed file.
+**Resolution:** Fixed (M14: optional `report_dir` override; M13 5874810: `focus_paths`); Declined (v5 ruling: no one-hop AST call-graph staging per M13 §5).

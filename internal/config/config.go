@@ -168,7 +168,7 @@ func DefaultStagingCaps() StagingCaps {
 		MaxFileBytes:        512 << 10, // 512 KiB
 		MaxDiffBytes:        4 << 20,   // 4 MiB
 		MaxTotalStagedBytes: 16 << 20,  // 16 MiB
-		MaxInlineBytes:      256 << 10, // 256 KiB
+		MaxInlineBytes:      512 << 10, // 512 KiB
 	}
 }
 

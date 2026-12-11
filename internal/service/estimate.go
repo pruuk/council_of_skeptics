@@ -132,11 +132,18 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 	}
 	defer panel.cleanup(syncStderr)
 
+	resolvedAccess := panel.resolvedAccessSummary()
+	if resolvedAccess != "read-only" {
+		if err := panel.ws.CheckPrimaryInlineBudget(panel.loaded.cfg.StagingCaps.MaxInlineBytes); err != nil {
+			_ = panel.ws.Close()
+			return EstimateJSON{}, err
+		}
+	}
+
 	if req.KeepStage {
 		fmt.Fprintf(syncStderr, "skeptics: kept staged workspace: %s\n", panel.ws.Dir)
 	}
 
-	resolvedAccess := panel.resolvedAccessSummary()
 	return buildEstimateJSON(panel, resolvedAccess), nil
 }
 

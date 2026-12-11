@@ -42,8 +42,8 @@ func TestModeValidateAndDefaultCaps(t *testing.T) {
 	if caps.MaxTotalStagedBytes != 16<<20 {
 		t.Fatalf("MaxTotalStagedBytes = %d, want %d", caps.MaxTotalStagedBytes, 16<<20)
 	}
-	if caps.MaxInlineBytes != 256<<10 {
-		t.Fatalf("MaxInlineBytes = %d, want %d", caps.MaxInlineBytes, 256<<10)
+	if caps.MaxInlineBytes != 512<<10 {
+		t.Fatalf("MaxInlineBytes = %d, want %d", caps.MaxInlineBytes, 512<<10)
 	}
 }
 

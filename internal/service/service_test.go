@@ -1428,3 +1428,198 @@ func TestServiceFocusPathsForwardingAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestServiceEstimate_InlineBudgetPreflight(t *testing.T) {
+	// Create fixture dirs BEFORE redirecting TMP/TEMP/TMPDIR so isolatedTmp only observes Estimate's staging tempdirs.
+	fixtureDir := t.TempDir()
+	plan300KiB := writeTestFile(t, filepath.Join(fixtureDir, "plan-300k.md"), strings.Repeat("# 300 KiB plan line for M14 default inline budget testing.\n", 5400))
+	partA := writeTestFile(t, filepath.Join(fixtureDir, "part-a.md"), strings.Repeat("A", 300<<10)+"\n")
+	partB := writeTestFile(t, filepath.Join(fixtureDir, "part-b.md"), strings.Repeat("B", 300<<10)+"\n")
+
+	carRepoDir := t.TempDir()
+	writeTestFile(t, filepath.Join(carRepoDir, "go.mod"), "module example.com/test\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(carRepoDir, "main.go"), "package main\nfunc main() {}\n")
+	bigA := writeTestFile(t, filepath.Join(carRepoDir, "docs", "big-a.md"), strings.Repeat("X", 300<<10)+"\n")
+	bigB := writeTestFile(t, filepath.Join(carRepoDir, "docs", "big-b.md"), strings.Repeat("Y", 300<<10)+"\n")
+
+	// Redirect OS temp dirs to an isolated dir so we can assert zero leaked staging tempdirs.
+	isolatedTmp := t.TempDir()
+	t.Setenv("TMP", isolatedTmp)
+	t.Setenv("TEMP", isolatedTmp)
+	t.Setenv("TMPDIR", isolatedTmp)
+
+	assertNoLeakedTempDirs := func(t *testing.T) {
+		t.Helper()
+		entries, err := os.ReadDir(isolatedTmp)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", isolatedTmp, err)
+		}
+		if len(entries) != 0 {
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("expected zero leaked tempdirs in %q, found: %v", isolatedTmp, names)
+		}
+	}
+
+	t.Run("300 KiB BAR plan succeeds under 512 KiB default with zero leaked tempdirs", func(t *testing.T) {
+		svc := newTestService(t)
+		est, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Mode:    "bar",
+			Targets: []string{plan300KiB},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate 300 KiB BAR plan failed: %v", err)
+		}
+		if est.ResolvedAccess != "inline" {
+			t.Fatalf("ResolvedAccess = %q, want inline", est.ResolvedAccess)
+		}
+		assertNoLeakedTempDirs(t)
+	})
+
+	t.Run("oversized >512 KiB BAR plan fails fast with breakdown and zero leaked tempdirs", func(t *testing.T) {
+		svc := newTestService(t)
+		_, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Mode:    "bar",
+			Targets: []string{partA, partB},
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for >512 KiB BAR plan, got %v", err)
+		}
+		for _, want := range []string{"targets/02-part-b.md", "exceeds inline budget of 524288 bytes", "measured total:", "framing ", "targets "} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		assertNoLeakedTempDirs(t)
+	})
+
+	t.Run("smaller configured MaxInlineBytes fails fast with breakdown and zero leaked tempdirs", func(t *testing.T) {
+		svc := newTestService(t)
+		_, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile:        "ci",
+			Mode:           "bar",
+			Targets:        []string{plan300KiB},
+			MaxInlineBytes: 128 << 10,
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for custom 128 KiB cap, got %v", err)
+		}
+		for _, want := range []string{"targets/01-plan-300k.md", "exceeds inline budget of 131072 bytes", "measured total:", "framing ", "targets "} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		assertNoLeakedTempDirs(t)
+	})
+
+	t.Run("CAR with repo and large target succeeds under read-only access", func(t *testing.T) {
+		svc := newTestService(t)
+		svc.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				SupportsReadOnlyTools: true,
+			}), nil
+		}
+
+		est, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Mode:     "car",
+			RepoRoot: carRepoDir,
+			Targets:  []string{bigA, bigB},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("CAR Estimate with read-only provider should NOT reject >512 KiB targets: %v", err)
+		}
+		if est.ResolvedAccess != "read-only" {
+			t.Fatalf("ResolvedAccess = %q, want read-only", est.ResolvedAccess)
+		}
+		assertNoLeakedTempDirs(t)
+	})
+
+	t.Run("KeepStage true with oversized BAR plan still cleans up tempdir on budget error", func(t *testing.T) {
+		svc := newTestService(t)
+		var stderr bytes.Buffer
+		_, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile:   "ci",
+			Mode:      "bar",
+			Targets:   []string{partA, partB},
+			KeepStage: true,
+		}, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for >512 KiB BAR plan with KeepStage=true, got %v", err)
+		}
+		for _, want := range []string{"targets/02-part-b.md", "exceeds inline budget of 524288 bytes", "measured total:", "framing ", "targets "} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(stderr.String(), "kept staged workspace") {
+			t.Errorf("must not print kept staged workspace banner on failed preflight, got: %q", stderr.String())
+		}
+		assertNoLeakedTempDirs(t)
+	})
+
+	t.Run("CAR with inline-only provider fails fast with breakdown and zero leaked tempdirs", func(t *testing.T) {
+		svc := newTestService(t)
+		svc.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				SupportsReadOnlyTools: false,
+			}), nil
+		}
+
+		_, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Mode:     "car",
+			RepoRoot: carRepoDir,
+			Targets:  []string{bigA, bigB},
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for CAR+inline >512 KiB targets, got %v", err)
+		}
+		for _, want := range []string{"targets/02-big-b.md", "exceeds inline budget of 524288 bytes", "measured total:", "framing ", "targets "} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		assertNoLeakedTempDirs(t)
+	})
+
+	t.Run("CAR with mixed per-role access fails fast with breakdown and zero leaked tempdirs", func(t *testing.T) {
+		mixedCfg := writeTestFile(t, filepath.Join(fixtureDir, "mixed_access.yaml"), `
+profiles:
+  mixed:
+    provider: claude
+    roles:
+      intent-requirements:
+        provider: ollama
+        model: llama3.1
+`)
+		svc := newTestService(t)
+		svc.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			return provider.NewMockProvider(provider.MockConfig{
+				SupportsReadOnlyTools: cfg.Provider == "claude",
+			}), nil
+		}
+
+		_, err := svc.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: mixedCfg,
+			Profile:    "mixed",
+			Mode:       "car",
+			RepoRoot:   carRepoDir,
+			Targets:    []string{bigA, bigB},
+			Charters:   []string{"intent-requirements", "hostile-generalist"},
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for CAR mixed per-role access >512 KiB targets, got %v", err)
+		}
+		for _, want := range []string{"targets/02-big-b.md", "exceeds inline budget of 524288 bytes", "measured total:", "framing ", "targets "} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		assertNoLeakedTempDirs(t)
+	})
+}

@@ -4,9 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
 const (
@@ -16,53 +21,190 @@ const (
 	reportTimestampPattern = "20060102-150405"
 )
 
-// saveReviewReport writes markdown to a deterministic server-derived path under
-// <baseDir>/skeptics-reviews/<stem>-<YYYYMMDD-HHMMSS>.md using os.OpenRoot
-// confinement and O_EXCL atomic creation.
-func saveReviewReport(resolvedRepo string, resolvedTargets []string, markdown string) (string, error) {
-	return saveReviewReportAt(resolvedRepo, resolvedTargets, markdown, time.Now())
+func normalizeReportRelDir(relDir string) string {
+	cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(relDir)))
+	if cleaned == "" || cleaned == "." {
+		return "."
+	}
+	return cleaned
 }
 
-func saveReviewReportAt(resolvedRepo string, resolvedTargets []string, markdown string, now time.Time) (string, error) {
+func relPathWithinRoot(baseAbs, candAbs string) (string, error) {
+	base := filepath.Clean(baseAbs)
+	cand := filepath.Clean(candAbs)
+	rel, err := filepath.Rel(base, cand)
+	if (err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel)) && runtime.GOOS == "windows" {
+		rel, err = filepath.Rel(strings.ToLower(base), strings.ToLower(cand))
+	}
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: path escapes root", secerr.ErrTrustBoundary)
+	}
+	return normalizeReportRelDir(rel), nil
+}
+
+// validateReportDirSegments walks every path segment of relDir inside root via
+// root.Lstat, rejecting any symlink/reparse point, non-directory, or missing
+// intermediate parent. When allowMissingLeaf is true and only the final segment
+// does not exist (with all prior segments verified as real directories), it
+// returns (false, nil).
+func validateReportDirSegments(root *os.Root, relDir string, allowMissingLeaf bool) (leafExists bool, err error) {
+	norm := normalizeReportRelDir(relDir)
+	if norm == "." {
+		return true, nil
+	}
+
+	segments := strings.Split(norm, "/")
+	prefix := ""
+	for i, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return false, fmt.Errorf("%w: report_dir segment %q escapes root", secerr.ErrTrustBoundary, seg)
+		}
+		if prefix == "" {
+			prefix = seg
+		} else {
+			prefix = prefix + "/" + seg
+		}
+
+		info, lerr := root.Lstat(prefix)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				if i == len(segments)-1 && allowMissingLeaf {
+					return false, nil
+				}
+				return false, fmt.Errorf("%w: report_dir parent %q does not exist", secerr.ErrValidation, prefix)
+			}
+			return false, fmt.Errorf("%w: stat report_dir segment %q: %v", secerr.ErrValidation, prefix, lerr)
+		}
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return false, fmt.Errorf("%w: report_dir segment %q is a symlink or reparse point", secerr.ErrValidation, prefix)
+		}
+		if !info.IsDir() {
+			return false, fmt.Errorf("%w: report_dir segment %q is not a directory", secerr.ErrValidation, prefix)
+		}
+	}
+	return true, nil
+}
+
+func ensureReportDir(root *os.Root, relDir string, leafExists bool) error {
+	if leafExists || relDir == "." {
+		return nil
+	}
+	if mkErr := root.Mkdir(relDir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		return fmt.Errorf("mkdir %s: %w", relDir, mkErr)
+	}
+	if _, err := validateReportDirSegments(root, relDir, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+// resolveAndValidateReportDir resolves an optional caller-supplied report_dir
+// (absolute or repo-relative), enforces --save-reports and containment (inside
+// configured --root allowlist, or inside resolvedRepo when --root is unset),
+// and validates every segment inside os.OpenRoot(matchedRoot) fail-fast.
+func resolveAndValidateReportDir(rawReportDir, resolvedRepo string, allowlist *RootAllowlist, saveReports bool) (matchedRoot, relDir string, err error) {
+	trimmed := strings.TrimSpace(rawReportDir)
+	if trimmed == "" {
+		return "", "", nil
+	}
+	if !saveReports {
+		return "", "", fmt.Errorf("%w: report_dir cannot be set when --save-reports is disabled", secerr.ErrValidation)
+	}
+
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		if strings.TrimSpace(resolvedRepo) == "" {
+			return "", "", fmt.Errorf("%w: relative report_dir requires repo; pass an absolute path inside --root", secerr.ErrValidation)
+		}
+		candidate = filepath.Join(resolvedRepo, candidate)
+	}
+
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: resolve report_dir %q: %v", secerr.ErrValidation, rawReportDir, err)
+	}
+	absCand = filepath.Clean(absCand)
+
+	if allowlist.Active() {
+		var ok bool
+		matchedRoot, relDir, ok = allowlist.MatchContainedRoot(absCand)
+		if !ok {
+			return "", "", fmt.Errorf("%w: report_dir %q is outside configured --root allowlist", secerr.ErrTrustBoundary, rawReportDir)
+		}
+	} else {
+		if strings.TrimSpace(resolvedRepo) == "" {
+			return "", "", fmt.Errorf("%w: report_dir %q requires repo (or configured --root allowlist)", secerr.ErrTrustBoundary, rawReportDir)
+		}
+		absRepo, absErr := filepath.Abs(resolvedRepo)
+		if absErr != nil {
+			return "", "", fmt.Errorf("%w: resolve repo %q for report_dir containment: %v", secerr.ErrValidation, resolvedRepo, absErr)
+		}
+		absRepo = filepath.Clean(absRepo)
+		entry := rootEntry{absRoot: absRepo}
+		if canonRepo, canonErr := evidence.CanonicalizePath(absRepo); canonErr == nil {
+			entry.canonRoot = canonRepo
+		}
+		var ok bool
+		matchedRoot, relDir, ok = matchContainedEntry(entry, absCand)
+		if !ok {
+			return "", "", fmt.Errorf("%w: report_dir %q is outside repo %q", secerr.ErrTrustBoundary, rawReportDir, resolvedRepo)
+		}
+	}
+
+	root, err := os.OpenRoot(matchedRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: open report_dir root: %v", secerr.ErrValidation, err)
+	}
+	defer root.Close()
+
+	if _, err := validateReportDirSegments(root, relDir, true); err != nil {
+		return "", "", err
+	}
+	return matchedRoot, relDir, nil
+}
+
+// saveReviewReport writes markdown to a deterministic server-derived path under
+// <baseDir>/skeptics-reviews/<stem>-<YYYYMMDD-HHMMSS>.md (or directly under
+// reportRoot/reportRelDir when overridden) using os.OpenRoot confinement and
+// O_EXCL atomic creation.
+func saveReviewReport(resolvedRepo string, resolvedTargets []string, reportRoot, reportRelDir, markdown string) (string, error) {
+	return saveReviewReportAt(resolvedRepo, resolvedTargets, reportRoot, reportRelDir, markdown, time.Now())
+}
+
+func saveReviewReportAt(resolvedRepo string, resolvedTargets []string, reportRoot, reportRelDir, markdown string, now time.Time) (string, error) {
 	baseDir, stem, err := deriveReportLocation(resolvedRepo, resolvedTargets)
 	if err != nil {
 		return "", err
 	}
 
-	absBaseDir, err := filepath.Abs(baseDir)
-	if err != nil {
-		return "", fmt.Errorf("resolve report base dir %q: %w", baseDir, err)
+	var rootDir, targetSubdir string
+	if strings.TrimSpace(reportRoot) != "" {
+		rootDir = filepath.Clean(reportRoot)
+		targetSubdir = normalizeReportRelDir(reportRelDir)
+	} else {
+		absBaseDir, absErr := filepath.Abs(baseDir)
+		if absErr != nil {
+			return "", fmt.Errorf("resolve report base dir %q: %w", baseDir, absErr)
+		}
+		rootDir = filepath.Clean(absBaseDir)
+		targetSubdir = reviewReportsSubdir
 	}
-	absBaseDir = filepath.Clean(absBaseDir)
 
-	root, err := os.OpenRoot(absBaseDir)
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return "", fmt.Errorf("open report root %q: %w", absBaseDir, err)
+		return "", fmt.Errorf("open report root %q: %w", rootDir, err)
 	}
 	defer root.Close()
 
-	info, err := root.Lstat(reviewReportsSubdir)
+	leafExists, err := validateReportDirSegments(root, targetSubdir, true)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("stat %s: %w", reviewReportsSubdir, err)
-		}
-		if mkErr := root.Mkdir(reviewReportsSubdir, 0o755); mkErr != nil {
-			if !errors.Is(mkErr, os.ErrExist) {
-				return "", fmt.Errorf("mkdir %s: %w", reviewReportsSubdir, mkErr)
-			}
-			info, err = root.Lstat(reviewReportsSubdir)
-			if err != nil {
-				return "", fmt.Errorf("stat %s after mkdir: %w", reviewReportsSubdir, err)
-			}
-		}
+		return "", err
 	}
-	if info != nil {
-		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return "", fmt.Errorf("refusing to write report: %s is a symlink or reparse point", reviewReportsSubdir)
-		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("refusing to write report: %s exists and is not a directory", reviewReportsSubdir)
-		}
+	if err := ensureReportDir(root, targetSubdir, leafExists); err != nil {
+		return "", err
 	}
 
 	ts := now.Local().Format(reportTimestampPattern)
@@ -71,7 +213,10 @@ func saveReviewReportAt(resolvedRepo string, resolvedTargets []string, markdown 
 		if attempt > 1 {
 			name = fmt.Sprintf("%s-%s-%d.md", stem, ts, attempt)
 		}
-		relPath := reviewReportsSubdir + "/" + name
+		relPath := name
+		if targetSubdir != "." {
+			relPath = targetSubdir + "/" + name
+		}
 		f, openErr := root.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 		if openErr != nil {
 			if errors.Is(openErr, os.ErrExist) {
@@ -90,7 +235,10 @@ func saveReviewReportAt(resolvedRepo string, resolvedTargets []string, markdown 
 			_ = root.Remove(relPath)
 			return "", fmt.Errorf("close report %s: %w", relPath, closeErr)
 		}
-		return filepath.Join(absBaseDir, reviewReportsSubdir, name), nil
+		if targetSubdir == "." {
+			return filepath.Join(rootDir, name), nil
+		}
+		return filepath.Join(rootDir, filepath.FromSlash(targetSubdir), name), nil
 	}
 
 	return "", fmt.Errorf("failed to allocate unique report filename for %s-%s after %d attempts", stem, ts, maxCollisionAttempts)

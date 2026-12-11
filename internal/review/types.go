@@ -417,6 +417,7 @@ type Result struct {
 	Charters      []string
 	Estimate      *EstimateSummary
 	Duration      time.Duration
+	CompletedAt   time.Time `json:"completed_at,omitempty"`
 	Warnings      []string
 	Findings      []AdjudicatedItem
 	Concerns      []AdjudicatedItem

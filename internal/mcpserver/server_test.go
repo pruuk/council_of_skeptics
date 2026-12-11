@@ -241,6 +241,17 @@ func TestToolsListSchemaAndForbiddenFields(t *testing.T) {
 				if !strings.Contains(desc, "CAR") || !strings.Contains(desc, "plan") || !strings.Contains(desc, "spec") {
 					t.Fatalf("%s rules description should mention passing plan/spec for CAR of planned work, got: %q", tool.Name, desc)
 				}
+				reportDirProp, ok := props["report_dir"].(map[string]any)
+				if !ok {
+					t.Fatalf("%s missing report_dir schema property", tool.Name)
+				}
+				if reportDirProp["type"] != "string" {
+					t.Fatalf("%s report_dir type = %v, want string", tool.Name, reportDirProp["type"])
+				}
+				rdDesc, _ := reportDirProp["description"].(string)
+				if !strings.Contains(strings.ToLower(rdDesc), "repo") {
+					t.Fatalf("%s report_dir description should document repo-relative resolution, got: %q", tool.Name, rdDesc)
+				}
 			}
 			if tool.Name == "skeptics_estimate" {
 				lowerDesc := strings.ToLower(tool.Description)

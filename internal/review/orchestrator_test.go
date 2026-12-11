@@ -4973,3 +4973,62 @@ func TestRun_Stage4TitleTruncationAndManifestWarnings(t *testing.T) {
 		}
 	})
 }
+
+func TestRun_CompletedAtMetadata(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements")
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				return mustJSONString(t, Stage2Output{
+					NoFindings:          true,
+					NoFindingsRationale: "Verified all requirements; no defects found.",
+					Findings:            []Finding{},
+				}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				return mustJSONString(t, Stage4Output{
+					Findings:      []AdjudicatedItem{},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	before := time.Now().UTC()
+	res, err := Run(context.Background(), Request{
+		Mode:      evidence.ModeBAR,
+		Workspace: ws,
+		Provider:  prov,
+		Charters:  charters,
+	})
+	after := time.Now().UTC()
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.CompletedAt.IsZero() {
+		t.Fatalf("expected non-zero Result.CompletedAt")
+	}
+	if res.CompletedAt.Location() != time.UTC {
+		t.Fatalf("Result.CompletedAt.Location() = %v, want UTC", res.CompletedAt.Location())
+	}
+	if res.CompletedAt.Before(before) || res.CompletedAt.After(after) {
+		t.Fatalf("Result.CompletedAt = %v, want within [%v, %v]", res.CompletedAt, before, after)
+	}
+
+	norm := NormalizeResult(res)
+	if !norm.CompletedAt.Equal(res.CompletedAt) {
+		t.Fatalf("NormalizeResult(res).CompletedAt = %v, want %v", norm.CompletedAt, res.CompletedAt)
+	}
+	if norm.CompletedAt.Location() != time.UTC {
+		t.Fatalf("NormalizeResult(res).CompletedAt.Location() = %v, want UTC", norm.CompletedAt.Location())
+	}
+}

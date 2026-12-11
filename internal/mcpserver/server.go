@@ -55,7 +55,9 @@ type Config struct {
 	// executions. 0 means unlimited (default); negative values are rejected at startup.
 	MaxConcurrentReviews int
 	// SaveReports enables server-side auto-saving of completed Markdown review
-	// reports into a confined skeptics-reviews/ subfolder.
+	// reports into a confined skeptics-reviews/ subfolder (or an optional
+	// caller-supplied report_dir confined inside --root, or inside repo when
+	// --root is unset).
 	SaveReports bool
 	// Version is reported in MCP Implementation metadata (defaults to "dev").
 	Version string
@@ -176,6 +178,7 @@ type reviewInput struct {
 	Timeout        string   `json:"timeout,omitempty"`
 	MaxRetries     *int     `json:"max_retries,omitempty"`
 	IncludeJSON    bool     `json:"include_json,omitempty"`
+	ReportDir      string   `json:"report_dir,omitempty"`
 }
 
 type estimateInput struct {
@@ -223,7 +226,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool[reviewInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_start_review",
-		Description: "Start an asynchronous multi-stage Skeptics' Council adversarial review (BAR, Plan CAR auto-selected when repo is provided with spec/plan targets under mode 'auto', or CAR) in the background and return a job_id immediately (<1s). " +
+		Description: "Start an asynchronous multi-stage Skeptics' Council adversarial review (BAR, Plan CAR auto-selected when repo is provided with spec/plan targets under mode 'auto', or CAR) in the background and return a job_id immediately after a fast zero-LLM preflight. " +
 			"Recommended for thorough multi-reviewer reviews to avoid MCP host tool-call timeouts; poll skeptics_get_review with the returned job_id.",
 		InputSchema: reviewInputSchema(),
 	}, s.handleStartReview)
@@ -268,8 +271,10 @@ func (s *Server) registerTools() {
 }
 
 type preparedReview struct {
-	req         service.ReviewRequest
-	includeJSON bool
+	req          service.ReviewRequest
+	includeJSON  bool
+	reportRoot   string
+	reportRelDir string
 }
 
 func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
@@ -282,6 +287,11 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 	}
 
 	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode)
+	if err != nil {
+		return preparedReview{}, err
+	}
+
+	reportRoot, reportRelDir, err := resolveAndValidateReportDir(in.ReportDir, resolvedRepo, s.allowlist, s.cfg.SaveReports)
 	if err != nil {
 		return preparedReview{}, err
 	}
@@ -307,11 +317,13 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 			AccessPolicy:   review.AccessPolicy(in.Access),
 			RootPolicy:     s.allowlist.RootPolicy(),
 		},
-		includeJSON: in.IncludeJSON,
+		includeJSON:  in.IncludeJSON,
+		reportRoot:   reportRoot,
+		reportRelDir: reportRelDir,
 	}, nil
 }
 
-func (s *Server) renderReviewContent(result review.Result, includeJSON bool, resolvedRepo string, resolvedTargets []string) (string, string, error) {
+func (s *Server) renderReviewContent(result review.Result, includeJSON bool, resolvedRepo string, resolvedTargets []string, reportRoot, reportRelDir string) (string, string, error) {
 	md := report.RenderMarkdown(result)
 	var jsonStr string
 	if includeJSON {
@@ -326,7 +338,7 @@ func (s *Server) renderReviewContent(result review.Result, includeJSON bool, res
 		jsonStr = string(jsonBytes)
 	}
 	if s.cfg.SaveReports {
-		savedPath, saveErr := saveReviewReport(resolvedRepo, resolvedTargets, md)
+		savedPath, saveErr := saveReviewReport(resolvedRepo, resolvedTargets, reportRoot, reportRelDir, md)
 		if saveErr != nil {
 			if s.stderr != nil {
 				fmt.Fprintf(s.stderr, "warning: failed to auto-save review report: %v\n", saveErr)
@@ -379,7 +391,7 @@ func (s *Server) handleReview(ctx context.Context, req *mcp.CallToolRequest, in 
 		return toolErrorResult(err)
 	}
 
-	md, jsonStr, err := s.renderReviewContent(out.Result, prep.includeJSON, prep.req.RepoRoot, prep.req.Targets)
+	md, jsonStr, err := s.renderReviewContent(out.Result, prep.includeJSON, prep.req.RepoRoot, prep.req.Targets, prep.reportRoot, prep.reportRelDir)
 	if err != nil {
 		return toolErrorResult(err)
 	}
@@ -757,6 +769,10 @@ func reviewInputSchema() map[string]any {
 			"include_json": map[string]any{
 				"type":        "boolean",
 				"description": "When true, return a second TextContent block containing the schema_version: 1 JSON report.",
+			},
+			"report_dir": map[string]any{
+				"type":        "string",
+				"description": "Optional directory override for auto-saved Markdown reports (requires --save-reports=true; must reside inside configured --root, or inside repo when --root is unset). Relative paths are resolved against repo (if repo is omitted, pass an absolute path inside --root). Saves directly inside report_dir with no nested skeptics-reviews/ folder.",
 			},
 		},
 	}

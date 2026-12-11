@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -988,7 +989,7 @@ func TestSaveReviewReport(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		p1, err := saveReviewReportAt("", []string{file}, "# Report 1\n", fixedTime)
+		p1, err := saveReviewReportAt("", []string{file}, "", "", "# Report 1\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt #1 failed: %v", err)
 		}
@@ -1005,7 +1006,7 @@ func TestSaveReviewReport(t *testing.T) {
 		}
 
 		// Same-second collision appends -2 via O_EXCL without overwriting #1.
-		p2, err := saveReviewReportAt("", []string{file}, "# Report 2\n", fixedTime)
+		p2, err := saveReviewReportAt("", []string{file}, "", "", "# Report 2\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt #2 failed: %v", err)
 		}
@@ -1024,7 +1025,7 @@ func TestSaveReviewReport(t *testing.T) {
 		if err := os.Mkdir(targetDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		p, err := saveReviewReportAt("", []string{targetDir}, "# Dir Report\n", fixedTime)
+		p, err := saveReviewReportAt("", []string{targetDir}, "", "", "# Dir Report\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt dir failed: %v", err)
 		}
@@ -1036,7 +1037,7 @@ func TestSaveReviewReport(t *testing.T) {
 
 	t.Run("diff_only_target", func(t *testing.T) {
 		repo := t.TempDir()
-		p, err := saveReviewReportAt(repo, nil, "# Diff Report\n", fixedTime)
+		p, err := saveReviewReportAt(repo, nil, "", "", "# Diff Report\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt diff failed: %v", err)
 		}
@@ -1149,7 +1150,7 @@ func TestSaveReviewReport(t *testing.T) {
 		if err := os.WriteFile(f2, []byte("# Spec\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		p, err := saveReviewReportAt("", []string{f1, f2}, "# Multi Report\n", fixedTime)
+		p, err := saveReviewReportAt("", []string{f1, f2}, "", "", "# Multi Report\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt multi files failed: %v", err)
 		}
@@ -1167,7 +1168,7 @@ func TestSaveReviewReport(t *testing.T) {
 		}
 		f2 := filepath.Join(parent, "extra1.md")
 		f3 := filepath.Join(parent, "extra2.md")
-		p, err := saveReviewReportAt("", []string{targetDir, f2, f3}, "# Multi Dir Report\n", fixedTime)
+		p, err := saveReviewReportAt("", []string{targetDir, f2, f3}, "", "", "# Multi Dir Report\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt multi dir failed: %v", err)
 		}
@@ -1190,7 +1191,7 @@ func TestSaveReviewReport(t *testing.T) {
 		if err := os.WriteFile(f2, []byte("# Spec\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		p, err := saveReviewReportAt("", []string{f1, f2}, "# Long Multi Report\n", fixedTime)
+		p, err := saveReviewReportAt("", []string{f1, f2}, "", "", "# Long Multi Report\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt long multi failed: %v", err)
 		}
@@ -1212,7 +1213,7 @@ func TestSaveReviewReport(t *testing.T) {
 		dir := t.TempDir()
 		f1 := filepath.Join(dir, "!!!.md")
 		f2 := filepath.Join(dir, "spec.md")
-		p, err := saveReviewReportAt("", []string{f1, f2}, "# Empty Stem Multi\n", fixedTime)
+		p, err := saveReviewReportAt("", []string{f1, f2}, "", "", "# Empty Stem Multi\n", fixedTime)
 		if err != nil {
 			t.Fatalf("saveReviewReportAt empty-sanitizing multi failed: %v", err)
 		}
@@ -1693,4 +1694,270 @@ func TestResolveWaitSeconds(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPreparedReviewToEstimateRequestParity(t *testing.T) {
+	maxRev := 4
+	maxRet := 2
+	maxConc := 3
+	prep := preparedReview{
+		req: service.ReviewRequest{
+			ConfigPath:     "/trusted/skeptics.yaml",
+			Mode:           "car",
+			RepoRoot:       "/workspace/repo",
+			Targets:        []string{"/workspace/repo/spec.md", "/workspace/repo/plan.md"},
+			DiffSpec:       "HEAD~1..HEAD",
+			Rules:          []string{"/workspace/repo/rules.md"},
+			FocusPaths:     []string{"internal/mcpserver"},
+			Task:           "verify invariants",
+			TaskFile:       "/workspace/repo/task.md",
+			MaxInlineBytes: 256 << 10,
+			KeepStage:      true,
+			Profile:        "fast",
+			Provider:       "mock",
+			Model:          "mock-v1",
+			Timeout:        4 * time.Minute,
+			MaxRetries:     &maxRet,
+			Charters:       []string{"adversarial-tester", "security-auditor"},
+			MaxReviewers:   &maxRev,
+			MaxConcurrency: &maxConc,
+			AccessPolicy:   review.AccessInline,
+			RootPolicy: evidence.RootPolicy{
+				Enforce: true,
+				Roots:   []string{"/workspace"},
+			},
+		},
+		includeJSON:  true,
+		reportRoot:   "/workspace",
+		reportRelDir: "docs/reviews",
+	}
+
+	est := prep.toEstimateRequest()
+
+	estVal := reflect.ValueOf(est)
+	estType := estVal.Type()
+	reqVal := reflect.ValueOf(prep.req)
+
+	for i := 0; i < estType.NumField(); i++ {
+		field := estType.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		got := estVal.Field(i)
+		if got.IsZero() {
+			t.Fatalf("EstimateRequest.%s is zero; populate prep.req and forward it in toEstimateRequest()", field.Name)
+		}
+		want := reqVal.FieldByName(field.Name)
+		if !want.IsValid() {
+			t.Fatalf("ReviewRequest missing matching field %s present on EstimateRequest", field.Name)
+		}
+		if !reflect.DeepEqual(got.Interface(), want.Interface()) {
+			t.Fatalf("EstimateRequest.%s = %#v, want %#v", field.Name, got.Interface(), want.Interface())
+		}
+	}
+}
+
+func TestStartReviewMessage_ExplicitBlockingGuidance(t *testing.T) {
+	msg := startReviewMessage()
+	if !strings.Contains(msg, "NOT be notified automatically") {
+		t.Fatalf("startReviewMessage missing no-notification warning: %q", msg)
+	}
+	if !strings.Contains(msg, waitSecondsGuidance()) {
+		t.Fatalf("startReviewMessage must include waitSecondsGuidance() %q, got: %q", waitSecondsGuidance(), msg)
+	}
+
+	env := startInMemoryTestServer(t, Config{}, &fakeBackend{})
+	started := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar"})
+	if started.Message != msg {
+		t.Fatalf("skeptics_start_review message = %q, want %q", started.Message, msg)
+	}
+}
+
+func TestStartReviewFailFastInlineBudget(t *testing.T) {
+	rootDir := t.TempDir()
+	// Two ~300 KiB files: each stays below MaxFileBytes (512 KiB) so staging
+	// succeeds, while their combined inline payload (~600 KiB) exceeds the
+	// 512 KiB default MaxInlineBytes budget.
+	partContent := strings.Repeat("# Section\nThis is a large plan line.\n", 8500)
+	if len(partContent) <= 280<<10 || len(partContent) >= 512<<10 {
+		t.Fatalf("partContent size unexpected: %d bytes", len(partContent))
+	}
+	target1 := filepath.Join(rootDir, "huge-plan-part1.md")
+	target2 := filepath.Join(rootDir, "huge-plan-part2.md")
+	if err := os.WriteFile(target1, []byte(partContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target2, []byte(partContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oversizedTargets := []string{target1, target2}
+
+	t.Run("explicit_bar_oversized_fails_fast_no_job_id", func(t *testing.T) {
+		env := startInMemoryTestServer(t, Config{Roots: []string{rootDir}}, isolatedService())
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_start_review",
+			Arguments: map[string]any{
+				"targets":  oversizedTargets,
+				"mode":     "bar",
+				"provider": "mock",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true, got: %s", firstText(t, res))
+		}
+		txt := firstText(t, res)
+		if !strings.HasPrefix(txt, "[validation]") {
+			t.Fatalf("expected [validation] prefix, got: %s", txt)
+		}
+		if !strings.Contains(txt, "measured total:") || !strings.Contains(txt, "framing") || !strings.Contains(txt, "targets") {
+			t.Fatalf("expected exact byte breakdown in error, got: %s", txt)
+		}
+		if strings.Contains(txt, "job_id") || strings.Contains(txt, "rev_") {
+			t.Fatalf("fail-fast error must not contain job_id, got: %s", txt)
+		}
+		env.srv.jobs.mu.Lock()
+		nJobs := len(env.srv.jobs.jobs)
+		env.srv.jobs.mu.Unlock()
+		if nJobs != 0 {
+			t.Fatalf("expected 0 jobs created on fail-fast, got %d", nJobs)
+		}
+	})
+
+	t.Run("auto_without_repo_oversized_fails_fast_no_job_id", func(t *testing.T) {
+		env := startInMemoryTestServer(t, Config{Roots: []string{rootDir}}, isolatedService())
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_start_review",
+			Arguments: map[string]any{
+				"targets":  oversizedTargets,
+				"provider": "mock",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true, got: %s", firstText(t, res))
+		}
+		txt := firstText(t, res)
+		if !strings.HasPrefix(txt, "[validation]") || !strings.Contains(txt, "measured total:") {
+			t.Fatalf("expected [validation] + breakdown, got: %s", txt)
+		}
+		if strings.Contains(txt, "job_id") || strings.Contains(txt, "rev_") {
+			t.Fatalf("fail-fast error must not contain job_id, got: %s", txt)
+		}
+		env.srv.jobs.mu.Lock()
+		nJobs := len(env.srv.jobs.jobs)
+		env.srv.jobs.mu.Unlock()
+		if nJobs != 0 {
+			t.Fatalf("expected 0 jobs created on fail-fast, got %d", nJobs)
+		}
+	})
+
+	t.Run("mcp_estimate_oversized_fails_fast", func(t *testing.T) {
+		env := startInMemoryTestServer(t, Config{Roots: []string{rootDir}}, isolatedService())
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"targets":  oversizedTargets,
+				"mode":     "bar",
+				"provider": "mock",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true, got: %s", firstText(t, res))
+		}
+		txt := firstText(t, res)
+		if !strings.HasPrefix(txt, "[validation]") || !strings.Contains(txt, "measured total:") {
+			t.Fatalf("expected [validation] + breakdown, got: %s", txt)
+		}
+	})
+
+	t.Run("full_reviewSem_runs_preflight_before_busy", func(t *testing.T) {
+		env := startInMemoryTestServer(t, Config{
+			Roots:                []string{rootDir},
+			MaxConcurrentReviews: 1,
+		}, isolatedService())
+		// Occupy the only reviewSem slot.
+		env.srv.reviewSem <- struct{}{}
+		defer func() { <-env.srv.reviewSem }()
+
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_start_review",
+			Arguments: map[string]any{
+				"targets":  oversizedTargets,
+				"mode":     "bar",
+				"provider": "mock",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true, got: %s", firstText(t, res))
+		}
+		txt := firstText(t, res)
+		if !strings.HasPrefix(txt, "[validation]") || !strings.Contains(txt, "measured total:") {
+			t.Fatalf("expected [validation] + breakdown before reviewSem [busy], got: %s", txt)
+		}
+		if strings.Contains(txt, "[busy]") {
+			t.Fatalf("must fail with [validation], not [busy]: %s", txt)
+		}
+		env.srv.jobs.mu.Lock()
+		nJobs := len(env.srv.jobs.jobs)
+		env.srv.jobs.mu.Unlock()
+		if nJobs != 0 {
+			t.Fatalf("expected 0 jobs created, got %d", nJobs)
+		}
+	})
+
+	t.Run("auto_with_repo_car_large_target_not_falsely_rejected", func(t *testing.T) {
+		repoDir := filepath.Join(rootDir, "car-repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repoTarget1 := filepath.Join(repoDir, "large-plan-1.md")
+		repoTarget2 := filepath.Join(repoDir, "large-plan-2.md")
+		if err := os.WriteFile(repoTarget1, []byte(partContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(repoTarget2, []byte(partContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Use a real Service with a fake read-only provider (SupportsReadOnlyTools=true) so CAR resolves to read-only.
+		svc := isolatedService()
+		svc.ProviderFactory = func(_ provider.ProviderConfig) (provider.Provider, error) {
+			return &fakeReadOnlyProvider{}, nil
+		}
+		env := startInMemoryTestServer(t, Config{Roots: []string{rootDir}}, svc)
+		started := mustStartAsyncReview(t, env.clientSession, map[string]any{
+			"repo":     repoDir,
+			"targets":  []string{repoTarget1, repoTarget2},
+			"provider": "mock",
+		})
+		if started.Status != "running" {
+			t.Fatalf("expected running status for CAR read-only large target, got %+v", started)
+		}
+		// Cancel so background job cleans up immediately.
+		_, _ = env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_cancel_review",
+			Arguments: map[string]any{"job_id": started.JobID},
+		})
+	})
+}
+
+type fakeReadOnlyProvider struct{}
+
+func (f *fakeReadOnlyProvider) Name() string { return "fake-ro" }
+func (f *fakeReadOnlyProvider) Capabilities() provider.Capabilities {
+	return provider.Capabilities{SupportsReadOnlyTools: true}
+}
+func (f *fakeReadOnlyProvider) Invoke(ctx context.Context, _ provider.InvokeRequest) (provider.InvokeResponse, error) {
+	<-ctx.Done()
+	return provider.InvokeResponse{}, ctx.Err()
 }
