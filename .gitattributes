@@ -1,0 +1,2 @@
+# Preserve exact LF bytes for golden test fixtures across Windows/Unix checkouts.
+*.golden text eol=lf
