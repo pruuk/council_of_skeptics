@@ -67,6 +67,39 @@ var docBasenames = map[string]struct{}{
 	"contributing": {},
 }
 
+// ValidKindOverrides returns a fresh copy of the supported explicit kind
+// override values ("auto", "code", "spec", "copy").
+func ValidKindOverrides() []string {
+	return []string{"auto", "code", "spec", "copy"}
+}
+
+// ParseKindOverride strictly validates raw against the supported kind override
+// values ("", or an exact member of ValidKindOverrides(): "auto", "code",
+// "spec", "copy"), returning raw or secerr.ErrValidation on unknown or
+// whitespace-padded values.
+func ParseKindOverride(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	for _, v := range ValidKindOverrides() {
+		if raw == v {
+			return raw, nil
+		}
+	}
+	return "", fmt.Errorf("%w: invalid kind %q (must be one of %q, %q, %q, or %q)",
+		secerr.ErrValidation, raw, "auto", "code", "spec", "copy")
+}
+
+// recommendMode returns the recommended staging mode for an explicit non-auto
+// target kind: ModeCAR when an explicit repoRoot or diffSpec is provided, and
+// ModeBAR otherwise.
+func recommendMode(repoRoot, diffSpec string) evidence.Mode {
+	if repoRoot != "" || strings.TrimSpace(diffSpec) != "" {
+		return evidence.ModeCAR
+	}
+	return evidence.ModeBAR
+}
+
 // ClassifyInputs performs Phase A pre-stage classification using only trusted
 // CLI target paths and diffSpec (never touching untrusted repo config).
 func ClassifyInputs(targets []string, diffSpec string) (InputClassification, error) {
@@ -78,6 +111,19 @@ func ClassifyInputs(targets []string, diffSpec string) (InputClassification, err
 // targets are spec/doc files with no diff, providing an explicit non-empty
 // repoRoot recommends ModeCAR (Plan CAR) while omitting repoRoot keeps ModeBAR.
 func ClassifyInputsWithRepo(targets []string, diffSpec, repoRoot string) (InputClassification, error) {
+	return ClassifyInputsWithKind(targets, diffSpec, repoRoot, "")
+}
+
+// ClassifyInputsWithKind performs Phase A pre-stage classification with an
+// optional explicit kindOverride ("", "auto", "code", "spec", or "copy").
+// When kindOverride is "" or "auto", exact legacy ClassifyInputsWithRepo
+// behavior is preserved. Explicit "spec" and "copy" reject non-empty diffSpec
+// with secerr.ErrValidation.
+func ClassifyInputsWithKind(targets []string, diffSpec, repoRoot, kindOverride string) (InputClassification, error) {
+	kind, err := ParseKindOverride(kindOverride)
+	if err != nil {
+		return InputClassification{}, err
+	}
 	if repoRoot != "" && strings.TrimSpace(repoRoot) == "" {
 		return InputClassification{}, fmt.Errorf("%w: repo must not be whitespace-only", secerr.ErrValidation)
 	}
@@ -90,32 +136,56 @@ func ClassifyInputsWithRepo(targets []string, diffSpec, repoRoot string) (InputC
 	if len(targets) == 0 && trimmedDiff == "" {
 		return InputClassification{}, fmt.Errorf("%w: at least one target or diff must be provided", secerr.ErrValidation)
 	}
-	if trimmedDiff != "" {
-		return InputClassification{
-			TargetKind:      charter.TargetCode,
-			RecommendedMode: evidence.ModeCAR,
-		}, nil
-	}
 
-	for _, raw := range targets {
-		if isCodeTarget(raw) {
+	if kind == "" || kind == "auto" {
+		if trimmedDiff != "" {
 			return InputClassification{
 				TargetKind:      charter.TargetCode,
 				RecommendedMode: evidence.ModeCAR,
 			}, nil
 		}
-	}
 
-	if repoRoot != "" {
+		for _, raw := range targets {
+			if isCodeTarget(raw) {
+				return InputClassification{
+					TargetKind:      charter.TargetCode,
+					RecommendedMode: evidence.ModeCAR,
+				}, nil
+			}
+		}
+
+		if repoRoot != "" {
+			return InputClassification{
+				TargetKind:      charter.TargetSpec,
+				RecommendedMode: evidence.ModeCAR,
+			}, nil
+		}
+
 		return InputClassification{
 			TargetKind:      charter.TargetSpec,
-			RecommendedMode: evidence.ModeCAR,
+			RecommendedMode: evidence.ModeBAR,
 		}, nil
 	}
 
+	var targetKind charter.TargetKind
+	switch kind {
+	case "code":
+		targetKind = charter.TargetCode
+	case "spec":
+		if trimmedDiff != "" {
+			return InputClassification{}, fmt.Errorf("%w: kind %q cannot be combined with a diff", secerr.ErrValidation, kind)
+		}
+		targetKind = charter.TargetSpec
+	case "copy":
+		if trimmedDiff != "" {
+			return InputClassification{}, fmt.Errorf("%w: kind %q cannot be combined with a diff", secerr.ErrValidation, kind)
+		}
+		targetKind = charter.TargetCopy
+	}
+
 	return InputClassification{
-		TargetKind:      charter.TargetSpec,
-		RecommendedMode: evidence.ModeBAR,
+		TargetKind:      targetKind,
+		RecommendedMode: recommendMode(repoRoot, trimmedDiff),
 	}, nil
 }
 

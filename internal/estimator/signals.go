@@ -325,7 +325,79 @@ func matchSignal(signal string, lowerPaths, origPaths []string, pathSegments map
 	return SignalMatch{}, false
 }
 
-// specSafeTargetPath sanitizes an OriginalTargets entry for TargetSpec so:
+func isAbsLikePath(raw, norm string) bool {
+	return filepath.IsAbs(raw) || strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':')
+}
+
+// stripRepoRootPrefix strips repoRoot from an absolute raw path when raw
+// resides inside repoRoot, returning the clean repo-relative slash path.
+func stripRepoRootPrefix(raw, repoRoot string) (string, bool) {
+	normRaw := normalizePath(raw)
+	if normRaw == "" || !isAbsLikePath(raw, normRaw) {
+		return "", false
+	}
+	normRepo := normalizePath(repoRoot)
+	if normRepo == "" {
+		return "", false
+	}
+
+	// 1. Lexical prefix check when both paths are already absolute (handles
+	//    synthetic cross-OS paths in tests without requiring disk existence).
+	if isAbsLikePath(repoRoot, normRepo) {
+		prefix := strings.TrimRight(normRepo, "/")
+		if prefix != "" {
+			prefixWithSlash := prefix + "/"
+			isWinDrive := len(prefix) >= 2 && prefix[1] == ':'
+			if isWinDrive {
+				if len(normRaw) > len(prefixWithSlash) && strings.EqualFold(normRaw[:len(prefixWithSlash)], prefixWithSlash) {
+					return normRaw[len(prefixWithSlash):], true
+				}
+			} else if strings.HasPrefix(normRaw, prefixWithSlash) && len(normRaw) > len(prefixWithSlash) {
+				return normRaw[len(prefixWithSlash):], true
+			}
+		}
+	}
+
+	// 2. OS-resolved fallback (handles relative repoRoot like "." or symlinks).
+	absRepo, errRepo := filepath.Abs(repoRoot)
+	absRaw, errRaw := filepath.Abs(raw)
+	if errRepo != nil || errRaw != nil {
+		return "", false
+	}
+	if evalRepo, err := filepath.EvalSymlinks(absRepo); err == nil {
+		absRepo = evalRepo
+	}
+	if evalRaw, err := filepath.EvalSymlinks(absRaw); err == nil {
+		absRaw = evalRaw
+	}
+	rel, err := filepath.Rel(absRepo, absRaw)
+	if err != nil {
+		return "", false
+	}
+	normRel := normalizePath(rel)
+	if normRel == "" || normRel == ".." || strings.HasPrefix(normRel, "../") || isAbsLikePath(rel, normRel) {
+		return "", false
+	}
+	return normRel, true
+}
+
+// nonCodeSafeTargetPath sanitizes an OriginalTargets entry for non-code kinds
+// (TargetSpec, TargetCopy). When repoRoot is provided and raw resides inside
+// repoRoot, the repo-root prefix is stripped so legitimate in-repo relative
+// segments (e.g. "quests/goblin.md", "world/harbor.md") remain matchable
+// without leaking host ancestor directories. Otherwise it falls back to
+// specSafeTargetPath, reducing absolute host paths outside any repo to their
+// basename.
+func nonCodeSafeTargetPath(raw, repoRoot string) string {
+	if repoRoot != "" {
+		if rel, ok := stripRepoRootPrefix(raw, repoRoot); ok {
+			return specSafeTargetPath(rel)
+		}
+	}
+	return specSafeTargetPath(raw)
+}
+
+// specSafeTargetPath sanitizes an OriginalTargets entry for non-code kinds so:
 //   - absolute host paths (POSIX /... or Windows C:/... or UNC //...) reduce to
 //     their basename only (preventing host ancestor directories from leaking into
 //     signal_contexts or falsely activating specialists), and
@@ -336,8 +408,7 @@ func specSafeTargetPath(raw string) string {
 	if norm == "" {
 		return ""
 	}
-	isAbs := filepath.IsAbs(raw) || strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':')
-	if isAbs {
+	if isAbsLikePath(raw, norm) {
 		return path.Base(norm)
 	}
 	if strings.HasPrefix(strings.ToLower(norm), "docs/") {

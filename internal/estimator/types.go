@@ -58,6 +58,7 @@ type Selection struct {
 type Request struct {
 	Workspace        *evidence.StagedWorkspace
 	OriginalTargets  []string
+	RepoRoot         string
 	Mode             evidence.Mode
 	RecommendedMode  evidence.Mode
 	TargetKind       charter.TargetKind

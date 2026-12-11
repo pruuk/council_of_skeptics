@@ -14,6 +14,7 @@ import (
 type ReviewRequest struct {
 	ConfigPath     string
 	Mode           string
+	Kind           string
 	RepoRoot       string
 	Targets        []string
 	DiffSpec       string
@@ -61,6 +62,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 
 	panel, err := prepareReviewPanel(ctx, s, reviewPanelOptions{
 		configPath: req.ConfigPath,
+		kind:       req.Kind,
 		sp: stageParams{
 			mode:           req.Mode,
 			targets:        req.Targets,
@@ -106,6 +108,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 	maxRepairRetries := panel.loaded.cfg.MaxRepairRetries
 	res, err := review.Run(ctx, review.Request{
 		Mode:             panel.loaded.effectiveMode,
+		TargetKind:       panel.loaded.targetKind,
 		AccessPolicy:     panel.accessPolicy,
 		TargetSummary:    buildTargetSummary(req.Targets, req.DiffSpec),
 		Workspace:        panel.ws,

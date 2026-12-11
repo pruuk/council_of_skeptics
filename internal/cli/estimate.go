@@ -64,6 +64,7 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 	payload, err := r.service().Estimate(ctx, service.EstimateRequest{
 		ConfigPath:     configPath,
 		Mode:           sf.mode,
+		Kind:           plf.kind,
 		RepoRoot:       sf.repoRoot,
 		Targets:        []string(sf.targets),
 		DiffSpec:       sf.diffSpec,

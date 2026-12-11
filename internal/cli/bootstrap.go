@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pruuk/council_of_skeptics/internal/config"
+	"github.com/pruuk/council_of_skeptics/internal/estimator"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
@@ -33,6 +34,7 @@ func (c *charterListFlag) Set(val string) error {
 
 // panelFlags holds shared Estimator/panel override flags for review and estimate.
 type panelFlags struct {
+	kind            string
 	charters        charterListFlag
 	maxReviewers    int
 	maxReviewersSet bool
@@ -40,19 +42,22 @@ type panelFlags struct {
 }
 
 func (plf *panelFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&plf.kind, "kind", "", "Target kind override: auto, code, spec, or copy")
 	fs.Var(&plf.charters, "charters", "Comma-separated or repeatable charter IDs to run")
 	fs.IntVar(&plf.maxReviewers, "max-reviewers", 0, "Maximum number of reviewers to select (default from config: 6)")
 	fs.StringVar(&plf.accessRaw, "access", string(review.AccessAuto), "Workspace access policy: auto, inline, or read-only")
 }
 
 func (plf *panelFlags) validate(fs *flag.FlagSet) (review.AccessPolicy, error) {
-	var maxReviewersSet, accessSet bool
+	var maxReviewersSet, accessSet, kindSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "max-reviewers":
 			maxReviewersSet = true
 		case "access":
 			accessSet = true
+		case "kind":
+			kindSet = true
 		}
 	})
 	plf.maxReviewersSet = maxReviewersSet
@@ -61,6 +66,14 @@ func (plf *panelFlags) validate(fs *flag.FlagSet) (review.AccessPolicy, error) {
 	}
 	if accessSet && strings.TrimSpace(plf.accessRaw) == "" {
 		return "", fmt.Errorf("%w: --access must not be empty or whitespace", secerr.ErrValidation)
+	}
+	if kindSet && strings.TrimSpace(plf.kind) == "" {
+		return "", fmt.Errorf("%w: --kind must not be empty or whitespace", secerr.ErrValidation)
+	}
+	if plf.kind != "" {
+		if _, err := estimator.ParseKindOverride(plf.kind); err != nil {
+			return "", err
+		}
 	}
 	accessPolicy, err := review.ParseAccessPolicy(plf.accessRaw)
 	if err != nil {

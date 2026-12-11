@@ -39,9 +39,9 @@ func Estimate(req Request) (Result, error) {
 		return Result{}, err
 	}
 	switch req.TargetKind {
-	case charter.TargetSpec, charter.TargetCode:
+	case charter.TargetSpec, charter.TargetCode, charter.TargetCopy:
 	default:
-		return Result{}, fmt.Errorf("%w: invalid target kind %q (must be %q or %q)", secerr.ErrValidation, req.TargetKind, charter.TargetSpec, charter.TargetCode)
+		return Result{}, fmt.Errorf("%w: invalid target kind %q (must be %q, %q, or %q)", secerr.ErrValidation, req.TargetKind, charter.TargetSpec, charter.TargetCode, charter.TargetCopy)
 	}
 	if req.MaxReviewers <= 0 {
 		return Result{}, fmt.Errorf("%w: max_reviewers must be positive (got %d)", secerr.ErrValidation, req.MaxReviewers)
@@ -73,13 +73,15 @@ func Estimate(req Request) (Result, error) {
 	}
 
 	// On TargetCode, include caller-provided OriginalTargets as-is.
-	// On TargetSpec, sanitize OriginalTargets so absolute MCP host paths never
-	// leak ancestor directories (e.g. /home/alice/security/plan.md -> plan.md)
-	// and leading docs/ prefixes (e.g. docs/plans/my-plan.md -> plans/my-plan.md)
-	// do not false-positive specialists like product-ux-design.
+	// On non-code kinds (TargetSpec, TargetCopy), sanitize OriginalTargets so
+	// absolute host paths outside RepoRoot never leak ancestor directories
+	// (e.g. /home/alice/world/ch1.md -> ch1.md) into signal matching or
+	// signal_contexts, while stripping RepoRoot when inside a repo so legitimate
+	// in-repo relative segments (e.g. quests/goblin.md) still match and leading
+	// docs/ prefixes do not false-positive specialists like product-ux-design.
 	for _, orig := range req.OriginalTargets {
-		if req.TargetKind == charter.TargetSpec {
-			addExtractedPath(specSafeTargetPath(orig))
+		if req.TargetKind != charter.TargetCode {
+			addExtractedPath(nonCodeSafeTargetPath(orig, req.RepoRoot))
 		} else {
 			addExtractedPath(orig)
 		}

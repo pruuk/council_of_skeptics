@@ -55,6 +55,7 @@ func (p preparedReview) toEstimateRequest() service.EstimateRequest {
 	return service.EstimateRequest{
 		ConfigPath:     p.req.ConfigPath,
 		Mode:           p.req.Mode,
+		Kind:           p.req.Kind,
 		RepoRoot:       p.req.RepoRoot,
 		Targets:        p.req.Targets,
 		DiffSpec:       p.req.DiffSpec,

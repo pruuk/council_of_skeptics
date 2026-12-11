@@ -35,6 +35,13 @@ func TestLoadBuiltins(t *testing.T) {
 		"rules-interactions-emergent",
 		"performance-resilience",
 		"product-ux-design",
+		"copy-ai-tells",
+		"copy-continuity-canon",
+		"copy-narrative-coherence",
+		"copy-prose-craft",
+		"copy-commercial-viability",
+		"copy-interactive-game",
+		"copy-hostile-reader",
 	}
 
 	if len(got) != len(wantOrder) {
@@ -47,13 +54,29 @@ func TestLoadBuiltins(t *testing.T) {
 		"architecture-anti-sprawl": true,
 		"hostile-generalist":       true,
 		"test-integrity":           true,
+		"copy-ai-tells":            true,
+		"copy-continuity-canon":    true,
+		"copy-narrative-coherence": true,
+		"copy-prose-craft":         true,
+	}
+
+	wantCopy := map[string]bool{
+		"copy-ai-tells":             true,
+		"copy-continuity-canon":     true,
+		"copy-narrative-coherence":  true,
+		"copy-prose-craft":          true,
+		"copy-commercial-viability": true,
+		"copy-interactive-game":     true,
+		"copy-hostile-reader":       true,
 	}
 
 	seen := make(map[string]struct{}, len(got))
 	gotOrder := make([]string, 0, len(got))
 	byID := make(map[string]charter.Charter, len(got))
-	coreCount := 0
-	specialistCount := 0
+	codeCoreCount := 0
+	codeSpecialistCount := 0
+	copyCoreCount := 0
+	copySpecialistCount := 0
 	for _, c := range got {
 		if _, dup := seen[c.ID]; dup {
 			t.Fatalf("LoadBuiltins() returned duplicate charter ID %q", c.ID)
@@ -69,12 +92,20 @@ func TestLoadBuiltins(t *testing.T) {
 			t.Errorf("builtin charter %q Source = %q, want %q", c.ID, c.Source, charter.SourceBuiltin)
 		}
 		if wantCore[c.ID] {
-			coreCount++
+			if wantCopy[c.ID] {
+				copyCoreCount++
+			} else {
+				codeCoreCount++
+			}
 			if c.Group != charter.GroupCore {
 				t.Errorf("builtin charter %q has group %q, want %q", c.ID, c.Group, charter.GroupCore)
 			}
 		} else {
-			specialistCount++
+			if wantCopy[c.ID] {
+				copySpecialistCount++
+			} else {
+				codeSpecialistCount++
+			}
 			if c.Group != charter.GroupSpecialist {
 				t.Errorf("builtin charter %q has group %q, want %q", c.ID, c.Group, charter.GroupSpecialist)
 			}
@@ -84,8 +115,9 @@ func TestLoadBuiltins(t *testing.T) {
 		}
 	}
 
-	if coreCount != 5 || specialistCount != 7 {
-		t.Fatalf("LoadBuiltins() counts: core=%d specialist=%d, want core=5 specialist=7", coreCount, specialistCount)
+	if codeCoreCount != 5 || codeSpecialistCount != 7 || copyCoreCount != 4 || copySpecialistCount != 3 {
+		t.Fatalf("LoadBuiltins() counts: codeCore=%d codeSpecialist=%d copyCore=%d copySpecialist=%d, want 5/7/4/3",
+			codeCoreCount, codeSpecialistCount, copyCoreCount, copySpecialistCount)
 	}
 
 	if !reflect.DeepEqual(gotOrder, wantOrder) {
@@ -104,8 +136,12 @@ func TestLoadBuiltins(t *testing.T) {
 	}
 
 	for _, id := range wantOrder {
-		if byID[id].Targets != charter.TargetBoth {
-			t.Errorf("builtin charter %q Targets = %q, want %q", id, byID[id].Targets, charter.TargetBoth)
+		wantTarget := charter.TargetBoth
+		if wantCopy[id] {
+			wantTarget = charter.TargetCopy
+		}
+		if byID[id].Targets != wantTarget {
+			t.Errorf("builtin charter %q Targets = %q, want %q", id, byID[id].Targets, wantTarget)
 		}
 	}
 
@@ -139,23 +175,40 @@ func TestCompatibleWithTruthTable(t *testing.T) {
 		{"bar", charter.TargetSpec, charter.TargetBoth, true},
 		{"bar", charter.TargetSpec, charter.TargetSpec, true},
 		{"bar", charter.TargetSpec, charter.TargetCode, false},
+		{"bar", charter.TargetSpec, charter.TargetCopy, false},
 		// (bar, code) -> TargetBoth
 		{"bar", charter.TargetCode, charter.TargetBoth, true},
 		{"bar", charter.TargetCode, charter.TargetSpec, false},
 		{"bar", charter.TargetCode, charter.TargetCode, false},
+		{"bar", charter.TargetCode, charter.TargetCopy, false},
+		// (bar, copy) -> TargetCopy only
+		{"bar", charter.TargetCopy, charter.TargetCopy, true},
+		{"bar", charter.TargetCopy, charter.TargetBoth, false},
+		{"bar", charter.TargetCopy, charter.TargetSpec, false},
+		{"bar", charter.TargetCopy, charter.TargetCode, false},
 		// (car, spec) -> TargetBoth || TargetSpec
 		{"car", charter.TargetSpec, charter.TargetBoth, true},
 		{"car", charter.TargetSpec, charter.TargetSpec, true},
 		{"car", charter.TargetSpec, charter.TargetCode, false},
+		{"car", charter.TargetSpec, charter.TargetCopy, false},
 		// (car, code) -> TargetBoth || TargetCode
 		{"car", charter.TargetCode, charter.TargetBoth, true},
 		{"car", charter.TargetCode, charter.TargetSpec, false},
 		{"car", charter.TargetCode, charter.TargetCode, true},
+		{"car", charter.TargetCode, charter.TargetCopy, false},
+		// (car, copy) -> TargetCopy only
+		{"car", charter.TargetCopy, charter.TargetCopy, true},
+		{"car", charter.TargetCopy, charter.TargetBoth, false},
+		{"car", charter.TargetCopy, charter.TargetSpec, false},
+		{"car", charter.TargetCopy, charter.TargetCode, false},
 		// Invalid combinations fail closed
 		{"", charter.TargetSpec, charter.TargetBoth, false},
+		{"", charter.TargetCopy, charter.TargetCopy, false},
 		{"auto", charter.TargetSpec, charter.TargetBoth, false},
+		{"auto", charter.TargetCopy, charter.TargetCopy, false},
 		{"bar", charter.TargetBoth, charter.TargetBoth, false},
 		{"car", charter.TargetBoth, charter.TargetBoth, false},
+		{"bar", charter.TargetKind(""), charter.TargetBoth, false},
 		{"bar", charter.TargetKind("invalid"), charter.TargetBoth, false},
 		{"car", charter.TargetCode, charter.TargetKind("invalid"), false},
 	}
@@ -903,6 +956,223 @@ checklist:
 		_, err := charter.LoadRepoCharters(repoDir, builtins)
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf(">20 yaml files err = %v, want ErrTrustBoundary", err)
+		}
+	})
+
+	t.Run("repo-local targets copy specialist loads cleanly", func(t *testing.T) {
+		repoDir := t.TempDir()
+		copyYAML := strings.Replace(validCharterYAML("house-style-copy"), "targets: both", "targets: copy", 1)
+		writeTestFile(t, filepath.Join(repoDir, ".skeptics", "charters", "house-style.yaml"), copyYAML)
+		got, err := charter.LoadRepoCharters(repoDir, builtins)
+		if err != nil {
+			t.Fatalf("LoadRepoCharters(targets: copy) unexpected error: %v", err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("LoadRepoCharters(targets: copy) len = %d, want 1", len(got))
+		}
+		if got[0].ID != "house-style-copy" || got[0].Targets != charter.TargetCopy || got[0].Source != charter.SourceRepo {
+			t.Fatalf("loaded repo copy charter = %+v, want id=house-style-copy targets=copy source=repo", got[0])
+		}
+	})
+}
+
+func TestCopyDomainMismatch(t *testing.T) {
+	cases := []struct {
+		charterTargets charter.TargetKind
+		targetKind     charter.TargetKind
+		want           bool
+	}{
+		{charter.TargetCopy, charter.TargetCopy, false},
+		{charter.TargetCopy, charter.TargetCode, true},
+		{charter.TargetCopy, charter.TargetSpec, true},
+		{charter.TargetCopy, charter.TargetBoth, true},
+		{charter.TargetCopy, charter.TargetKind(""), true},
+		{charter.TargetBoth, charter.TargetCopy, true},
+		{charter.TargetCode, charter.TargetCopy, true},
+		{charter.TargetSpec, charter.TargetCopy, true},
+		{charter.TargetKind(""), charter.TargetCopy, true},
+		{charter.TargetBoth, charter.TargetCode, false},
+		{charter.TargetBoth, charter.TargetSpec, false},
+		{charter.TargetBoth, charter.TargetKind(""), false},
+	}
+	for _, tc := range cases {
+		if got := charter.CopyDomainMismatch(tc.charterTargets, tc.targetKind); got != tc.want {
+			t.Errorf("CopyDomainMismatch(%q, %q) = %v, want %v", tc.charterTargets, tc.targetKind, got, tc.want)
+		}
+	}
+}
+
+func TestBuiltinCopyChartersInvariantsAndIsolation(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins() error: %v", err)
+	}
+
+	byID := make(map[string]charter.Charter, len(builtins))
+	for _, c := range builtins {
+		byID[c.ID] = c
+	}
+
+	t.Run("compatible matrix isolates all 12 targets:both from TargetCopy and all 7 targets:copy from TargetCode/TargetSpec", func(t *testing.T) {
+		bothCount := 0
+		copyCount := 0
+		for _, c := range builtins {
+			switch c.Targets {
+			case charter.TargetBoth:
+				bothCount++
+				for _, mode := range []string{"bar", "car"} {
+					if c.CompatibleWith(mode, charter.TargetCopy) {
+						t.Errorf("code/spec charter %q must NOT be compatible with (%s, copy)", c.ID, mode)
+					}
+				}
+			case charter.TargetCopy:
+				copyCount++
+				for _, mode := range []string{"bar", "car"} {
+					if !c.CompatibleWith(mode, charter.TargetCopy) {
+						t.Errorf("copy charter %q must be compatible with (%s, copy)", c.ID, mode)
+					}
+					if c.CompatibleWith(mode, charter.TargetCode) {
+						t.Errorf("copy charter %q must NOT be compatible with (%s, code)", c.ID, mode)
+					}
+					if c.CompatibleWith(mode, charter.TargetSpec) {
+						t.Errorf("copy charter %q must NOT be compatible with (%s, spec)", c.ID, mode)
+					}
+				}
+			default:
+				t.Errorf("unexpected builtin charter %q Targets = %q", c.ID, c.Targets)
+			}
+		}
+		if bothCount != 12 || copyCount != 7 {
+			t.Fatalf("builtin target counts: both=%d copy=%d, want 12/7", bothCount, copyCount)
+		}
+	})
+
+	t.Run("SelectForTarget isolates TargetCopy and rejects reverse and mixed lists", func(t *testing.T) {
+		for _, mode := range []string{"bar", "car"} {
+			got, err := charter.SelectForTarget(builtins, mode, charter.TargetCopy, nil)
+			if err != nil {
+				t.Fatalf("SelectForTarget(%s, copy, nil) error: %v", mode, err)
+			}
+			if len(got) != 7 {
+				t.Fatalf("SelectForTarget(%s, copy, nil) len = %d, want 7", mode, len(got))
+			}
+			for _, c := range got {
+				if c.Targets != charter.TargetCopy {
+					t.Errorf("SelectForTarget(%s, copy, nil) leaked non-copy charter %q (targets=%q)", mode, c.ID, c.Targets)
+				}
+			}
+
+			// Reverse: copy charter requested against code or spec fails closed.
+			for _, badTarget := range []charter.TargetKind{charter.TargetCode, charter.TargetSpec} {
+				if _, err := charter.SelectForTarget(builtins, mode, badTarget, []string{"copy-ai-tells"}); !errors.Is(err, secerr.ErrValidation) {
+					t.Errorf("SelectForTarget(%s, %s, [copy-ai-tells]) = %v, want ErrValidation", mode, badTarget, err)
+				}
+			}
+
+			// Forward: code/spec charter requested against copy fails closed.
+			if _, err := charter.SelectForTarget(builtins, mode, charter.TargetCopy, []string{"security-abuse"}); !errors.Is(err, secerr.ErrValidation) {
+				t.Errorf("SelectForTarget(%s, copy, [security-abuse]) = %v, want ErrValidation", mode, err)
+			}
+
+			// Mixed lists fail closed under copy, spec, and code.
+			for _, tk := range []charter.TargetKind{charter.TargetCopy, charter.TargetSpec, charter.TargetCode} {
+				if _, err := charter.SelectForTarget(builtins, mode, tk, []string{"copy-ai-tells", "security-abuse"}); !errors.Is(err, secerr.ErrValidation) {
+					t.Errorf("SelectForTarget(%s, %s, mixed) = %v, want ErrValidation", mode, tk, err)
+				}
+			}
+		}
+	})
+
+	t.Run("copy-ai-tells content invariants", func(t *testing.T) {
+		c, ok := byID["copy-ai-tells"]
+		if !ok {
+			t.Fatalf("missing copy-ai-tells builtin")
+		}
+		combined := strings.ToLower(c.Mission + "\n" + c.KeyQuestion + "\n" +
+			strings.Join(c.Checklist, "\n") + "\n" + strings.Join(c.Exclusions, "\n") + "\n" + c.Stage3Guidance)
+
+		requiredSubstrings := []string{
+			"tier 3",
+			"tier 1",
+			"style guide",
+			"aggregated",
+			"---",
+			"front-matter",
+			"table separator",
+			"code span",
+			"command flag",
+			"not x, but y",
+			"rule-of-three",
+			"buzzword",
+			"cliché",
+			"filler",
+			"hype",
+			"performative",
+			"faux-analysis",
+			"metronomic",
+			"bullet-brain",
+			"hedged",
+		}
+		for _, sub := range requiredSubstrings {
+			if !strings.Contains(combined, sub) {
+				t.Errorf("copy-ai-tells missing required content substring %q", sub)
+			}
+		}
+	})
+
+	t.Run("copy-prose-craft excludes dismissing mandated copy-ai-tells findings in Stage 3", func(t *testing.T) {
+		c, ok := byID["copy-prose-craft"]
+		if !ok {
+			t.Fatalf("missing copy-prose-craft builtin")
+		}
+		exclusions := strings.Join(c.Exclusions, "\n")
+		if !strings.Contains(exclusions, "copy-ai-tells") || !strings.Contains(exclusions, "Stage 3") {
+			t.Errorf("copy-prose-craft exclusions must preserve copy-ai-tells findings in Stage 3; got %v", c.Exclusions)
+		}
+	})
+
+	t.Run("copy specialists activation signals are pairwise token-disjoint", func(t *testing.T) {
+		specialists := []string{
+			"copy-commercial-viability",
+			"copy-interactive-game",
+			"copy-hostile-reader",
+		}
+		for i := 0; i < len(specialists); i++ {
+			ci, ok := byID[specialists[i]]
+			if !ok {
+				t.Fatalf("missing specialist %q", specialists[i])
+			}
+			for j := i + 1; j < len(specialists); j++ {
+				cj, ok := byID[specialists[j]]
+				if !ok {
+					t.Fatalf("missing specialist %q", specialists[j])
+				}
+				for _, sigI := range ci.ActivationSignals {
+					normI := strings.ToLower(strings.TrimSpace(sigI))
+					wordsI := strings.Fields(normI)
+					for _, sigJ := range cj.ActivationSignals {
+						normJ := strings.ToLower(strings.TrimSpace(sigJ))
+						wordsJ := strings.Fields(normJ)
+						if normI == normJ {
+							t.Errorf("duplicate signal %q between %q and %q", sigI, ci.ID, cj.ID)
+						}
+						if len(wordsI) == 1 && !strings.HasSuffix(normI, "/") {
+							for _, w := range wordsJ {
+								if w == normI {
+									t.Errorf("single-word signal %q (%s) overlaps multi-word signal %q (%s)", sigI, ci.ID, sigJ, cj.ID)
+								}
+							}
+						}
+						if len(wordsJ) == 1 && !strings.HasSuffix(normJ, "/") {
+							for _, w := range wordsI {
+								if w == normJ {
+									t.Errorf("single-word signal %q (%s) overlaps multi-word signal %q (%s)", sigJ, cj.ID, sigI, ci.ID)
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 	})
 }

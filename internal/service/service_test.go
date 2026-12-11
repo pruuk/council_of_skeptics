@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pruuk/council_of_skeptics/internal/charter"
 	"github.com/pruuk/council_of_skeptics/internal/config"
 	"github.com/pruuk/council_of_skeptics/internal/estimator"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
@@ -312,13 +313,13 @@ func TestReviewOnProgressSequence(t *testing.T) {
 func TestListCharters(t *testing.T) {
 	s := newTestService(t)
 
-	t.Run("all 12 builtins with non-nil ActivationSignals", func(t *testing.T) {
+	t.Run("all 19 builtins with non-nil ActivationSignals", func(t *testing.T) {
 		res, err := s.ListCharters(ListChartersRequest{})
 		if err != nil {
 			t.Fatalf("ListCharters failed: %v", err)
 		}
-		if len(res.Charters) != 12 {
-			t.Fatalf("got %d charters, want 12", len(res.Charters))
+		if len(res.Charters) != 19 {
+			t.Fatalf("got %d charters, want 19", len(res.Charters))
 		}
 		for _, c := range res.Charters {
 			if c.ActivationSignals == nil {
@@ -377,11 +378,14 @@ checklist:
 		if err != nil {
 			t.Fatalf("expected mode=bar to suppress repo charters without error, got %v", err)
 		}
-		if len(res.Charters) != 12 {
-			t.Errorf("mode=bar got %d charters, want 12 TargetBoth builtins", len(res.Charters))
+		if len(res.Charters) != 19 {
+			t.Errorf("mode=bar got %d charters, want 19 builtins (12 TargetBoth + 7 TargetCopy)", len(res.Charters))
 		}
 		if !hasID(res, "test-integrity") {
 			t.Errorf("mode=bar must include test-integrity (targets: both)")
+		}
+		if !hasID(res, "copy-ai-tells") {
+			t.Errorf("mode=bar must include copy-ai-tells (targets: copy)")
 		}
 	})
 
@@ -392,8 +396,8 @@ checklist:
 		if err != nil {
 			t.Fatalf("expected trusted default_mode=bar to suppress repo charters, got %v", err)
 		}
-		if len(res.Charters) != 12 {
-			t.Fatalf("got %d charters, want 12 builtins only", len(res.Charters))
+		if len(res.Charters) != 19 {
+			t.Fatalf("got %d charters, want 19 builtins only", len(res.Charters))
 		}
 	})
 
@@ -428,6 +432,24 @@ checklist:
 		}
 		if hasID(specOnly, "determinism-audit") {
 			t.Errorf("target_kind=spec should exclude determinism-audit (targets: code)")
+		}
+		for _, c := range specOnly.Charters {
+			if strings.HasPrefix(c.ID, "copy-") {
+				t.Errorf("target_kind=spec must exclude copy charter %q", c.ID)
+			}
+		}
+
+		copyOnly, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, TargetKind: "copy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(copyOnly.Charters) != 7 {
+			t.Fatalf("target_kind=copy got %d charters, want 7 copy builtins", len(copyOnly.Charters))
+		}
+		for _, c := range copyOnly.Charters {
+			if c.Targets != string(charter.TargetCopy) || !strings.HasPrefix(c.ID, "copy-") {
+				t.Errorf("target_kind=copy returned non-copy charter %q (targets=%q)", c.ID, c.Targets)
+			}
 		}
 
 		codeOnly, err := s.ListCharters(ListChartersRequest{RepoRoot: repo, TargetKind: "code"})
@@ -1621,5 +1643,324 @@ profiles:
 			}
 		}
 		assertNoLeakedTempDirs(t)
+	})
+}
+
+type recordingCopyProvider struct {
+	mu          sync.Mutex
+	inner       provider.Provider
+	prompts     []string
+	userPrompts []string
+}
+
+func (r *recordingCopyProvider) Name() string                        { return r.inner.Name() }
+func (r *recordingCopyProvider) Capabilities() provider.Capabilities { return r.inner.Capabilities() }
+func (r *recordingCopyProvider) Invoke(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+	r.mu.Lock()
+	r.prompts = append(r.prompts, req.SystemPrompt)
+	r.userPrompts = append(r.userPrompts, req.UserPrompt)
+	r.mu.Unlock()
+	return r.inner.Invoke(ctx, req)
+}
+
+func TestServiceCopyKindEndToEndAndGuards(t *testing.T) {
+	dir := t.TempDir()
+	chapterPath := writeTestFile(t, filepath.Join(dir, "chapter1.md"),
+		"# Chapter 1\n\nThe protagonist entered the tavern — she looked around the room and picked up the item. The faction awaited.\n")
+
+	bannedEngineeringPhrases := []string{
+		"silent data/state corruption",
+		"security boundary flaws",
+		"broken invariants",
+		"shipped/reachable",
+		"repo check command",
+		"Simplification-first",
+		"config knobs",
+	}
+
+	assertCopyPrompts := func(t *testing.T, prompts []string) {
+		t.Helper()
+		if len(prompts) < 2 {
+			t.Fatalf("expected at least 2 captured prompts (Stage 2 + Stage 4), got %d", len(prompts))
+		}
+		var sawEditorialRubric bool
+		for i, p := range prompts {
+			if strings.Contains(p, "story bible") || strings.Contains(p, "story-bible") || strings.Contains(p, "editorial") {
+				sawEditorialRubric = true
+			}
+			for _, banned := range bannedEngineeringPhrases {
+				if strings.Contains(p, banned) {
+					t.Errorf("prompt[%d] leaked banned engineering phrase %q", i, banned)
+				}
+			}
+		}
+		if !sawEditorialRubric {
+			t.Errorf("captured prompts did not contain editorial rubric wording")
+		}
+	}
+
+	t.Run("Estimate and Review with Kind copy auto-selected charters", func(t *testing.T) {
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Kind:    "copy",
+			Targets: []string{chapterPath},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(Kind=copy) failed: %v", err)
+		}
+		if est.TargetKind != string(charter.TargetCopy) {
+			t.Fatalf("Estimate TargetKind = %q, want %q", est.TargetKind, charter.TargetCopy)
+		}
+		if len(est.Selected) != 6 {
+			t.Fatalf("Estimate selected %d charters, want 6 (4 core + 2 specialists): %+v", len(est.Selected), est.Selected)
+		}
+		for _, sel := range est.Selected {
+			if !strings.HasPrefix(sel.CharterID, "copy-") {
+				t.Errorf("Estimate(Kind=copy) selected non-copy charter %q", sel.CharterID)
+			}
+		}
+
+		var rec *recordingCopyProvider
+		s.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			inner, err := provider.New(cfg)
+			if err != nil {
+				return nil, err
+			}
+			rec = &recordingCopyProvider{inner: inner}
+			return rec, nil
+		}
+
+		out, err := s.Review(context.Background(), ReviewRequest{
+			Profile: "ci",
+			Kind:    "copy",
+			Targets: []string{chapterPath},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review(Kind=copy) failed: %v", err)
+		}
+		if out.Result.Estimate == nil || out.Result.Estimate.TargetKind != string(charter.TargetCopy) {
+			t.Fatalf("Review Estimate.TargetKind = %+v, want %q", out.Result.Estimate, charter.TargetCopy)
+		}
+		if rec == nil {
+			t.Fatal("recording provider was not invoked")
+		}
+		assertCopyPrompts(t, rec.prompts)
+	})
+
+	t.Run("Estimate and Review with Kind copy explicit charter copy-ai-tells", func(t *testing.T) {
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Kind:     "copy",
+			Targets:  []string{chapterPath},
+			Charters: []string{"copy-ai-tells"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(Kind=copy, explicit) failed: %v", err)
+		}
+		if est.TargetKind != string(charter.TargetCopy) {
+			t.Fatalf("Estimate TargetKind = %q, want %q", est.TargetKind, charter.TargetCopy)
+		}
+		if len(est.Selected) != 1 || est.Selected[0].CharterID != "copy-ai-tells" {
+			t.Fatalf("Estimate selected = %+v, want [copy-ai-tells]", est.Selected)
+		}
+
+		var rec *recordingCopyProvider
+		s.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			inner, err := provider.New(cfg)
+			if err != nil {
+				return nil, err
+			}
+			rec = &recordingCopyProvider{inner: inner}
+			return rec, nil
+		}
+
+		out, err := s.Review(context.Background(), ReviewRequest{
+			Profile:  "ci",
+			Kind:     "copy",
+			Targets:  []string{chapterPath},
+			Charters: []string{"copy-ai-tells"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review(Kind=copy, explicit) failed: %v", err)
+		}
+		if len(out.Result.Charters) != 1 || out.Result.Charters[0] != "copy-ai-tells" {
+			t.Fatalf("Review Charters = %v, want [copy-ai-tells]", out.Result.Charters)
+		}
+		if rec == nil {
+			t.Fatal("recording provider was not invoked")
+		}
+		assertCopyPrompts(t, rec.prompts)
+	})
+
+	t.Run("invalid Kind blog fails closed on both Review and Estimate", func(t *testing.T) {
+		s := newTestService(t)
+		if _, err := s.Review(context.Background(), ReviewRequest{
+			Profile: "ci",
+			Kind:    "blog",
+			Targets: []string{chapterPath},
+		}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("Review(Kind=blog): expected ErrValidation, got %v", err)
+		}
+		if _, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Kind:    "blog",
+			Targets: []string{chapterPath},
+		}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("Estimate(Kind=blog): expected ErrValidation, got %v", err)
+		}
+	})
+
+	t.Run("oversized copy 512 KiB boundary fails closed without silent truncation", func(t *testing.T) {
+		const exactLimit = 512 << 10
+		exactPath := writeTestFile(t, filepath.Join(dir, "exact_512k.md"), strings.Repeat("a", exactLimit))
+		overPath := writeTestFile(t, filepath.Join(dir, "over_512k.md"), strings.Repeat("a", exactLimit+1))
+
+		cases := []struct {
+			name    string
+			op      string
+			target  string
+			wantErr bool
+		}{
+			{name: "Estimate/exact_512KiB_accepted", op: "estimate", target: exactPath, wantErr: false},
+			{name: "Estimate/512KiB_plus_1_rejected", op: "estimate", target: overPath, wantErr: true},
+			{name: "Review/exact_512KiB_accepted", op: "review", target: exactPath, wantErr: false},
+			{name: "Review/512KiB_plus_1_rejected", op: "review", target: overPath, wantErr: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newTestService(t)
+				var err error
+				switch tc.op {
+				case "estimate":
+					_, err = s.Estimate(context.Background(), EstimateRequest{
+						Profile:        "ci",
+						Kind:           "copy",
+						Targets:        []string{tc.target},
+						Charters:       []string{"copy-ai-tells"},
+						MaxInlineBytes: 1 << 20, // isolate MaxFileBytes exact 512 KiB boundary
+					}, io.Discard)
+				case "review":
+					_, err = s.Review(context.Background(), ReviewRequest{
+						Profile:        "ci",
+						Kind:           "copy",
+						Targets:        []string{tc.target},
+						Charters:       []string{"copy-ai-tells"},
+						MaxInlineBytes: 1 << 20, // isolate MaxFileBytes exact 512 KiB boundary
+					}, io.Discard)
+				}
+				if tc.wantErr {
+					if !errors.Is(err, secerr.ErrValidation) {
+						t.Fatalf("expected ErrValidation for >512 KiB copy, got %v", err)
+					}
+				} else if err != nil {
+					t.Fatalf("expected exact 512 KiB copy to be accepted, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("Kind copy skips repo config engineering rules unless caller passes explicit Rules", func(t *testing.T) {
+		repoDir := t.TempDir()
+		extDir := t.TempDir()
+		writeTestFile(t, filepath.Join(repoDir, "skeptics.yaml"), "rules:\n  - engineering-rules.md\n")
+		writeTestFile(t, filepath.Join(repoDir, "engineering-rules.md"), "ENGINEERING_RULE_SENTINEL: never allocate in hot loops.\n")
+		styleGuidePath := writeTestFile(t, filepath.Join(extDir, "style-guide.md"), "STYLE_GUIDE_SENTINEL: avoid em-dash stacking.\n")
+		copyTarget := writeTestFile(t, filepath.Join(repoDir, "chapter1.md"), "Rain tapped against the brass window latch.\n")
+
+		// 1. No explicit req.Rules -> repo skeptics.yaml engineering-rules.md must NOT be staged as RoleRules.
+		s1 := newTestService(t)
+		est1, err := s1.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Kind:     "copy",
+			RepoRoot: repoDir,
+			Targets:  []string{copyTarget},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(Kind=copy, no explicit rules): %v", err)
+		}
+		if est1.Metrics.HasRules {
+			t.Fatalf("expected Metrics.HasRules=false when Kind=copy and req.Rules is empty, got true")
+		}
+
+		var rec1 *recordingCopyProvider
+		s1.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			inner, err := provider.New(cfg)
+			if err != nil {
+				return nil, err
+			}
+			rec1 = &recordingCopyProvider{inner: inner}
+			return rec1, nil
+		}
+		if _, err := s1.Review(context.Background(), ReviewRequest{
+			Profile:  "ci",
+			Kind:     "copy",
+			RepoRoot: repoDir,
+			Targets:  []string{copyTarget},
+			Charters: []string{"copy-ai-tells"},
+		}, io.Discard); err != nil {
+			t.Fatalf("Review(Kind=copy, no explicit rules): %v", err)
+		}
+		if rec1 == nil || len(rec1.userPrompts) == 0 {
+			t.Fatalf("expected recording provider to capture user prompts")
+		}
+		for i, up := range rec1.userPrompts {
+			if strings.Contains(up, "rules/01-engineering-rules.md") || strings.Contains(up, "role=rules") {
+				t.Errorf("userPrompt[%d] auto-staged repo config engineering-rules.md as rules in copy review", i)
+			}
+		}
+
+		// 2. Explicit req.Rules -> style-guide.md IS staged as RoleRules and engineering-rules.md is NOT.
+		s2 := newTestService(t)
+		est2, err := s2.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Kind:     "copy",
+			RepoRoot: repoDir,
+			Targets:  []string{copyTarget},
+			Rules:    []string{styleGuidePath},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(Kind=copy, explicit style-guide): %v", err)
+		}
+		if !est2.Metrics.HasRules {
+			t.Fatalf("expected Metrics.HasRules=true when Kind=copy and explicit req.Rules is passed")
+		}
+
+		var rec2 *recordingCopyProvider
+		s2.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			inner, err := provider.New(cfg)
+			if err != nil {
+				return nil, err
+			}
+			rec2 = &recordingCopyProvider{inner: inner}
+			return rec2, nil
+		}
+		if _, err := s2.Review(context.Background(), ReviewRequest{
+			Profile:  "ci",
+			Kind:     "copy",
+			RepoRoot: repoDir,
+			Targets:  []string{copyTarget},
+			Rules:    []string{styleGuidePath},
+			Charters: []string{"copy-ai-tells"},
+		}, io.Discard); err != nil {
+			t.Fatalf("Review(Kind=copy, explicit style-guide): %v", err)
+		}
+		if rec2 == nil || len(rec2.userPrompts) == 0 {
+			t.Fatalf("expected recording provider to capture user prompts")
+		}
+		sawStyleGuide := false
+		for i, up := range rec2.userPrompts {
+			if strings.Contains(up, "STYLE_GUIDE_SENTINEL") && strings.Contains(up, "rules/01-style-guide.md") {
+				sawStyleGuide = true
+			}
+			if strings.Contains(up, "rules/01-engineering-rules.md") {
+				t.Errorf("userPrompt[%d] auto-staged engineering-rules.md as rules when explicit Rules was passed", i)
+			}
+		}
+		if !sawStyleGuide {
+			t.Errorf("expected explicit style-guide.md to be staged as rules/01-style-guide.md in copy review user prompts")
+		}
 	})
 }

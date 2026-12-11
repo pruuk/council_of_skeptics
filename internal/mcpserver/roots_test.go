@@ -300,7 +300,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{outsideFile}, nil, "", "auto")
+		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{outsideFile}, nil, "", "auto", "")
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf("expected ErrTrustBoundary, got: %v", err)
 		}
@@ -316,7 +316,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto")
+		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "")
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf("expected ErrTrustBoundary for implicit CWD in CAR mode, got: %v", err)
 		}
@@ -337,7 +337,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "HEAD~1..HEAD", "auto")
+		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "HEAD~1..HEAD", "auto", "")
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf("expected ErrTrustBoundary for implicit CWD with diff, got: %v", err)
 		}
@@ -355,7 +355,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, resolvedTargets, _, resolvedMode, err := srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "", "auto")
+		_, resolvedTargets, _, resolvedMode, err := srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "", "auto", "")
 		if err != nil {
 			t.Fatalf("expected BAR auto spec review to succeed when CWD is outside --root, got: %v", err)
 		}
@@ -375,9 +375,37 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "   \t  ", "auto")
+		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "   \t  ", "auto", "")
 		if err != nil {
 			t.Fatalf("expected whitespace-only diff not to trigger implicit-CWD guard, got: %v", err)
+		}
+	})
+
+	// 6. Active --root allowlist, CWD outside allowlist, .go target inside allowlist, no repo:
+	//    kind="code" resolves to BAR with no error; kind="auto" fails with ErrTrustBoundary.
+	t.Run("code_target_no_repo_kind_code_vs_auto_outside_cwd", func(t *testing.T) {
+		realSvc := &service.Service{
+			LoadOptionsHook: func(opts *config.LoadOptions) {
+				opts.DisableUserConfig = true
+				opts.Getenv = func(string) string { return "" }
+			},
+		}
+		srv, err := NewServer(Config{Roots: []string{allowedRoot}}, realSvc, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, _, resolvedMode, err := srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "code")
+		if err != nil {
+			t.Fatalf("kind=code with .go target inside allowlist and no repo expected no error, got: %v", err)
+		}
+		if resolvedMode != string(evidence.ModeBAR) {
+			t.Fatalf("kind=code resolvedMode = %q, want %q", resolvedMode, evidence.ModeBAR)
+		}
+
+		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "auto")
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("kind=auto with .go target inside allowlist, no repo, and CWD outside allowlist expected ErrTrustBoundary, got: %v", err)
 		}
 	})
 }

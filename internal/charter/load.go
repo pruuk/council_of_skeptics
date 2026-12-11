@@ -19,8 +19,9 @@ import (
 //go:embed builtin/*.yaml
 var builtinFS embed.FS
 
-// builtinOrder defines the canonical deterministic roster order for all 12
-// embedded built-in charters (5 Core + 7 Specialist).
+// builtinOrder defines the canonical deterministic roster order for all 19
+// embedded built-in charters (5 Code/Spec Core + 7 Code/Spec Specialist +
+// 4 Copy Core + 3 Copy Specialist).
 var builtinOrder = []string{
 	"intent-requirements",
 	"ruleset-compliance",
@@ -34,6 +35,13 @@ var builtinOrder = []string{
 	"rules-interactions-emergent",
 	"performance-resilience",
 	"product-ux-design",
+	"copy-ai-tells",
+	"copy-continuity-canon",
+	"copy-narrative-coherence",
+	"copy-prose-craft",
+	"copy-commercial-viability",
+	"copy-interactive-game",
+	"copy-hostile-reader",
 }
 
 // ParseYAML strictly decodes a single-document YAML charter with KnownFields(true)
@@ -116,7 +124,7 @@ func LoadBuiltins() ([]Charter, error) {
 }
 
 // SelectForTarget filters catalog for the given review mode ("bar" or "car"),
-// classified targetKind (TargetSpec or TargetCode), and optional requested charter IDs.
+// classified targetKind (TargetSpec, TargetCode, or TargetCopy), and optional requested charter IDs.
 // When requested is empty, all compatible charters are returned in catalog order.
 // When requested is non-empty, unknown/empty IDs and incompatible charters return
 // secerr.ErrValidation, and the result is deduplicated while preserving catalog order.
@@ -127,9 +135,9 @@ func SelectForTarget(catalog []Charter, mode string, targetKind TargetKind, requ
 		return nil, fmt.Errorf("%w: invalid review mode %q (must be \"bar\" or \"car\")", secerr.ErrValidation, mode)
 	}
 	switch targetKind {
-	case TargetSpec, TargetCode:
+	case TargetSpec, TargetCode, TargetCopy:
 	default:
-		return nil, fmt.Errorf("%w: invalid review target kind %q (must be %q or %q)", secerr.ErrValidation, targetKind, TargetSpec, TargetCode)
+		return nil, fmt.Errorf("%w: invalid review target kind %q (must be %q, %q, or %q)", secerr.ErrValidation, targetKind, TargetSpec, TargetCode, TargetCopy)
 	}
 
 	if len(requested) == 0 {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/pruuk/council_of_skeptics/internal/estimator"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/report"
 	"github.com/pruuk/council_of_skeptics/internal/review"
@@ -168,6 +169,7 @@ type reviewInput struct {
 	FocusPaths     []string `json:"focus_paths,omitempty"`
 	Task           string   `json:"task,omitempty"`
 	Mode           string   `json:"mode,omitempty"`
+	Kind           string   `json:"kind,omitempty"`
 	Access         string   `json:"access,omitempty"`
 	Profile        string   `json:"profile,omitempty"`
 	Provider       string   `json:"provider,omitempty"`
@@ -189,6 +191,7 @@ type estimateInput struct {
 	FocusPaths   []string `json:"focus_paths,omitempty"`
 	Task         string   `json:"task,omitempty"`
 	Mode         string   `json:"mode,omitempty"`
+	Kind         string   `json:"kind,omitempty"`
 	Access       string   `json:"access,omitempty"`
 	Profile      string   `json:"profile,omitempty"`
 	Provider     string   `json:"provider,omitempty"`
@@ -257,7 +260,7 @@ func (s *Server) registerTools() {
 
 	mcp.AddTool[listChartersInput, any](s.mcpServer, &mcp.Tool{
 		Name: "skeptics_list_charters",
-		Description: "List the 12 built-in Skeptics' Council charters and, when repo is provided and permitted by mode and trusted config, " +
+		Description: "List the 19 built-in Skeptics' Council charters (12 code/spec + 7 editorial copy) and, when repo is provided and permitted by mode and trusted config, " +
 			"any valid CAR repo-local charters from .skeptics/charters/*.yaml.",
 		InputSchema: listChartersInputSchema(),
 	}, s.handleListCharters)
@@ -286,7 +289,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 		return preparedReview{}, err
 	}
 
-	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode)
+	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode, in.Kind)
 	if err != nil {
 		return preparedReview{}, err
 	}
@@ -300,6 +303,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 		req: service.ReviewRequest{
 			ConfigPath:     s.cfg.ConfigPath,
 			Mode:           resolvedMode,
+			Kind:           in.Kind,
 			RepoRoot:       resolvedRepo,
 			Targets:        resolvedTargets,
 			DiffSpec:       in.Diff,
@@ -420,7 +424,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 		return toolErrorResult(err)
 	}
 
-	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode)
+	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode, in.Kind)
 	if err != nil {
 		return toolErrorResult(err)
 	}
@@ -428,6 +432,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 	est, err := s.backend.Estimate(callCtx, service.EstimateRequest{
 		ConfigPath:   s.cfg.ConfigPath,
 		Mode:         resolvedMode,
+		Kind:         in.Kind,
 		RepoRoot:     resolvedRepo,
 		Targets:      resolvedTargets,
 		DiffSpec:     in.Diff,
@@ -591,7 +596,7 @@ func validateCommonInputs(repo string, targets, rules, charters []string) error 
 // resolveAndCheckStagePaths enforces --root allowlist containment and rewrites
 // all explicit host paths (repo, targets, rules) to canonical absolute paths
 // strictly BEFORE calling backend.ResolveEffectiveMode for the implicit-CWD guard.
-func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string, diff, mode string) (string, []string, []string, string, error) {
+func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string, diff, mode, kind string) (string, []string, []string, string, error) {
 	if !s.allowlist.Active() {
 		return repo, targets, rules, mode, nil
 	}
@@ -664,6 +669,7 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 			effectiveMode, err := s.backend.ResolveEffectiveMode(service.ModeCheckRequest{
 				ConfigPath: s.cfg.ConfigPath,
 				Mode:       mode,
+				Kind:       kind,
 				RepoRoot:   resolvedRepo,
 				Targets:    resolvedTargets,
 				DiffSpec:   diff,
@@ -728,6 +734,11 @@ func reviewInputSchema() map[string]any {
 			"mode": map[string]any{
 				"type":        "string",
 				"description": "Review mode: 'auto' (default), 'bar' (blind artifact review), or 'car' (context-aware review).",
+			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        estimator.ValidKindOverrides(),
+				"description": "Target kind override: 'auto' (default), 'code', 'spec', or 'copy' (editorial/prose review with optional story bible or style guide in rules).",
 			},
 			"access": map[string]any{
 				"type":        "string",
@@ -814,6 +825,11 @@ func estimateInputSchema() map[string]any {
 				"type":        "string",
 				"description": "Review mode: 'auto' (default), 'bar', or 'car'.",
 			},
+			"kind": map[string]any{
+				"type":        "string",
+				"enum":        estimator.ValidKindOverrides(),
+				"description": "Target kind override: 'auto' (default), 'code', 'spec', or 'copy' (editorial/prose review).",
+			},
 			"access": map[string]any{
 				"type":        "string",
 				"description": "Evidence access policy: 'auto' (default), 'inline', or 'read-only'.",
@@ -866,7 +882,8 @@ func listChartersInputSchema() map[string]any {
 			},
 			"target_kind": map[string]any{
 				"type":        "string",
-				"description": "Optional target kind filter: 'code' or 'spec'.",
+				"enum":        []string{"code", "spec", "copy"},
+				"description": "Optional target kind filter: 'code', 'spec', or 'copy'.",
 			},
 		},
 	}

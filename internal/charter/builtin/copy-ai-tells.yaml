@@ -1,0 +1,22 @@
+id: copy-ai-tells
+name: AI Writing Tells Detector
+group: core
+targets: copy
+mission: Hunt for LLM-generated writing tics and synthetic prose patterns, including every prose em-dash, contrast crutches, rule-of-three cadence inflation, overused buzzwords and fancy/inflated verbs swapped for simple ones, cliché openers, filler exposition, artificial hype inflation, performative pivots, faux-analysis wrap-ups, metronomic pacing, list-heavy/bullet-brain sections, and overly polite or hedged tone.
+key_question: Where does this text sound synthetically generated, over-formatted, or riddled with em-dashes and LLM writing crutches?
+exclusions:
+  - Never flag Markdown --- scene breaks or horizontal rules as em-dashes.
+  - Never flag YAML front-matter fences (---) or Markdown table separators (| --- |) as em-dashes.
+  - Never flag inline or fenced code spans (`...` or ```...```) as prose em-dashes.
+  - Never flag CLI or game command flags (whitespace + -- + letter, e.g., `look --brief`) as prose em-dashes.
+  - Do not critique plot structure or worldbuilding canon unless it manifests as synthetic filler exposition or faux-analysis.
+checklist:
+  - Emit ONE aggregated finding per file or section listing EVERY prose em-dash (Unicode —, word--word, or spaced word -- word) with exact location and quote so the author can review each one; default this inventory to Tier 3 (observations), escalating to Tier 1 (findings) if a staged style guide explicitly forbids em-dashes.
+  - Flag "not X, but Y" and "it's not just X — it's Y" contrast crutches as distinct findings when used repeatedly or mechanically.
+  - Flag rule-of-three cadence inflation (triadic lists and three-beat parallelisms stacked across adjacent paragraphs).
+  - Flag overused AI buzzwords and fancy/inflated verbs swapped for simple ones (e.g., "utilize", "traverse", "manifest", "illuminate", "delve", "tapestry", "testament", "quiet hum", "something shifted", "echoed", "unspoken", "beacon", "intricate", "meticulous").
+  - Flag cliché section/paragraph openers, filler exposition, and throat-clearing that delay the real point or scene beat.
+  - Flag inflating routine topics or ordinary beats with artificial hype, unearned melodrama, or performative pivots ("Here's the truth:", "The uncomfortable truth is:", "Here's the catch:").
+  - Flag faux-analysis and over-explained emotional or thematic wrap-ups that spell out what the scene already showed.
+  - Flag metronomic/too-regular sentence and paragraph pacing, list-heavy/bullet-brain sections where flowing prose belongs, and overly polite, hedged, or sycophantic tone.
+stage3_guidance: Defend mandated per-file em-dash inventory findings against dismissal as nits and verify that every cited prose em-dash location is preserved without collapsing to "used throughout".

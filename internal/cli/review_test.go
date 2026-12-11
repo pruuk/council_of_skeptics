@@ -1789,3 +1789,108 @@ func TestCLIFocusFlagForwarding(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIKindFlagForwardingAndValidation(t *testing.T) {
+	t.Run("review_forwards_kind_copy", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--kind", "copy",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli review --kind copy failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.reviewCalled {
+			t.Fatal("expected service.Review to be called")
+		}
+		if capSvc.gotReviewReq.Kind != "copy" {
+			t.Fatalf("ReviewRequest.Kind = %q, want %q", capSvc.gotReviewReq.Kind, "copy")
+		}
+	})
+
+	t.Run("estimate_forwards_kind_copy", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--kind", "copy", "--json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate --kind copy failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.estimateCalled {
+			t.Fatal("expected service.Estimate to be called")
+		}
+		if capSvc.gotEstimateReq.Kind != "copy" {
+			t.Fatalf("EstimateRequest.Kind = %q, want %q", capSvc.gotEstimateReq.Kind, "copy")
+		}
+	})
+
+	t.Run("review_forwards_kind_copy_and_charters", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--kind", "copy", "--charters", "copy-ai-tells",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli review --kind copy --charters copy-ai-tells failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if capSvc.gotReviewReq.Kind != "copy" {
+			t.Fatalf("ReviewRequest.Kind = %q, want %q", capSvc.gotReviewReq.Kind, "copy")
+		}
+		wantCharters := []string{"copy-ai-tells"}
+		if !reflect.DeepEqual(capSvc.gotReviewReq.Charters, wantCharters) {
+			t.Fatalf("ReviewRequest.Charters = %v, want %v", capSvc.gotReviewReq.Charters, wantCharters)
+		}
+	})
+
+	t.Run("estimate_forwards_kind_copy_and_charters", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--kind", "copy", "--charters", "copy-ai-tells", "--json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate --kind copy --charters copy-ai-tells failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if capSvc.gotEstimateReq.Kind != "copy" {
+			t.Fatalf("EstimateRequest.Kind = %q, want %q", capSvc.gotEstimateReq.Kind, "copy")
+		}
+		wantCharters := []string{"copy-ai-tells"}
+		if !reflect.DeepEqual(capSvc.gotEstimateReq.Charters, wantCharters) {
+			t.Fatalf("EstimateRequest.Charters = %v, want %v", capSvc.gotEstimateReq.Charters, wantCharters)
+		}
+	})
+
+	t.Run("invalid_kind_blog_rejected_on_review_and_estimate", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := writeTestFile(t, filepath.Join(dir, "doc.md"), "# Doc\n")
+
+		for _, subcmd := range []string{"review", "estimate"} {
+			t.Run(subcmd, func(t *testing.T) {
+				r := newTestRunner(t)
+				var stdout, stderr bytes.Buffer
+				err := r.Run(context.Background(), []string{
+					subcmd, "--kind", "blog", "--target", doc,
+				}, &stdout, &stderr)
+				if !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("cli %s --kind blog: expected ErrValidation, got %v", subcmd, err)
+				}
+				if secerr.ExitCode(err) == 0 {
+					t.Fatalf("cli %s --kind blog: expected non-zero exit code", subcmd)
+				}
+			})
+		}
+	})
+}

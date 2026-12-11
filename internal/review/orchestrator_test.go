@@ -1528,7 +1528,7 @@ func TestRun_RuntimeCharterPromptBudgetGuard(t *testing.T) {
 			Stage3Guidance: strings.Repeat("G", provider.MaxClaudeFlagBytes),
 		}
 		// Sanity-check that Stage 2 itself fits under the budget so this strictly tests Stage 3!
-		if s2Len := len(BuildStage2SystemPrompt(oversizedS3, evidence.ModeCAR, true)) + len(Stage2Schema()); s2Len > provider.MaxClaudeFlagBytes {
+		if s2Len := len(BuildStage2SystemPrompt(oversizedS3, evidence.ModeCAR, true, charter.TargetCode)) + len(Stage2Schema()); s2Len > provider.MaxClaudeFlagBytes {
 			t.Fatalf("test setup error: Stage 2 already exceeded budget (%d)", s2Len)
 		}
 		_, err := Run(context.Background(), Request{
@@ -5031,4 +5031,230 @@ func TestRun_CompletedAtMetadata(t *testing.T) {
 	if norm.CompletedAt.Location() != time.UTC {
 		t.Fatalf("NormalizeResult(res).CompletedAt.Location() = %v, want UTC", norm.CompletedAt.Location())
 	}
+}
+
+func TestRun_TargetCopyPromptPropagationAndMismatchGuard(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	byID := make(map[string]charter.Charter, len(builtins))
+	for _, c := range builtins {
+		byID[c.ID] = c
+	}
+	mustCharter := func(id string) charter.Charter {
+		t.Helper()
+		c, ok := byID[id]
+		if !ok {
+			t.Fatalf("built-in charter %q not found", id)
+		}
+		return c
+	}
+
+	copyAITells := mustCharter("copy-ai-tells")
+	copyProseCraft := mustCharter("copy-prose-craft")
+	secAbuse := mustCharter("security-abuse")
+
+	bannedEngineering := []string{
+		"silent data/state corruption",
+		"security boundary flaws",
+		"broken invariants",
+		"shipped/reachable",
+		"repo check command",
+		"Simplification-first",
+		"config knobs",
+	}
+
+	t.Run("SubtestA_TargetCopyPropagatesEditorialRubricAcrossStages2_3_4", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		s2Schema := Stage2Schema()
+		s3Schema := Stage3Schema()
+		s4Schema := Stage4Schema()
+
+		var mu sync.Mutex
+		var s2Prompts, s3Prompts, s4Prompts []string
+		var s2Schemas, s3Schemas, s4Schemas [][]byte
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				mu.Lock()
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					s2Prompts = append(s2Prompts, req.SystemPrompt)
+					s2Schemas = append(s2Schemas, append([]byte(nil), req.JSONSchema...))
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					s3Prompts = append(s3Prompts, req.SystemPrompt)
+					s3Schemas = append(s3Schemas, append([]byte(nil), req.JSONSchema...))
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					s4Prompts = append(s4Prompts, req.SystemPrompt)
+					s4Schemas = append(s4Schemas, append([]byte(nil), req.JSONSchema...))
+				default:
+					mu.Unlock()
+					return "", fmt.Errorf("unexpected schema")
+				}
+				mu.Unlock()
+
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == "copy-ai-tells" {
+						return mustJSONString(t, Stage2Output{
+							NoFindings:          false,
+							NoFindingsRationale: "",
+							Findings: []Finding{
+								makeValidFinding("Em-dash inventory in Chapter 1", "chapter1.md:12", SeverityLow, ConfidenceHigh, "ai-tells"),
+							},
+						}), nil
+					}
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Verified prose clarity and dialogue cadence.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return mustJSONString(t, Stage3Output{
+						Challenges: []Challenge{
+							{
+								TargetFindingID:   "F-001",
+								Stance:            StanceSupport,
+								Argument:          "Confirmed prose em-dash inventory location in Chapter 1.",
+								Evidence:          "Quoted passage in chapter1.md:12.",
+								RelatedFindingIDs: []string{},
+							},
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings: []AdjudicatedItem{},
+						Concerns: []AdjudicatedItem{},
+						Observations: []AdjudicatedItem{
+							{
+								Title:                 "Em-dash inventory in Chapter 1",
+								Finding:               "Aggregated prose em-dash locations in Chapter 1.",
+								Location:              "chapter1.md:12",
+								Severity:              SeverityLow,
+								Category:              "ai-tells",
+								Evidence:              "Quoted passage in chapter1.md:12.",
+								FailureScenario:       "",
+								Impact:                "Author can audit em-dash density.",
+								Recommendation:        "Review listed em-dash locations.",
+								Confidence:            ConfidenceHigh,
+								EvidenceBasis:         EvidenceBasisVerifiedSource,
+								VerificationHint:      "Inspect chapter1.md:12.",
+								SourceFindingIDs:      []string{"F-001"},
+								AdjudicationRationale: "Preserved mandated editorial inventory as Tier 3 observation.",
+							},
+						},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"copy-ai-tells", "copy-prose-craft"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		_, err := Run(context.Background(), Request{
+			Mode:       evidence.ModeBAR,
+			TargetKind: charter.TargetCopy,
+			Workspace:  ws,
+			Provider:   prov,
+			Charters:   []charter.Charter{copyAITells, copyProseCraft},
+		})
+		if err != nil {
+			t.Fatalf("Run(TargetCopy) failed: %v", err)
+		}
+
+		if len(s2Prompts) != 2 {
+			t.Fatalf("expected 2 Stage 2 prompts, got %d", len(s2Prompts))
+		}
+		if len(s3Prompts) != 2 {
+			t.Fatalf("expected 2 Stage 3 prompts, got %d", len(s3Prompts))
+		}
+		if len(s4Prompts) != 1 {
+			t.Fatalf("expected 1 Stage 4 prompt, got %d", len(s4Prompts))
+		}
+
+		checkPrompts := func(stage string, prompts []string, mustTokens []string) {
+			t.Helper()
+			for i, p := range prompts {
+				low := strings.ToLower(p)
+				for _, banned := range bannedEngineering {
+					if strings.Contains(low, strings.ToLower(banned)) {
+						t.Errorf("%s[%d] leaked banned engineering phrase %q", stage, i, banned)
+					}
+				}
+				for _, tok := range mustTokens {
+					if !strings.Contains(low, strings.ToLower(tok)) {
+						t.Errorf("%s[%d] missing editorial rubric token %q", stage, i, tok)
+					}
+				}
+			}
+		}
+
+		checkPrompts("stage2", s2Prompts, []string{"chapter/section/paragraph", "story-bible/style-guide", "never introduced"})
+		checkPrompts("stage3", s3Prompts, []string{"mandated editorial inventory", "preserve every listed location", "never introduced"})
+		checkPrompts("stage4", s4Prompts, []string{"mandated editorial inventory", "preserve every listed location", "story-bible", "style-guide"})
+
+		for _, s := range s2Schemas {
+			if !bytes.Equal(s, s2Schema) {
+				t.Errorf("Stage 2 JSONSchema differed from canonical Stage2Schema()")
+			}
+		}
+		for _, s := range s3Schemas {
+			if !bytes.Equal(s, s3Schema) {
+				t.Errorf("Stage 3 JSONSchema differed from canonical Stage3Schema()")
+			}
+		}
+		for _, s := range s4Schemas {
+			if !bytes.Equal(s, s4Schema) {
+				t.Errorf("Stage 4 JSONSchema differed from canonical Stage4Schema()")
+			}
+		}
+	})
+
+	t.Run("SubtestB_MismatchGuardFailsClosedForSingleAndMixedCharters", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		cases := []struct {
+			name       string
+			targetKind charter.TargetKind
+			charters   []charter.Charter
+		}{
+			{"single copy charter with empty TargetKind", "", []charter.Charter{copyAITells}},
+			{"single copy charter with TargetCode", charter.TargetCode, []charter.Charter{copyAITells}},
+			{"single copy charter with TargetSpec", charter.TargetSpec, []charter.Charter{copyAITells}},
+			{"single code/spec charter with TargetCopy", charter.TargetCopy, []charter.Charter{secAbuse}},
+			{"mixed [both, copy] with TargetCopy", charter.TargetCopy, []charter.Charter{secAbuse, copyAITells}},
+			{"mixed [copy, both] with TargetCopy", charter.TargetCopy, []charter.Charter{copyAITells, secAbuse}},
+			{"mixed [both, copy] with TargetCode", charter.TargetCode, []charter.Charter{secAbuse, copyAITells}},
+			{"mixed [copy, both] with TargetCode", charter.TargetCode, []charter.Charter{copyAITells, secAbuse}},
+			{"mixed [both, copy] with empty TargetKind", "", []charter.Charter{secAbuse, copyAITells}},
+			{"mixed [copy, both] with empty TargetKind", "", []charter.Charter{copyAITells, secAbuse}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				prov := provider.NewMockProvider(provider.MockConfig{
+					ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+						calls.Add(1)
+						return "", fmt.Errorf("provider must not be invoked on targetKind/charter mismatch")
+					},
+				})
+				_, err := Run(context.Background(), Request{
+					Mode:       evidence.ModeBAR,
+					TargetKind: tc.targetKind,
+					Workspace:  ws,
+					Provider:   prov,
+					Charters:   tc.charters,
+				})
+				if !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("expected secerr.ErrValidation, got %v", err)
+				}
+				if calls.Load() != 0 {
+					t.Fatalf("expected 0 provider invocations on mismatch, got %d", calls.Load())
+				}
+			})
+		}
+	})
 }

@@ -61,6 +61,7 @@ type EstimateJSON struct {
 type EstimateRequest struct {
 	ConfigPath     string
 	Mode           string
+	Kind           string
 	RepoRoot       string
 	Targets        []string
 	DiffSpec       string
@@ -102,6 +103,7 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 
 	panel, err := prepareReviewPanel(ctx, s, reviewPanelOptions{
 		configPath: req.ConfigPath,
+		kind:       req.Kind,
 		sp: stageParams{
 			mode:           req.Mode,
 			targets:        req.Targets,

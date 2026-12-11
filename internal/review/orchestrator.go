@@ -605,7 +605,13 @@ func validateRequest(req Request) error {
 			return fmt.Errorf("%w: duplicate charter id %q", secerr.ErrValidation, c.ID)
 		}
 		seen[c.ID] = struct{}{}
-		if err := ValidateCharterPromptBudget(c, req.Mode); err != nil {
+		if charter.CopyDomainMismatch(c.Targets, req.TargetKind) {
+			return fmt.Errorf(
+				"%w: charter %q (targets=%q) is incompatible with review target kind %q",
+				secerr.ErrValidation, c.ID, c.Targets, req.TargetKind,
+			)
+		}
+		if err := ValidateCharterPromptBudget(c, req.Mode, req.TargetKind); err != nil {
 			return err
 		}
 		rp := resolveRoleProvider(req, c.ID)
@@ -617,7 +623,7 @@ func validateRequest(req Request) error {
 	if _, err := ResolveToolPolicy(req.Mode, accessPolicy, adjRP.Provider.Capabilities().SupportsReadOnlyTools); err != nil {
 		return fmt.Errorf("role %q (%s): %w", adjudicatorRoleID, adjRP.Provider.Name(), err)
 	}
-	if err := ValidateStage4PromptBudget(req.Mode); err != nil {
+	if err := ValidateStage4PromptBudget(req.Mode, req.TargetKind); err != nil {
 		return err
 	}
 	return nil
@@ -781,7 +787,7 @@ func runStage2(
 			}
 
 			invReq := provider.InvokeRequest{
-				SystemPrompt: BuildStage2SystemPrompt(c, req.Mode, rc.ToolsEnabled),
+				SystemPrompt: BuildStage2SystemPrompt(c, req.Mode, rc.ToolsEnabled, req.TargetKind),
 				UserPrompt:   BuildStage2UserPrompt(evCtx, rc.ToolsEnabled),
 				JSONSchema:   schema,
 				ToolPolicy:   rc.ToolPolicy,
@@ -995,7 +1001,7 @@ func runStage3(
 			}
 
 			invReq := provider.InvokeRequest{
-				SystemPrompt: BuildStage3SystemPrompt(c, req.Mode, rc.ToolsEnabled),
+				SystemPrompt: BuildStage3SystemPrompt(c, req.Mode, rc.ToolsEnabled, req.TargetKind),
 				UserPrompt:   userPrompt,
 				JSONSchema:   schema,
 				ToolPolicy:   rc.ToolPolicy,
@@ -1175,7 +1181,7 @@ func runStage4(
 	}
 
 	invReq := provider.InvokeRequest{
-		SystemPrompt: BuildStage4SystemPrompt(req.Mode, rc.ToolsEnabled),
+		SystemPrompt: BuildStage4SystemPrompt(req.Mode, rc.ToolsEnabled, req.TargetKind),
 		UserPrompt:   userPrompt,
 		JSONSchema:   Stage4Schema(),
 		ToolPolicy:   rc.ToolPolicy,

@@ -125,6 +125,7 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 	out, err := r.service().Review(ctx, service.ReviewRequest{
 		ConfigPath:     configPath,
 		Mode:           sf.mode,
+		Kind:           plf.kind,
 		RepoRoot:       sf.repoRoot,
 		Targets:        []string(sf.targets),
 		DiffSpec:       sf.diffSpec,

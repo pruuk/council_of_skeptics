@@ -205,8 +205,8 @@ func TestMCPSubprocessStdioSmoke(t *testing.T) {
 	if err := json.Unmarshal([]byte(firstTextContent(t, chartersRes)), &chartersOut); err != nil {
 		t.Fatalf("unmarshal skeptics_list_charters: %v", err)
 	}
-	if len(chartersOut.Charters) != 12 {
-		t.Fatalf("expected 12 built-in charters, got %d", len(chartersOut.Charters))
+	if len(chartersOut.Charters) != 19 {
+		t.Fatalf("expected 19 built-in charters, got %d", len(chartersOut.Charters))
 	}
 
 	// 3. skeptics_estimate

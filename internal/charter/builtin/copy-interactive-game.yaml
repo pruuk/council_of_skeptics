@@ -1,0 +1,29 @@
+id: copy-interactive-game
+name: Game & Interactive Copy Skeptic
+group: specialist
+targets: copy
+mission: Audit game, MUD, and RPG copy for terminal/screen scannability and brevity, preserving player agency, diegetic consistency with game commands and mechanics, tone fit, and replayability across repeated visits.
+key_question: Does this interactive copy scan cleanly on screen, respect player agency, match game mechanics, and hold up on the tenth read?
+exclusions:
+  - Do not critique novel-style chapter structure when reviewing short-form room, item, quest, or UI game copy.
+  - Do not invent game mechanics not supported by the staged text or ruleset.
+activation_signals:
+  - quest
+  - npc
+  - inventory
+  - hud
+  - tooltip
+  - mob
+  - loot
+  - mud
+  - room description
+  - dialogue tree
+  - spawn
+  - quests/
+  - world/
+checklist:
+  - Check terminal and UI scannability — flag walls of text, buried exits/interactables, or wordy tooltips that slow live play.
+  - "Protect player agency: flag interactive text that dictates what the player character feels, thinks, or chooses without player input."
+  - Verify diegetic consistency between prose descriptions and actual commands, exits, items, NPC states, or mechanics referenced in the copy.
+  - "Audit replayability: flag overly cute jokes, melodramatic flourishes, or one-time surprises embedded in repeatable room/combat/loot text that will grate on repeated visits."
+  - Check tone and register consistency across quest prompts, NPC dialogue trees, and system/HUD feedback.

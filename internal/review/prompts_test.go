@@ -1,8 +1,12 @@
 package review
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -251,8 +255,8 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBuiltins: %v", err)
 	}
-	if len(builtins) != 12 {
-		t.Fatalf("expected 12 embedded charters, got %d", len(builtins))
+	if len(builtins) != 19 {
+		t.Fatalf("expected 19 embedded charters, got %d", len(builtins))
 	}
 
 	s2Schema := Stage2Schema()
@@ -260,26 +264,32 @@ func TestClaudeFlagBudgetGuard(t *testing.T) {
 	s4Schema := Stage4Schema()
 
 	for _, c := range builtins {
+		tk := charter.TargetCode
+		if c.Targets == charter.TargetCopy {
+			tk = charter.TargetCopy
+		}
 		for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
-			if err := ValidateCharterPromptBudget(c, mode); err != nil {
-				t.Errorf("ValidateCharterPromptBudget(%s, %s) failed: %v", c.ID, mode, err)
+			if err := ValidateCharterPromptBudget(c, mode, tk); err != nil {
+				t.Errorf("ValidateCharterPromptBudget(%s, %s, %s) failed: %v", c.ID, mode, tk, err)
 			}
 		}
 	}
 
-	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
-		if err := ValidateStage4PromptBudget(mode); err != nil {
-			t.Errorf("ValidateStage4PromptBudget(%s) failed: %v", mode, err)
-		}
-		for _, tools := range []bool{false, true} {
-			p4 := BuildStage4SystemPrompt(mode, tools)
-			if total := len(p4) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
-				t.Errorf("Stage 4 (mode=%s, tools=%v): SystemPrompt(%d) + Schema(%d) = %d > MaxClaudeFlagBytes(%d)",
-					mode, tools, len(p4), len(s4Schema), total, provider.MaxClaudeFlagBytes)
+	for _, tk := range []charter.TargetKind{charter.TargetCode, charter.TargetCopy} {
+		for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+			if err := ValidateStage4PromptBudget(mode, tk); err != nil {
+				t.Errorf("ValidateStage4PromptBudget(%s, %s) failed: %v", mode, tk, err)
+			}
+			for _, tools := range []bool{false, true} {
+				p4 := BuildStage4SystemPrompt(mode, tools, tk)
+				if total := len(p4) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
+					t.Errorf("Stage 4 (mode=%s, tools=%v, targetKind=%s): SystemPrompt(%d) + Schema(%d) = %d > MaxClaudeFlagBytes(%d)",
+						mode, tools, tk, len(p4), len(s4Schema), total, provider.MaxClaudeFlagBytes)
+				}
 			}
 		}
 	}
-	if err := ValidateStage4PromptBudget(evidence.Mode("invalid")); !errors.Is(err, secerr.ErrValidation) {
+	if err := ValidateStage4PromptBudget(evidence.Mode("invalid"), charter.TargetCode); !errors.Is(err, secerr.ErrValidation) {
 		t.Errorf("ValidateStage4PromptBudget(invalid) expected ErrValidation, got %v", err)
 	}
 
@@ -314,20 +324,20 @@ func TestValidateCharterPromptBudget_Boundaries(t *testing.T) {
 
 	// Stage 2 exact boundary (use the longest Stage 2/3 CAR variant so Mission padding hits exact MaxClaudeFlagBytes).
 	s2Base := max(
-		len(BuildStage2SystemPrompt(base, evidence.ModeCAR, false))+len(Stage2Schema()),
-		len(BuildStage2SystemPrompt(base, evidence.ModeCAR, true))+len(Stage2Schema()),
-		len(BuildStage3SystemPrompt(base, evidence.ModeCAR, false))+len(Stage3Schema()),
-		len(BuildStage3SystemPrompt(base, evidence.ModeCAR, true))+len(Stage3Schema()),
+		len(BuildStage2SystemPrompt(base, evidence.ModeCAR, false, charter.TargetCode))+len(Stage2Schema()),
+		len(BuildStage2SystemPrompt(base, evidence.ModeCAR, true, charter.TargetCode))+len(Stage2Schema()),
+		len(BuildStage3SystemPrompt(base, evidence.ModeCAR, false, charter.TargetCode))+len(Stage3Schema()),
+		len(BuildStage3SystemPrompt(base, evidence.ModeCAR, true, charter.TargetCode))+len(Stage3Schema()),
 	)
 	padExact := provider.MaxClaudeFlagBytes - s2Base
 	exactS2 := base
 	exactS2.Mission = "m" + strings.Repeat("a", padExact)
-	if err := ValidateCharterPromptBudget(exactS2, evidence.ModeCAR); err != nil {
+	if err := ValidateCharterPromptBudget(exactS2, evidence.ModeCAR, charter.TargetCode); err != nil {
 		t.Fatalf("expected exact MaxClaudeFlagBytes prompt+schema to pass, got: %v", err)
 	}
 	overS2 := base
 	overS2.Mission = "m" + strings.Repeat("a", padExact+1)
-	if err := ValidateCharterPromptBudget(overS2, evidence.ModeCAR); !errors.Is(err, secerr.ErrValidation) {
+	if err := ValidateCharterPromptBudget(overS2, evidence.ModeCAR, charter.TargetCode); !errors.Is(err, secerr.ErrValidation) {
 		t.Fatalf("expected MaxClaudeFlagBytes+1 prompt+schema to fail ErrValidation, got: %v", err)
 	}
 
@@ -335,18 +345,18 @@ func TestValidateCharterPromptBudget_Boundaries(t *testing.T) {
 	withOne := base
 	withOne.Stage3Guidance = "x"
 	s3WithOne := max(
-		len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, false))+len(Stage3Schema()),
-		len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, true))+len(Stage3Schema()),
+		len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, false, charter.TargetCode))+len(Stage3Schema()),
+		len(BuildStage3SystemPrompt(withOne, evidence.ModeCAR, true, charter.TargetCode))+len(Stage3Schema()),
 	)
 	padS3 := provider.MaxClaudeFlagBytes - s3WithOne
 	exactS3 := base
 	exactS3.Stage3Guidance = "x" + strings.Repeat("g", padS3)
-	if err := ValidateCharterPromptBudget(exactS3, evidence.ModeCAR); err != nil {
+	if err := ValidateCharterPromptBudget(exactS3, evidence.ModeCAR, charter.TargetCode); err != nil {
 		t.Fatalf("expected exact MaxClaudeFlagBytes Stage 3 prompt+schema to pass, got: %v", err)
 	}
 	overS3 := base
 	overS3.Stage3Guidance = "x" + strings.Repeat("g", padS3+1)
-	if err := ValidateCharterPromptBudget(overS3, evidence.ModeCAR); !errors.Is(err, secerr.ErrValidation) {
+	if err := ValidateCharterPromptBudget(overS3, evidence.ModeCAR, charter.TargetCode); !errors.Is(err, secerr.ErrValidation) {
 		t.Fatalf("expected MaxClaudeFlagBytes+1 Stage 3 prompt+schema to fail ErrValidation, got: %v", err)
 	}
 }
@@ -363,10 +373,10 @@ func TestStage2And4PromptCalibrationRules(t *testing.T) {
 		prompt       string
 		toolsEnabled bool
 	}{
-		{"stage2 BAR", BuildStage2SystemPrompt(c, evidence.ModeBAR, false), false},
-		{"stage2 CAR tools", BuildStage2SystemPrompt(c, evidence.ModeCAR, true), true},
-		{"stage4 BAR", BuildStage4SystemPrompt(evidence.ModeBAR, false), false},
-		{"stage4 CAR tools", BuildStage4SystemPrompt(evidence.ModeCAR, true), true},
+		{"stage2 BAR", BuildStage2SystemPrompt(c, evidence.ModeBAR, false, charter.TargetCode), false},
+		{"stage2 CAR tools", BuildStage2SystemPrompt(c, evidence.ModeCAR, true, charter.TargetCode), true},
+		{"stage4 BAR", BuildStage4SystemPrompt(evidence.ModeBAR, false, charter.TargetCode), false},
+		{"stage4 CAR tools", BuildStage4SystemPrompt(evidence.ModeCAR, true, charter.TargetCode), true},
 	}
 
 	for _, tc := range cases {
@@ -396,8 +406,8 @@ func TestPromptRequirementMatrixAndBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBuiltins: %v", err)
 	}
-	if len(builtins) != 12 {
-		t.Fatalf("expected 12 built-in charters, got %d", len(builtins))
+	if len(builtins) != 19 {
+		t.Fatalf("expected 19 built-in charters, got %d", len(builtins))
 	}
 	sampleCharter := builtins[0]
 
@@ -413,11 +423,11 @@ func TestPromptRequirementMatrixAndBudget(t *testing.T) {
 	buildPrompt := func(stage string, mode evidence.Mode, tools bool) string {
 		switch stage {
 		case "stage2":
-			return BuildStage2SystemPrompt(sampleCharter, mode, tools)
+			return BuildStage2SystemPrompt(sampleCharter, mode, tools, charter.TargetCode)
 		case "stage3":
-			return BuildStage3SystemPrompt(sampleCharter, mode, tools)
+			return BuildStage3SystemPrompt(sampleCharter, mode, tools, charter.TargetCode)
 		case "stage4":
-			return BuildStage4SystemPrompt(mode, tools)
+			return BuildStage4SystemPrompt(mode, tools, charter.TargetCode)
 		default:
 			t.Fatalf("unknown stage %q", stage)
 			return ""
@@ -505,15 +515,21 @@ func TestPromptRequirementMatrixAndBudget(t *testing.T) {
 		})
 	}
 
-	// Verify 24 KiB budget across all 12 built-in charters (Stage 2 + Stage 3) and Stage 4 in BAR and CAR.
+	// Verify 24 KiB budget across all 19 built-in charters (Stage 2 + Stage 3) and Stage 4 in BAR and CAR.
 	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
 		for _, c := range builtins {
-			if err := ValidateCharterPromptBudget(c, mode); err != nil {
-				t.Errorf("charter %s (%s) exceeded 24 KiB budget: %v", c.ID, mode, err)
+			tk := charter.TargetCode
+			if c.Targets == charter.TargetCopy {
+				tk = charter.TargetCopy
+			}
+			if err := ValidateCharterPromptBudget(c, mode, tk); err != nil {
+				t.Errorf("charter %s (%s, %s) exceeded 24 KiB budget: %v", c.ID, mode, tk, err)
 			}
 		}
-		if err := ValidateStage4PromptBudget(mode); err != nil {
-			t.Errorf("stage4 (%s) exceeded 24 KiB budget: %v", mode, err)
+		for _, tk := range []charter.TargetKind{charter.TargetCode, charter.TargetCopy} {
+			if err := ValidateStage4PromptBudget(mode, tk); err != nil {
+				t.Errorf("stage4 (%s, %s) exceeded 24 KiB budget: %v", mode, tk, err)
+			}
 		}
 	}
 }
@@ -546,11 +562,11 @@ func TestM11TruncationCalibrationAndMergeHygieneMatrix(t *testing.T) {
 	buildPrompt := func(stage string, mode evidence.Mode, tools bool) string {
 		switch stage {
 		case "stage2":
-			return BuildStage2SystemPrompt(sampleCharter, mode, tools)
+			return BuildStage2SystemPrompt(sampleCharter, mode, tools, charter.TargetCode)
 		case "stage3":
-			return BuildStage3SystemPrompt(sampleCharter, mode, tools)
+			return BuildStage3SystemPrompt(sampleCharter, mode, tools, charter.TargetCode)
 		case "stage4":
-			return BuildStage4SystemPrompt(mode, tools)
+			return BuildStage4SystemPrompt(mode, tools, charter.TargetCode)
 		default:
 			t.Fatalf("unknown stage %q", stage)
 			return ""
@@ -720,15 +736,222 @@ func TestBuildManifestSummary_PromptSourceAndStage4UnansweredQuestions(t *testin
 	}
 
 	// Stage 4 system prompt must mention unanswered_task_questions and remain <= 24 KiB.
-	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
-		for _, tools := range []bool{false, true} {
-			p4 := BuildStage4SystemPrompt(mode, tools)
-			if !strings.Contains(p4, "unanswered_task_questions") {
-				t.Fatalf("BuildStage4SystemPrompt(%s, tools=%v) missing unanswered_task_questions guidance", mode, tools)
+	for _, tk := range []charter.TargetKind{charter.TargetCode, charter.TargetCopy} {
+		for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+			for _, tools := range []bool{false, true} {
+				p4 := BuildStage4SystemPrompt(mode, tools, tk)
+				if !strings.Contains(p4, "unanswered_task_questions") {
+					t.Fatalf("BuildStage4SystemPrompt(%s, tools=%v, targetKind=%s) missing unanswered_task_questions guidance", mode, tools, tk)
+				}
+			}
+			if err := ValidateStage4PromptBudget(mode, tk); err != nil {
+				t.Fatalf("ValidateStage4PromptBudget(%s, %s) failed: %v", mode, tk, err)
 			}
 		}
-		if err := ValidateStage4PromptBudget(mode); err != nil {
-			t.Fatalf("ValidateStage4PromptBudget(%s) failed: %v", mode, err)
+	}
+}
+
+// TestCodeSpecPrompts_ByteIdenticalToPreM15Golden guards against unintended
+// drift in code/spec prompts by comparing against golden snapshots captured
+// from pre-M15 commit af4d06c.
+func TestCodeSpecPrompts_ByteIdenticalToPreM15Golden(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	var secCharter charter.Charter
+	found := false
+	for _, c := range builtins {
+		if c.ID == "security-abuse" {
+			secCharter = c
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("security-abuse built-in charter not found")
+	}
+
+	targetKinds := []charter.TargetKind{"", charter.TargetCode, charter.TargetSpec}
+	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+		for _, tools := range []bool{false, true} {
+			suffix := fmt.Sprintf("%s_tools_%v.golden", mode, tools)
+			stages := []struct {
+				name  string
+				file  string
+				build func(tk charter.TargetKind) string
+			}{
+				{
+					name: "stage2",
+					file: "prompts_code_spec_stage2_" + suffix,
+					build: func(tk charter.TargetKind) string {
+						return BuildStage2SystemPrompt(secCharter, mode, tools, tk)
+					},
+				},
+				{
+					name: "stage3",
+					file: "prompts_code_spec_stage3_" + suffix,
+					build: func(tk charter.TargetKind) string {
+						return BuildStage3SystemPrompt(secCharter, mode, tools, tk)
+					},
+				},
+				{
+					name: "stage4",
+					file: "prompts_code_spec_stage4_" + suffix,
+					build: func(tk charter.TargetKind) string {
+						return BuildStage4SystemPrompt(mode, tools, tk)
+					},
+				},
+			}
+			for _, st := range stages {
+				want, err := os.ReadFile(filepath.Join("testdata", st.file))
+				if err != nil {
+					t.Fatalf("read golden %s: %v", st.file, err)
+				}
+				for _, tk := range targetKinds {
+					got := st.build(tk)
+					if !bytes.Equal([]byte(got), want) {
+						t.Errorf("%s (mode=%s, tools=%v, targetKind=%q) diverged from pre-M15 golden %s (got %d bytes, want %d bytes)",
+							st.name, mode, tools, tk, st.file, len(got), len(want))
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestTargetCopyPrompts_EditorialRubricAndNoEngineeringLeakage(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	var copyCharter charter.Charter
+	found := false
+	for _, c := range builtins {
+		if c.ID == "copy-ai-tells" {
+			copyCharter = c
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("copy-ai-tells built-in charter not found")
+	}
+
+	bannedEngineering := []string{
+		"silent data/state corruption",
+		"security boundary flaws",
+		"broken invariants",
+		"shipped/reachable",
+		"repo check command",
+		"Simplification-first",
+		"config knobs",
+	}
+
+	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+		for _, tools := range []bool{false, true} {
+			stages := []struct {
+				name        string
+				prompt      string
+				mustContain []string
+			}{
+				{
+					name:   "stage2",
+					prompt: BuildStage2SystemPrompt(copyCharter, mode, tools, charter.TargetCopy),
+					mustContain: []string{
+						"chapter/section/paragraph",
+						"story-bible/style-guide",
+						"reader",
+						"continuity",
+						"never introduced",
+						"contradicts earlier",
+						"target_text_only",
+						"tier 2",
+						truncationRuleTitle,
+					},
+				},
+				{
+					name:   "stage3",
+					prompt: BuildStage3SystemPrompt(copyCharter, mode, tools, charter.TargetCopy),
+					mustContain: []string{
+						"story-bible/style-guide",
+						"never introduced",
+						"contradicts earlier",
+						"target_text_only",
+						"tier 2",
+						"mandated editorial inventory",
+						"used throughout",
+						"preserve every listed location",
+						truncationRuleTitle,
+						stage3RealFindingIDRule,
+					},
+				},
+				{
+					name:   "stage4",
+					prompt: BuildStage4SystemPrompt(mode, tools, charter.TargetCopy),
+					mustContain: []string{
+						"story-bible",
+						"style-guide",
+						"continuity",
+						"never introduced",
+						"contradicts earlier",
+						"target_text_only",
+						"tier 2",
+						"tier 1",
+						"observations",
+						"mandated editorial inventory",
+						"used throughout",
+						"preserve every listed location",
+						truncationRuleTitle,
+						"EXCEPT unstaged-chapter absence claims (which belong in Tier 2) and mandated editorial inventory findings (which default to Tier 3 unless a staged style guide explicitly forbids the pattern)",
+						stage4StrictPartitionRule,
+						stage4ZeroFindingInvariantRule,
+						stage4CoverageAuditRule,
+						stage4TimedOutReviewersRule,
+						stage4UnansweredTaskQuestionsRule,
+					},
+				},
+			}
+
+			for _, st := range stages {
+				t.Run(fmt.Sprintf("%s_%s_tools_%v", st.name, mode, tools), func(t *testing.T) {
+					low := strings.ToLower(st.prompt)
+					for _, banned := range bannedEngineering {
+						if strings.Contains(low, strings.ToLower(banned)) {
+							t.Errorf("%s TargetCopy prompt leaked banned engineering phrase %q:\n%s", st.name, banned, st.prompt)
+						}
+					}
+					for _, req := range st.mustContain {
+						if !strings.Contains(low, strings.ToLower(req)) {
+							t.Errorf("%s TargetCopy prompt missing required editorial rubric token %q:\n%s", st.name, req, st.prompt)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	// Verify shared schema_version: 1 JSON Schema blocks are byte-identical across
+	// repeated calls and independent of targetKind (shared constants in schemas.go).
+	for _, tc := range []struct {
+		name   string
+		schema func() []byte
+	}{
+		{"stage2", Stage2Schema},
+		{"stage3", Stage3Schema},
+		{"stage4", Stage4Schema},
+	} {
+		a := tc.schema()
+		b := tc.schema()
+		if len(a) == 0 {
+			t.Fatalf("%s schema is empty", tc.name)
+		}
+		if !bytes.Equal(a, b) {
+			t.Fatalf("%s schema not byte-identical across calls", tc.name)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(a, &parsed); err != nil {
+			t.Fatalf("%s schema invalid JSON: %v", tc.name, err)
 		}
 	}
 }

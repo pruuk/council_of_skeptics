@@ -1704,6 +1704,7 @@ func TestPreparedReviewToEstimateRequestParity(t *testing.T) {
 		req: service.ReviewRequest{
 			ConfigPath:     "/trusted/skeptics.yaml",
 			Mode:           "car",
+			Kind:           "copy",
 			RepoRoot:       "/workspace/repo",
 			Targets:        []string{"/workspace/repo/spec.md", "/workspace/repo/plan.md"},
 			DiffSpec:       "HEAD~1..HEAD",

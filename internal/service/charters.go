@@ -14,7 +14,7 @@ type ListChartersRequest struct {
 	ConfigPath string
 	RepoRoot   string
 	Mode       string // "", "bar", or "car" ("auto" rejected with ErrValidation)
-	TargetKind string // "", "code", or "spec"
+	TargetKind string // "", "code", "spec", or "copy"
 }
 
 // CharterSummary is the deterministic JSON summary of a built-in or repo-local charter.
@@ -47,8 +47,8 @@ func (s *Service) ListCharters(req ListChartersRequest) (ListChartersResult, err
 	}
 	if req.TargetKind != "" {
 		tk := charter.TargetKind(req.TargetKind)
-		if tk != charter.TargetCode && tk != charter.TargetSpec {
-			return ListChartersResult{}, fmt.Errorf("%w: invalid target_kind %q (must be %q or %q)", secerr.ErrValidation, req.TargetKind, charter.TargetCode, charter.TargetSpec)
+		if tk != charter.TargetCode && tk != charter.TargetSpec && tk != charter.TargetCopy {
+			return ListChartersResult{}, fmt.Errorf("%w: invalid target_kind %q (must be %q, %q, or %q)", secerr.ErrValidation, req.TargetKind, charter.TargetCode, charter.TargetSpec, charter.TargetCopy)
 		}
 	}
 
@@ -109,7 +109,7 @@ func matchesCharterFilter(c charter.Charter, mode string, targetKind charter.Tar
 	case mode != "" && targetKind != "":
 		return c.CompatibleWith(mode, targetKind)
 	case mode != "":
-		return c.CompatibleWith(mode, charter.TargetCode) || c.CompatibleWith(mode, charter.TargetSpec)
+		return c.CompatibleWith(mode, charter.TargetCode) || c.CompatibleWith(mode, charter.TargetSpec) || c.CompatibleWith(mode, charter.TargetCopy)
 	default: // targetKind != ""
 		return c.CompatibleWith(string(evidence.ModeCAR), targetKind) || c.CompatibleWith(string(evidence.ModeBAR), targetKind)
 	}

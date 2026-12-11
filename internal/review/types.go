@@ -388,6 +388,7 @@ type ProgressEvent struct {
 // Request configures an end-to-end Stages 2–4 review execution.
 type Request struct {
 	Mode             evidence.Mode
+	TargetKind       charter.TargetKind
 	AccessPolicy     AccessPolicy
 	TargetSummary    string
 	Workspace        *evidence.StagedWorkspace

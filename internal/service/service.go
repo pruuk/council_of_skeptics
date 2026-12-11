@@ -99,12 +99,13 @@ func (s *Service) ValidateTrustedConfig(configPath string) error {
 type ModeCheckRequest struct {
 	ConfigPath string
 	Mode       string
+	Kind       string
 	RepoRoot   string
 	Targets    []string
 	DiffSpec   string
 }
 
-// ResolveEffectiveMode runs Phase-1 trusted config loading plus estimator.ClassifyInputsWithRepo
+// ResolveEffectiveMode runs Phase-1 trusted config loading plus estimator.ClassifyInputsWithKind
 // to determine whether a call resolves to CAR or BAR.
 func (s *Service) ResolveEffectiveMode(req ModeCheckRequest) (evidence.Mode, error) {
 	if err := validateRepoRoot(req.RepoRoot); err != nil {
@@ -113,7 +114,7 @@ func (s *Service) ResolveEffectiveMode(req ModeCheckRequest) (evidence.Mode, err
 	if err := validateNonBlankSlice("targets", req.Targets); err != nil {
 		return "", err
 	}
-	cls, err := estimator.ClassifyInputsWithRepo(req.Targets, req.DiffSpec, req.RepoRoot)
+	cls, err := estimator.ClassifyInputsWithKind(req.Targets, req.DiffSpec, req.RepoRoot, req.Kind)
 	if err != nil {
 		return "", err
 	}

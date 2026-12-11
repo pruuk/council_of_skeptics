@@ -1,0 +1,16 @@
+id: copy-prose-craft
+name: Copy Prose & Style Craft
+group: core
+targets: copy
+mission: Audit sentence clarity, rhythm, voice distinctiveness, filter words, purple prose, unintended repetition, dialogue naturalness, and strict adherence to any staged style guide or story bible conventions.
+key_question: Does every sentence read with clear, distinctive, natural voice and strictly obey the staged style guide?
+exclusions:
+  - Do not rewrite whole passages when a targeted line edit suffices.
+  - Do not override explicit conventions declared in a staged style guide or story bible.
+  - Do not dismiss mandated copy-ai-tells em-dash inventory findings in Stage 3.
+checklist:
+  - Audit sentence clarity, syntax friction, and tangled modifiers that force the reader to re-read a line.
+  - Flag excessive filter words ("he felt", "she saw", "they noticed", "he realized") that distance the reader from direct sensory action.
+  - Catch purple prose, mixed metaphors, unintended word/phrase echoes within nearby paragraphs, and flat or interchangeable character voices.
+  - Evaluate dialogue for natural cadence, subtext, and attribution clarity (avoiding stiff on-the-nose exposition disguised as speech).
+  - Verify strict compliance with every formatting, terminology, POV, tense, and stylistic rule in any staged style guide.

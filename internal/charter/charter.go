@@ -44,16 +44,23 @@ const (
 	TargetBoth TargetKind = "both"
 	TargetCode TargetKind = "code"
 	TargetSpec TargetKind = "spec"
+	TargetCopy TargetKind = "copy"
 )
 
 // Validate checks that the charter target kind is a supported enum value.
 func (t TargetKind) Validate() error {
 	switch t {
-	case TargetBoth, TargetCode, TargetSpec:
+	case TargetBoth, TargetCode, TargetSpec, TargetCopy:
 		return nil
 	default:
-		return fmt.Errorf("%w: invalid charter targets %q (must be %q, %q, or %q)", secerr.ErrValidation, t, TargetBoth, TargetCode, TargetSpec)
+		return fmt.Errorf("%w: invalid charter targets %q (must be %q, %q, %q, or %q)", secerr.ErrValidation, t, TargetBoth, TargetCode, TargetSpec, TargetCopy)
 	}
+}
+
+// CopyDomainMismatch reports whether charterTargets and targetKind disagree on
+// the editorial copy domain (one is TargetCopy while the other is not).
+func CopyDomainMismatch(charterTargets, targetKind TargetKind) bool {
+	return (charterTargets == TargetCopy) != (targetKind == TargetCopy)
 }
 
 // Charter is the declarative specification for a single adversarial reviewer.
@@ -72,9 +79,13 @@ type Charter struct {
 }
 
 // CompatibleWith reports whether the charter may run for the given review mode
-// ("bar" or "car") and classified review targetKind (TargetSpec or TargetCode).
-// Invalid modes or targetKinds fail closed (return false).
+// ("bar" or "car") and classified review targetKind (TargetSpec, TargetCode, or TargetCopy).
+// Invalid modes or targetKinds fail closed (return false). TargetCopy is strictly
+// isolated from TargetBoth/TargetCode/TargetSpec.
 func (c Charter) CompatibleWith(mode string, targetKind TargetKind) bool {
+	if CopyDomainMismatch(c.Targets, targetKind) {
+		return false
+	}
 	switch mode {
 	case "bar":
 		switch targetKind {
@@ -82,6 +93,8 @@ func (c Charter) CompatibleWith(mode string, targetKind TargetKind) bool {
 			return c.Targets == TargetBoth || c.Targets == TargetSpec
 		case TargetCode:
 			return c.Targets == TargetBoth
+		case TargetCopy:
+			return c.Targets == TargetCopy
 		default:
 			return false
 		}
@@ -91,6 +104,8 @@ func (c Charter) CompatibleWith(mode string, targetKind TargetKind) bool {
 			return c.Targets == TargetBoth || c.Targets == TargetSpec
 		case TargetCode:
 			return c.Targets == TargetBoth || c.Targets == TargetCode
+		case TargetCopy:
+			return c.Targets == TargetCopy
 		default:
 			return false
 		}

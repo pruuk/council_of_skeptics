@@ -156,6 +156,7 @@ type twoPhaseConfigOptions struct {
 	rules          []string
 	targets        []string
 	diffSpec       string
+	kind           string
 }
 
 type loadedConfig struct {
@@ -192,7 +193,7 @@ func loadTwoPhaseConfig(s *Service, opts twoPhaseConfigOptions) (loadedConfig, e
 		recommendedMode evidence.Mode
 	)
 	if opts.modeFallback == fallbackEstimate {
-		cls, err := estimator.ClassifyInputsWithRepo(opts.targets, opts.diffSpec, opts.repoRoot)
+		cls, err := estimator.ClassifyInputsWithKind(opts.targets, opts.diffSpec, opts.repoRoot, opts.kind)
 		if err != nil {
 			return loadedConfig{}, err
 		}
@@ -268,7 +269,15 @@ func loadTwoPhaseConfig(s *Service, opts twoPhaseConfigOptions) (loadedConfig, e
 
 	// Resolve relative cfg.Rules against effectiveRepoRoot ONLY when repo config was
 	// allowed AND the effective mode remains CAR (never after a CAR->BAR downgrade).
-	effectiveRules := append([]string(nil), cfg.Rules...)
+	// For TargetCopy, skip auto-injecting engineering cfg.Rules from repo/user/global
+	// config when the caller passed no explicit opts.rules so engineering rules are
+	// never framed as a story bible / style guide; explicit opts.rules still apply.
+	var effectiveRules []string
+	if targetKind == charter.TargetCopy && len(opts.rules) == 0 {
+		effectiveRules = nil
+	} else {
+		effectiveRules = append([]string(nil), cfg.Rules...)
+	}
 	if allowRepoConfig && effectiveMode == evidence.ModeCAR && len(opts.rules) == 0 && len(effectiveRules) > 0 && effectiveRepoRoot != "" {
 		for i, rp := range effectiveRules {
 			if !filepath.IsAbs(rp) {
@@ -434,6 +443,7 @@ func resolveProviderConfig(cfg config.Config, pp providerParams, getenv func(str
 
 type reviewPanelOptions struct {
 	configPath     string
+	kind           string
 	sp             stageParams
 	pp             providerParams
 	charters       []string
@@ -565,6 +575,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		rules:          opts.sp.rules,
 		targets:        opts.sp.targets,
 		diffSpec:       opts.sp.diffSpec,
+		kind:           opts.kind,
 	})
 	if err != nil {
 		return nil, err
@@ -672,7 +683,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 			return nil, err
 		}
 		for _, rc := range repoCharters {
-			if err := review.ValidateCharterPromptBudget(rc, loaded.effectiveMode); err != nil {
+			if err := review.ValidateCharterPromptBudget(rc, loaded.effectiveMode, rc.Targets); err != nil {
 				return nil, err
 			}
 			repoCharterIDs = append(repoCharterIDs, rc.ID)
@@ -709,6 +720,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 	estRes, err := estimator.Estimate(estimator.Request{
 		Workspace:        ws,
 		OriginalTargets:  opts.sp.targets,
+		RepoRoot:         loaded.effectiveRepoRoot,
 		Mode:             loaded.effectiveMode,
 		RecommendedMode:  loaded.recommendedMode,
 		TargetKind:       loaded.targetKind,
@@ -734,7 +746,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 			_ = ws.Close()
 			return nil, fmt.Errorf("estimator selected unknown charter %q", sel.CharterID)
 		}
-		if err := review.ValidateCharterPromptBudget(c, loaded.effectiveMode); err != nil {
+		if err := review.ValidateCharterPromptBudget(c, loaded.effectiveMode, loaded.targetKind); err != nil {
 			_ = ws.Close()
 			return nil, err
 		}

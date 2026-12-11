@@ -2240,3 +2240,540 @@ func TestEstimate_APIIntegrationContractsNewHTTPSignals(t *testing.T) {
 		}
 	})
 }
+
+func TestValidKindOverridesAndParseKindOverride(t *testing.T) {
+	got := ValidKindOverrides()
+	want := []string{"auto", "code", "spec", "copy"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ValidKindOverrides() = %v, want %v", got, want)
+	}
+	// Mutating returned slice must not affect subsequent calls.
+	got[0] = "mutated"
+	if !reflect.DeepEqual(ValidKindOverrides(), want) {
+		t.Fatalf("ValidKindOverrides() returned shared backing array")
+	}
+
+	for _, raw := range []string{"", "auto", "code", "spec", "copy"} {
+		parsed, err := ParseKindOverride(raw)
+		if err != nil {
+			t.Errorf("ParseKindOverride(%q) unexpected err: %v", raw, err)
+		}
+		if parsed != raw {
+			t.Errorf("ParseKindOverride(%q) = %q, want %q", raw, parsed, raw)
+		}
+	}
+	for _, bad := range []string{"blog", "COPY", "both", " copy", " copy ", " ", "   "} {
+		if _, err := ParseKindOverride(bad); !errors.Is(err, secerr.ErrValidation) {
+			t.Errorf("ParseKindOverride(%q) err = %v, want ErrValidation", bad, err)
+		}
+	}
+}
+
+func TestClassifyInputsWithKind(t *testing.T) {
+	tmp := t.TempDir()
+	mdFile := filepath.Join(tmp, "chapter1.md")
+	goFile := filepath.Join(tmp, "main.go")
+	if err := os.WriteFile(mdFile, []byte("# Chapter 1\n"), 0o600); err != nil {
+		t.Fatalf("write md: %v", err)
+	}
+	if err := os.WriteFile(goFile, []byte("package main\n"), 0o600); err != nil {
+		t.Fatalf("write go: %v", err)
+	}
+
+	// Full matrix: kind in {"", "auto", "code", "spec", "copy", "blog"} x {repo, no repo} x {diff, no diff}
+	type matrixCase struct {
+		name     string
+		targets  []string
+		diffSpec string
+		repoRoot string
+		kind     string
+		wantKind charter.TargetKind
+		wantMode evidence.Mode
+		wantErr  error
+	}
+
+	cases := []matrixCase{
+		// "" parity with ClassifyInputsWithRepo (md & go targets)
+		{"empty_md_norepo_nodiff", []string{mdFile}, "", "", "", charter.TargetSpec, evidence.ModeBAR, nil},
+		{"empty_md_repo_nodiff", []string{mdFile}, "", "/repo", "", charter.TargetSpec, evidence.ModeCAR, nil},
+		{"empty_md_norepo_diff", []string{mdFile}, "working", "", "", charter.TargetCode, evidence.ModeCAR, nil},
+		{"empty_md_repo_diff", []string{mdFile}, "working", "/repo", "", charter.TargetCode, evidence.ModeCAR, nil},
+		{"empty_go_norepo_nodiff_legacy_car_parity", []string{goFile}, "", "", "", charter.TargetCode, evidence.ModeCAR, nil},
+		{"empty_go_repo_nodiff", []string{goFile}, "", "/repo", "", charter.TargetCode, evidence.ModeCAR, nil},
+
+		// "auto" parity with ClassifyInputsWithRepo (md & go targets)
+		{"auto_md_norepo_nodiff", []string{mdFile}, "", "", "auto", charter.TargetSpec, evidence.ModeBAR, nil},
+		{"auto_md_repo_nodiff", []string{mdFile}, "", "/repo", "auto", charter.TargetSpec, evidence.ModeCAR, nil},
+		{"auto_md_norepo_diff", []string{mdFile}, "working", "", "auto", charter.TargetCode, evidence.ModeCAR, nil},
+		{"auto_md_repo_diff", []string{mdFile}, "working", "/repo", "auto", charter.TargetCode, evidence.ModeCAR, nil},
+		{"auto_go_norepo_nodiff_legacy_car_parity", []string{goFile}, "", "", "auto", charter.TargetCode, evidence.ModeCAR, nil},
+		{"auto_go_repo_nodiff", []string{goFile}, "", "/repo", "auto", charter.TargetCode, evidence.ModeCAR, nil},
+
+		// Explicit "code" (uses recommendMode: BAR without repo/diff, CAR with repo or diff)
+		{"code_go_norepo_nodiff", []string{goFile}, "", "", "code", charter.TargetCode, evidence.ModeBAR, nil},
+		{"code_md_norepo_nodiff", []string{mdFile}, "", "", "code", charter.TargetCode, evidence.ModeBAR, nil},
+		{"code_go_repo_nodiff", []string{goFile}, "", "/repo", "code", charter.TargetCode, evidence.ModeCAR, nil},
+		{"code_go_norepo_diff", []string{goFile}, "working", "", "code", charter.TargetCode, evidence.ModeCAR, nil},
+		{"code_go_repo_diff", []string{goFile}, "working", "/repo", "code", charter.TargetCode, evidence.ModeCAR, nil},
+
+		// Explicit "spec" (forbids diff)
+		{"spec_md_norepo_nodiff", []string{mdFile}, "", "", "spec", charter.TargetSpec, evidence.ModeBAR, nil},
+		{"spec_go_norepo_nodiff", []string{goFile}, "", "", "spec", charter.TargetSpec, evidence.ModeBAR, nil},
+		{"spec_md_repo_nodiff", []string{mdFile}, "", "/repo", "spec", charter.TargetSpec, evidence.ModeCAR, nil},
+		{"spec_md_norepo_diff_rejected", []string{mdFile}, "working", "", "spec", "", "", secerr.ErrValidation},
+		{"spec_md_repo_diff_rejected", []string{mdFile}, "working", "/repo", "spec", "", "", secerr.ErrValidation},
+
+		// Explicit "copy" (forbids diff)
+		{"copy_md_norepo_nodiff", []string{mdFile}, "", "", "copy", charter.TargetCopy, evidence.ModeBAR, nil},
+		{"copy_md_repo_nodiff", []string{mdFile}, "", "/repo", "copy", charter.TargetCopy, evidence.ModeCAR, nil},
+		{"copy_md_norepo_diff_rejected", []string{mdFile}, "working", "", "copy", "", "", secerr.ErrValidation},
+		{"copy_md_repo_diff_rejected", []string{mdFile}, "working", "/repo", "copy", "", "", secerr.ErrValidation},
+
+		// Invalid "blog" rejected across all repo/diff combos
+		{"blog_norepo_nodiff_rejected", []string{mdFile}, "", "", "blog", "", "", secerr.ErrValidation},
+		{"blog_repo_nodiff_rejected", []string{mdFile}, "", "/repo", "blog", "", "", secerr.ErrValidation},
+		{"blog_norepo_diff_rejected", []string{mdFile}, "working", "", "blog", "", "", secerr.ErrValidation},
+		{"blog_repo_diff_rejected", []string{mdFile}, "working", "/repo", "blog", "", "", secerr.ErrValidation},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ClassifyInputsWithKind(tc.targets, tc.diffSpec, tc.repoRoot, tc.kind)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ClassifyInputsWithKind() err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ClassifyInputsWithKind() unexpected err: %v", err)
+			}
+			if got.TargetKind != tc.wantKind || got.RecommendedMode != tc.wantMode {
+				t.Fatalf("ClassifyInputsWithKind() = (%q, %q), want (%q, %q)", got.TargetKind, got.RecommendedMode, tc.wantKind, tc.wantMode)
+			}
+
+			// Pin "" and "auto" rows to exact parity with ClassifyInputsWithRepo.
+			if tc.kind == "" || tc.kind == "auto" {
+				legacy, lerr := ClassifyInputsWithRepo(tc.targets, tc.diffSpec, tc.repoRoot)
+				if lerr != nil {
+					t.Fatalf("ClassifyInputsWithRepo() unexpected err: %v", lerr)
+				}
+				if got != legacy {
+					t.Fatalf("parity drift vs ClassifyInputsWithRepo: got %+v, legacy %+v", got, legacy)
+				}
+			}
+		})
+	}
+}
+
+func TestEstimate_TargetCopySelectionAndIsolation(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins(): %v", err)
+	}
+
+	findInAll := func(res Result, id string) (Selection, bool) {
+		if sel, ok := findSelection(res.Selected, id); ok {
+			return sel, true
+		}
+		return findSelection(res.Skipped, id)
+	}
+
+	t.Run("a_novel_chapter_selects_commercial_and_hostile_reader_not_game_or_code", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-chapter1.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("Chapter 1: she looked around the room and picked up the item. The protagonist faced the faction.\n"),
+			},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetCopy,
+			Catalog:      builtins,
+			MaxReviewers: 10, // No slot-cap masking!
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+
+		wantSelected := []string{
+			"copy-ai-tells",
+			"copy-continuity-canon",
+			"copy-narrative-coherence",
+			"copy-prose-craft",
+			"copy-commercial-viability",
+			"copy-hostile-reader",
+		}
+		gotIDs := selectedIDs(res)
+		for _, id := range wantSelected {
+			if !slices.Contains(gotIDs, id) {
+				t.Errorf("expected %q in selected, got %v", id, gotIDs)
+			}
+		}
+		if len(gotIDs) != len(wantSelected) {
+			t.Errorf("selected len = %d (%v), want %d (%v)", len(gotIDs), gotIDs, len(wantSelected), wantSelected)
+		}
+		if _, ok := findSelection(res.Selected, "copy-interactive-game"); ok {
+			t.Fatalf("copy-interactive-game must NOT be selected on novel chapter; selected=%v", gotIDs)
+		}
+		if gameSel, ok := findInAll(res, "copy-interactive-game"); !ok {
+			t.Fatalf("expected copy-interactive-game in Skipped")
+		} else if len(gameSel.MatchedSignals) != 0 {
+			t.Fatalf("copy-interactive-game must have zero matched signals on novel chapter, got %v", gameSel.MatchedSignals)
+		}
+		for _, sel := range res.Selected {
+			if !strings.HasPrefix(sel.CharterID, "copy-") {
+				t.Errorf("non-copy charter %q leaked into TargetCopy selection", sel.CharterID)
+			}
+		}
+	})
+
+	t.Run("b_dogmud_game_copy_selects_interactive_game_only", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-tavern.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("The grizzled tavern NPC offers a quest to recover a stolen iron sword for your inventory.\n"),
+			},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetCopy,
+			Catalog:      builtins,
+			MaxReviewers: 10,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		gotIDs := selectedIDs(res)
+		if _, ok := findSelection(res.Selected, "copy-interactive-game"); !ok {
+			t.Fatalf("expected copy-interactive-game to be selected; got %v", gotIDs)
+		}
+		if _, ok := findSelection(res.Selected, "copy-commercial-viability"); ok {
+			t.Fatalf("copy-commercial-viability must NOT be selected on DOGMud fixture; got %v", gotIDs)
+		}
+		if _, ok := findSelection(res.Selected, "copy-hostile-reader"); ok {
+			t.Fatalf("copy-hostile-reader must NOT be selected on DOGMud fixture; got %v", gotIDs)
+		}
+		if len(gotIDs) != 5 {
+			t.Fatalf("expected 4 Core + copy-interactive-game (5 total), got %v", gotIDs)
+		}
+	})
+
+	t.Run("c_zero_signal_prose_selects_4_core_only", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-scene.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("Rain tapped against the brass window latch while Mara folded the damp map twice.\n"),
+			},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetCopy,
+			Catalog:      builtins,
+			MaxReviewers: 6,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{
+			"copy-ai-tells",
+			"copy-continuity-canon",
+			"copy-narrative-coherence",
+			"copy-prose-craft",
+		}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("zero-signal prose selected %v, want %v", selectedIDs(res), want)
+		}
+	})
+
+	t.Run("d_max_reviewers_2_keeps_copy_ai_tells_first", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-scene.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("Chapter 1 introduces the protagonist and the quest.\n"),
+			},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetCopy,
+			Catalog:      builtins,
+			MaxReviewers: 2,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(): %v", err)
+		}
+		want := []string{"copy-ai-tells", "copy-continuity-canon"}
+		if !reflect.DeepEqual(selectedIDs(res), want) {
+			t.Fatalf("max_reviewers=2 selected %v, want %v", selectedIDs(res), want)
+		}
+	})
+
+	t.Run("e_score_and_repo_tiebreak_ordering", func(t *testing.T) {
+		// Higher score wins slot 5: copy-hostile-reader (later in catalog) matches 3 signals
+		// vs copy-commercial-viability (earlier in catalog) matching 1 signal.
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-draft.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("Chapter 1 expands the lore, faction politics, and backstory of the realm.\n"),
+			},
+		})
+		res, err := Estimate(Request{
+			Workspace:    ws,
+			Mode:         evidence.ModeBAR,
+			TargetKind:   charter.TargetCopy,
+			Catalog:      builtins,
+			MaxReviewers: 5,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(score): %v", err)
+		}
+		got := selectedIDs(res)
+		if len(got) != 5 || got[4] != "copy-hostile-reader" {
+			t.Fatalf("higher-scoring specialist should win slot 5: got %v", got)
+		}
+
+		// Tiebreak: repo-local targets: copy specialist tying a built-in specialist (1 match each) wins slot 5.
+		catalogWithRepo := append([]charter.Charter(nil), builtins...)
+		catalogWithRepo = append(catalogWithRepo, charter.Charter{
+			ID:                "repo-copy-specialist",
+			Name:              "Repo Copy Specialist",
+			Group:             charter.GroupSpecialist,
+			Targets:           charter.TargetCopy,
+			Source:            charter.SourceRepo,
+			Mission:           "Check repo-specific copy rules.",
+			KeyQuestion:       "Does the copy match house conventions?",
+			Exclusions:        []string{"None."},
+			ActivationSignals: []string{"house-lore"},
+			Checklist:         []string{"Verify house conventions."},
+		})
+		wsTie := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-draft.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("Chapter 1 mentions house-lore briefly.\n"),
+			},
+		})
+		resTie, err := Estimate(Request{
+			Workspace:    wsTie,
+			Mode:         evidence.ModeCAR,
+			TargetKind:   charter.TargetCopy,
+			Catalog:      catalogWithRepo,
+			MaxReviewers: 5,
+		})
+		if err != nil {
+			t.Fatalf("Estimate(tiebreak): %v", err)
+		}
+		gotTie := selectedIDs(resTie)
+		if len(gotTie) != 5 || gotTie[4] != "repo-copy-specialist" {
+			t.Fatalf("SourceRepo specialist should win tiebreak on slot 5: got %v", gotTie)
+		}
+	})
+
+	t.Run("f_multiword_and_path_signals", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			origTargets     []string
+			content         string
+			wantSpecialist  string
+			wantSignal      string
+		}{
+			{
+				name:           "room description -> copy-interactive-game",
+				content:        "Draft the room description for the flooded cellar.\n",
+				wantSpecialist: "copy-interactive-game",
+				wantSignal:     "room description",
+			},
+			{
+				name:           "magic system -> copy-hostile-reader",
+				content:        "The magic system relies on resonant glass shards.\n",
+				wantSpecialist: "copy-hostile-reader",
+				wantSignal:     "magic system",
+			},
+			{
+				name:           "query letter -> copy-commercial-viability",
+				content:        "Here is the draft query letter for literary agents.\n",
+				wantSpecialist: "copy-commercial-viability",
+				wantSignal:     "query letter",
+			},
+			{
+				name:           "quests/ path -> copy-interactive-game",
+				origTargets:    []string{"quests/intro.md"},
+				content:        "Rain fell softly on the cobbles.\n",
+				wantSpecialist: "copy-interactive-game",
+				wantSignal:     "quests/",
+			},
+			{
+				name:           "world/ path -> copy-interactive-game",
+				origTargets:    []string{"world/harbor.md"},
+				content:        "Salt spray drifted over the pier.\n",
+				wantSpecialist: "copy-interactive-game",
+				wantSignal:     "world/",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+					role    string
+					content []byte
+				}{
+					"targets/01-copy.md": {
+						role:    evidence.RoleTarget,
+						content: []byte(tc.content),
+					},
+				})
+				res, err := Estimate(Request{
+					Workspace:       ws,
+					Mode:            evidence.ModeBAR,
+					TargetKind:      charter.TargetCopy,
+					Catalog:         builtins,
+					MaxReviewers:    10,
+					OriginalTargets: tc.origTargets,
+				})
+				if err != nil {
+					t.Fatalf("Estimate(): %v", err)
+				}
+				sel, ok := findSelection(res.Selected, tc.wantSpecialist)
+				if !ok {
+					t.Fatalf("expected %q selected, got %v", tc.wantSpecialist, selectedIDs(res))
+				}
+				if !slices.Contains(sel.MatchedSignals, tc.wantSignal) {
+					t.Fatalf("%q matched %v, want signal %q", tc.wantSpecialist, sel.MatchedSignals, tc.wantSignal)
+				}
+			})
+		}
+	})
+
+	t.Run("g_incompatible_single_and_mixed_explicit_charters_fail_closed", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-draft.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("Plain prose.\n"),
+			},
+		})
+		badCases := []struct {
+			name       string
+			targetKind charter.TargetKind
+			explicit   []string
+		}{
+			{"security-abuse on copy", charter.TargetCopy, []string{"security-abuse"}},
+			{"copy-ai-tells on spec", charter.TargetSpec, []string{"copy-ai-tells"}},
+			{"mixed on copy", charter.TargetCopy, []string{"copy-ai-tells", "security-abuse"}},
+			{"mixed on spec", charter.TargetSpec, []string{"copy-ai-tells", "security-abuse"}},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := Estimate(Request{
+					Workspace:        ws,
+					Mode:             evidence.ModeBAR,
+					TargetKind:       tc.targetKind,
+					Catalog:          builtins,
+					MaxReviewers:     6,
+					ExplicitCharters: tc.explicit,
+				})
+				if !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("Estimate(%s) err = %v, want ErrValidation", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("h_target_copy_sanitizes_host_paths_while_preserving_in_repo_relative_segments", func(t *testing.T) {
+		ws := makeSyntheticWorkspace(t, evidence.ModeBAR, map[string]struct {
+			role    string
+			content []byte
+		}{
+			"targets/01-ch1.md": {
+				role:    evidence.RoleTarget,
+				content: []byte("Rain tapped against the brass window latch while Mara folded the damp map twice.\n"),
+			},
+		})
+
+		// Negative tests: absolute host paths outside any repo (POSIX and Windows)
+		// must NOT trigger copy-interactive-game or leak host ancestor dirs into SignalContexts.
+		for _, hostTarget := range []string{"/home/alice/world/ch1.md", `C:\Users\alice\world\ch1.md`} {
+			res, err := Estimate(Request{
+				Workspace:       ws,
+				OriginalTargets: []string{hostTarget},
+				Mode:            evidence.ModeBAR,
+				TargetKind:      charter.TargetCopy,
+				Catalog:         builtins,
+				MaxReviewers:    10,
+			})
+			if err != nil {
+				t.Fatalf("Estimate(%q): %v", hostTarget, err)
+			}
+			if _, ok := findSelection(res.Selected, "copy-interactive-game"); ok {
+				t.Fatalf("host path %q must NOT activate copy-interactive-game; selected=%v", hostTarget, selectedIDs(res))
+			}
+			for _, sc := range res.SignalContexts {
+				if strings.Contains(sc.Context, "/home/alice/world") || strings.Contains(sc.Context, "Users/alice/world") {
+					t.Fatalf("host path %q leaked into SignalContexts: %+v", hostTarget, sc)
+				}
+			}
+		}
+
+		// Positive tests: repo-relative quests/goblin.md and absolute path inside RepoRoot
+		// MUST still select copy-interactive-game without leaking host ancestor dirs.
+		posCases := []struct {
+			name     string
+			repoRoot string
+			target   string
+		}{
+			{"repo_relative", "", "quests/goblin.md"},
+			{"abs_inside_posix_repo", "/home/alice/mygame", "/home/alice/mygame/quests/goblin.md"},
+			{"abs_inside_windows_repo", `C:\Users\alice\mygame`, `C:\Users\alice\mygame\quests\goblin.md`},
+		}
+		for _, tc := range posCases {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := Estimate(Request{
+					Workspace:       ws,
+					OriginalTargets: []string{tc.target},
+					RepoRoot:        tc.repoRoot,
+					Mode:            evidence.ModeCAR,
+					TargetKind:      charter.TargetCopy,
+					Catalog:         builtins,
+					MaxReviewers:    10,
+				})
+				if err != nil {
+					t.Fatalf("Estimate(%s): %v", tc.name, err)
+				}
+				sel, ok := findSelection(res.Selected, "copy-interactive-game")
+				if !ok {
+					t.Fatalf("%s: expected copy-interactive-game selected, got %v", tc.name, selectedIDs(res))
+				}
+				if !slices.Contains(sel.MatchedSignals, "quests/") {
+					t.Fatalf("%s: expected quests/ in MatchedSignals, got %v", tc.name, sel.MatchedSignals)
+				}
+				for _, sc := range res.SignalContexts {
+					if strings.Contains(sc.Context, "/home/alice/mygame") || strings.Contains(sc.Context, "Users/alice/mygame") {
+						t.Fatalf("%s: host repo root leaked into SignalContexts: %+v", tc.name, sc)
+					}
+				}
+			})
+		}
+	})
+}

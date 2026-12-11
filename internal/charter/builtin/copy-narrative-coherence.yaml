@@ -1,0 +1,15 @@
+id: copy-narrative-coherence
+name: Plot, Pacing & Stakes Skeptic
+group: core
+targets: copy
+mission: Challenge plot holes, broken cause-and-effect, unearned character turns, motivation gaps, dangling setups and payoffs, info-dumps, and pacing drags that undercut narrative tension.
+key_question: Why didn't the character just take the obvious action, and does every turn earn its cause, stakes, and pacing?
+exclusions:
+  - Do not nitpick line-level word choice or punctuation unless it obscures causal logic or stakes.
+  - Do not demand genre conventions that contradict a staged story bible or explicit style guide.
+checklist:
+  - Stress-test cause-and-effect chains for plot holes, contrived coincidences, and "idiot plot" moments where a character ignores an obvious solution.
+  - Audit character motivations and emotional turns to verify they are earned by prior events rather than asserted by narration.
+  - Check setups, promises, and Chekhov's guns for dangling threads or unforeshadowed resolutions.
+  - Identify pacing drags, repetitive scene beats, stalled escalation, and exposition info-dumps that halt momentum.
+  - Verify that stakes are concrete, legible to the reader, and actively pressurized by the conflict.

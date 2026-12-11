@@ -1,0 +1,15 @@
+id: copy-continuity-canon
+name: Continuity & World-Bible Auditor
+group: core
+targets: copy
+mission: Track objects, characters, names, physical descriptions, locations, timelines, spatial logic, inventory/item states, and world rules across scenes and chapters and against any staged story bible or style guide rules to catch concrete contradictions.
+key_question: Does any object, character, timeline, spatial detail, or world rule contradict earlier staged text or the story bible?
+exclusions:
+  - Do not critique subjective prose rhythm or commercial marketability unless a wording error creates a factual continuity contradiction.
+  - Do not assert that an element was "never introduced" in unstaged chapters as a Tier 1 defect; cap unverified unstaged-chapter absence claims at Tier 2 (concerns).
+checklist:
+  - Track recurring objects, weapons, clothing, and inventory items for material, color, count, possession, and state contradictions across scenes and chapters.
+  - Verify character names, physical traits, injuries, knowledge boundaries, and presence/absence in each scene (catching absent characters speaking or characters knowing unrevealed facts).
+  - Check timeline progression, travel durations, day/night cycles, weather, and spatial geometry (doors, layouts, relative positions) for impossible transitions.
+  - Cross-check every world rule, magic/system constraint, faction title, and historical fact against any staged story bible or ruleset.
+  - Cite exact passages from both contradicting locations (or the staged text and staged story bible section) in evidence.

@@ -226,6 +226,14 @@ func TestToolsListSchemaAndForbiddenFields(t *testing.T) {
 				if !strings.Contains(desc, "bar") || !strings.Contains(desc, "car") {
 					t.Fatalf("skeptics_list_charters mode description should explicitly state bar/car, got: %q", desc)
 				}
+				tkProp, ok := props["target_kind"].(map[string]any)
+				if !ok {
+					t.Fatalf("skeptics_list_charters missing target_kind property")
+				}
+				wantTK := []any{"code", "spec", "copy"}
+				if !reflect.DeepEqual(tkProp["enum"], wantTK) {
+					t.Fatalf("skeptics_list_charters target_kind enum = %#v, want %#v", tkProp["enum"], wantTK)
+				}
 			}
 			if tool.Name == "skeptics_get_review" {
 				waitProp, _ := props["wait_seconds"].(map[string]any)
@@ -251,6 +259,16 @@ func TestToolsListSchemaAndForbiddenFields(t *testing.T) {
 				rdDesc, _ := reportDirProp["description"].(string)
 				if !strings.Contains(strings.ToLower(rdDesc), "repo") {
 					t.Fatalf("%s report_dir description should document repo-relative resolution, got: %q", tool.Name, rdDesc)
+				}
+			}
+			if tool.Name == "skeptics_start_review" || tool.Name == "skeptics_review" || tool.Name == "skeptics_estimate" {
+				kindProp, ok := props["kind"].(map[string]any)
+				if !ok {
+					t.Fatalf("%s missing kind schema property", tool.Name)
+				}
+				wantKinds := []any{"auto", "code", "spec", "copy"}
+				if !reflect.DeepEqual(kindProp["enum"], wantKinds) {
+					t.Fatalf("%s kind enum = %#v, want %#v", tool.Name, kindProp["enum"], wantKinds)
 				}
 			}
 			if tool.Name == "skeptics_estimate" {
@@ -537,7 +555,7 @@ checklist:
 	env := startInMemoryTestServer(t, Config{Roots: []string{allowedRoot}}, isolatedService())
 	ctx := context.Background()
 
-	// 1. Built-ins only (12 charters).
+	// 1. Built-ins only (19 charters).
 	res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "skeptics_list_charters",
 		Arguments: map[string]any{},
@@ -549,8 +567,17 @@ checklist:
 	if err := json.Unmarshal([]byte(firstText(t, res)), &listRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Charters) != 12 {
-		t.Fatalf("expected 12 built-in charters, got %d", len(listRes.Charters))
+	if len(listRes.Charters) != 19 {
+		t.Fatalf("expected 19 built-in charters, got %d", len(listRes.Charters))
+	}
+	copyBuiltins := 0
+	for _, c := range listRes.Charters {
+		if strings.HasPrefix(c.ID, "copy-") {
+			copyBuiltins++
+		}
+	}
+	if copyBuiltins != 7 {
+		t.Fatalf("expected 7 copy-* built-in charters in unfiltered list, got %d", copyBuiltins)
 	}
 
 	// 2. CAR repo charters loaded when repo is inside --root and mode is car.
@@ -622,8 +649,29 @@ checklist:
 		t.Fatal("expected spec-compatible charters")
 	}
 	for _, c := range specList.Charters {
-		if c.Targets == "code" {
-			t.Fatalf("code-only charter %q returned for target_kind=spec", c.ID)
+		if c.Targets == "code" || c.Targets == "copy" {
+			t.Fatalf("incompatible charter %q (targets=%q) returned for target_kind=spec", c.ID, c.Targets)
+		}
+	}
+
+	// 5b. Filtering by target_kind: "copy".
+	res, err = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "skeptics_list_charters",
+		Arguments: map[string]any{"target_kind": "copy"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("list target_kind=copy failed: err=%v res=%+v", err, res)
+	}
+	var copyList service.ListChartersResult
+	if err := json.Unmarshal([]byte(firstText(t, res)), &copyList); err != nil {
+		t.Fatal(err)
+	}
+	if len(copyList.Charters) != 7 {
+		t.Fatalf("expected 7 copy charters for target_kind=copy, got %d", len(copyList.Charters))
+	}
+	for _, c := range copyList.Charters {
+		if c.Targets != "copy" || !strings.HasPrefix(c.ID, "copy-") {
+			t.Fatalf("non-copy charter %q (targets=%q) returned for target_kind=copy", c.ID, c.Targets)
 		}
 	}
 
@@ -1723,6 +1771,112 @@ func TestMCPFocusPathsForwarding(t *testing.T) {
 		mu.Unlock()
 		if !reflect.DeepEqual(got, wantFocus) {
 			t.Fatalf("skeptics_estimate FocusPaths = %v, want %v", got, wantFocus)
+		}
+	})
+}
+
+func TestMCPKindForwarding(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		gotStartKind    string
+		gotReviewKind   string
+		gotEstimateKind string
+	)
+
+	startDone := make(chan struct{}, 1)
+	fb := &fakeBackend{
+		reviewFn: func(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			mu.Lock()
+			if req.Task == "async-start" {
+				gotStartKind = req.Kind
+				select {
+				case startDone <- struct{}{}:
+				default:
+				}
+			} else {
+				gotReviewKind = req.Kind
+			}
+			mu.Unlock()
+			return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"}}, nil
+		},
+		estimateFn: func(_ context.Context, req service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
+			mu.Lock()
+			gotEstimateKind = req.Kind
+			mu.Unlock()
+			return service.EstimateJSON{Mode: "bar", TargetKind: "copy", Provider: "mock"}, nil
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+
+	t.Run("skeptics_start_review", func(t *testing.T) {
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_start_review",
+			Arguments: map[string]any{
+				"kind": "copy",
+				"task": "async-start",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_start_review returned tool error: %s", firstText(t, res))
+		}
+		select {
+		case <-startDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for async review backend call")
+		}
+		mu.Lock()
+		got := gotStartKind
+		mu.Unlock()
+		if got != "copy" {
+			t.Fatalf("skeptics_start_review Kind = %q, want %q", got, "copy")
+		}
+	})
+
+	t.Run("skeptics_review", func(t *testing.T) {
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_review",
+			Arguments: map[string]any{
+				"kind": "copy",
+				"task": "sync-review",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_review returned tool error: %s", firstText(t, res))
+		}
+		mu.Lock()
+		got := gotReviewKind
+		mu.Unlock()
+		if got != "copy" {
+			t.Fatalf("skeptics_review Kind = %q, want %q", got, "copy")
+		}
+	})
+
+	t.Run("skeptics_estimate", func(t *testing.T) {
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"kind": "copy",
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_estimate returned tool error: %s", firstText(t, res))
+		}
+		mu.Lock()
+		got := gotEstimateKind
+		mu.Unlock()
+		if got != "copy" {
+			t.Fatalf("skeptics_estimate Kind = %q, want %q", got, "copy")
 		}
 	})
 }
