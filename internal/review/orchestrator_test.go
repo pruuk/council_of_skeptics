@@ -4803,3 +4803,173 @@ func TestRun_RuleAliasesPopulatedAndOmittedWhenEmpty(t *testing.T) {
 		}
 	})
 }
+
+func TestRun_Stage4TitleTruncationAndManifestWarnings(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+	charters := testCharters(t, "intent-requirements")
+
+	longTitle := "Missing nil check on session authentication token handler causes unrecoverable panic when downstream proxy strips bearer headers"
+
+	t.Run("A: accepted over-length Stage 4 title emits single O(1) truncation warning", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Missing nil check", "spec.md:3", SeverityHigh, ConfidenceHigh, "security"),
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					item := makeAdjudicatedItem(longTitle, "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001"})
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{item},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(res.Findings) != 1 || !strings.HasSuffix(res.Findings[0].Title, "…") {
+			t.Fatalf("expected truncated finding title, got %+v", res.Findings)
+		}
+		wantWarn := fmt.Sprintf("truncated 1 Stage 4 title(s) exceeding %d runes", MaxTitleRunes)
+		found := 0
+		for _, w := range res.Warnings {
+			if w == wantWarn {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Fatalf("expected %q exactly once in Result.Warnings, got %v", wantWarn, res.Warnings)
+		}
+	})
+
+	t.Run("B: failed Stage 4 attempt 1 over-length title warning does not leak after clean repair", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		var s4Calls atomic.Int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Finding one", "spec.md:3", SeverityHigh, ConfidenceHigh, "security"),
+							makeValidFinding("Finding two", "spec.md:5", SeverityMedium, ConfidenceHigh, "requirements"),
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					call := s4Calls.Add(1)
+					if call == 1 {
+						// Attempt 1: over-length title AND drops F-002 (partition error).
+						item := makeAdjudicatedItem(longTitle, "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001"})
+						return mustJSONString(t, Stage4Output{
+							Findings:      []AdjudicatedItem{item},
+							Concerns:      []AdjudicatedItem{},
+							Observations:  []AdjudicatedItem{},
+							Dismissed:     []DismissedItem{},
+							CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+						}), nil
+					}
+					// Attempt 2 (repair): short valid titles and complete partition.
+					return mustJSONString(t, Stage4Output{
+						Findings: []AdjudicatedItem{
+							makeAdjudicatedItem("Short valid title one", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001"}),
+							makeAdjudicatedItem("Short valid title two", "spec.md:5", SeverityMedium, ConfidenceHigh, []string{"F-002"}),
+						},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if s4Calls.Load() != 2 {
+			t.Fatalf("expected 2 Stage 4 attempts (initial + repair), got %d", s4Calls.Load())
+		}
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "Stage 4 title(s)") {
+				t.Fatalf("stale Stage 4 truncation warning leaked from failed attempt 1: %v", res.Warnings)
+			}
+		}
+	})
+
+	t.Run("C: Manifest.Warnings propagates exactly once into Result.Warnings", func(t *testing.T) {
+		ws := stageBARWorkspace(t)
+		const sentinel = "focus_paths: 2 path(s) matched no staged files"
+		ws.Manifest.Warnings = []string{sentinel}
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "Verified all requirements; no defects found.",
+						Findings:            []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return mustJSONString(t, Stage4Output{
+						Findings:      []AdjudicatedItem{},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit([]string{"intent-requirements"}, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		count := 0
+		for _, w := range res.Warnings {
+			if w == sentinel {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("expected sentinel %q exactly once in Result.Warnings, got %d (%v)", sentinel, count, res.Warnings)
+		}
+	})
+}

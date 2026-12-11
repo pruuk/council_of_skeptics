@@ -1325,3 +1325,106 @@ func TestPlanCARAndBARIsolationMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceFocusPathsForwardingAndValidation(t *testing.T) {
+	repoDir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(repoDir, "docs", "plan.md"), "# Plan\n\nUpdate web handler.\n")
+	writeTestFile(t, filepath.Join(repoDir, "internal", "web", "hub.go"), "package web\n\nfunc Hub() {}\n")
+	writeTestFile(t, filepath.Join(repoDir, "a_filler.go"), "package filler\n")
+
+	t.Run("Review forwards FocusPaths to evidence.Stage and propagates unmatched warning", func(t *testing.T) {
+		svc := newTestService(t)
+		charters := []string{"intent-requirements"}
+		var rec *recordingFakeProvider
+		svc.ProviderFactory = func(cfg provider.ProviderConfig) (provider.Provider, error) {
+			rec = &recordingFakeProvider{
+				name:  cfg.Provider,
+				caps:  provider.Capabilities{SupportsReadOnlyTools: false},
+				inner: provider.NewMockProvider(*DefaultReviewMockConfig(func() []string { return charters })),
+			}
+			return rec, nil
+		}
+
+		out, err := svc.Review(context.Background(), ReviewRequest{
+			Profile:    "ci",
+			Mode:       "car",
+			RepoRoot:   repoDir,
+			Targets:    []string{specFile},
+			FocusPaths: []string{"internal/web", "internal/does_not_exist"},
+			Charters:   charters,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		if rec == nil || len(rec.Requests()) == 0 {
+			t.Fatalf("expected recorded provider requests")
+		}
+		stage2Prompt := rec.Requests()[0].UserPrompt
+		idxHub := strings.Index(stage2Prompt, "repo/internal/web/hub.go")
+		idxFiller := strings.Index(stage2Prompt, "repo/a_filler.go")
+		if idxHub < 0 || idxFiller < 0 || idxHub >= idxFiller {
+			t.Fatalf("expected repo/internal/web/hub.go to be staged BEFORE repo/a_filler.go in Stage 2 inline pack (idxHub=%d, idxFiller=%d)", idxHub, idxFiller)
+		}
+		foundWarn := false
+		for _, w := range out.Result.Warnings {
+			if strings.Contains(w, "focus_paths") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected unmatched focus_paths warning in Review Result.Warnings, got %v", out.Result.Warnings)
+		}
+	})
+
+	t.Run("Estimate forwards FocusPaths to evidence.Stage and surfaces Manifest.Warnings", func(t *testing.T) {
+		svc := newTestService(t)
+		est, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile:    "ci",
+			Mode:       "car",
+			RepoRoot:   repoDir,
+			Targets:    []string{specFile},
+			FocusPaths: []string{"internal/web", "internal/does_not_exist"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate failed: %v", err)
+		}
+		foundWarn := false
+		for _, w := range est.Warnings {
+			if strings.Contains(w, "focus_paths") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected unmatched focus_paths warning in EstimateJSON.Warnings, got %v", est.Warnings)
+		}
+	})
+
+	t.Run("Estimate rejects FocusPaths in BAR mode with ErrValidation", func(t *testing.T) {
+		svc := newTestService(t)
+		_, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile:    "ci",
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			FocusPaths: []string{"internal/web"},
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for focus_paths in BAR mode, got %v", err)
+		}
+	})
+
+	t.Run("Estimate rejects traversal FocusPaths with ErrTrustBoundary", func(t *testing.T) {
+		svc := newTestService(t)
+		_, err := svc.Estimate(context.Background(), EstimateRequest{
+			Profile:    "ci",
+			Mode:       "car",
+			RepoRoot:   repoDir,
+			Targets:    []string{specFile},
+			FocusPaths: []string{"../escape.go"},
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("expected ErrTrustBoundary for traversal focus_paths, got %v", err)
+		}
+	})
+}

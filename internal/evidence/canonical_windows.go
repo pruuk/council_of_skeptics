@@ -85,7 +85,3 @@ func normalizeWindowsFinalPath(raw, origPath string) (string, error) {
 	}
 	return filepath.Clean(raw), nil
 }
-
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}

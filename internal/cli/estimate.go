@@ -68,6 +68,7 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 		Targets:        []string(sf.targets),
 		DiffSpec:       sf.diffSpec,
 		Rules:          []string(sf.rules),
+		FocusPaths:     []string(sf.focusPaths),
 		Task:           sf.task,
 		TaskFile:       sf.taskFile,
 		MaxInlineBytes: sf.maxInlineBytes,

@@ -5,15 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
 	"github.com/pruuk/council_of_skeptics/internal/report"
 	"github.com/pruuk/council_of_skeptics/internal/review"
@@ -1708,6 +1711,81 @@ func TestCLILinkedWorktreeEstimateAndReview(t *testing.T) {
 		}
 		if jr.Mode != "car" {
 			t.Fatalf("review mode = %q, want %q", jr.Mode, "car")
+		}
+	})
+}
+
+type capturingCLIService struct {
+	gotReviewReq   service.ReviewRequest
+	gotEstimateReq service.EstimateRequest
+	reviewCalled   bool
+	estimateCalled bool
+}
+
+func (c *capturingCLIService) ValidateTrustedConfig(string) error { return nil }
+func (c *capturingCLIService) ResolveEffectiveMode(service.ModeCheckRequest) (evidence.Mode, error) {
+	return evidence.ModeCAR, nil
+}
+func (c *capturingCLIService) Review(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+	c.reviewCalled = true
+	c.gotReviewReq = req
+	return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeCAR, Provider: "mock"}}, nil
+}
+func (c *capturingCLIService) Estimate(_ context.Context, req service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
+	c.estimateCalled = true
+	c.gotEstimateReq = req
+	return service.EstimateJSON{Mode: "car", Provider: "mock"}, nil
+}
+func (c *capturingCLIService) Probe(context.Context, service.ProbeRequest, io.Writer) (service.ProbeResult, error) {
+	return service.ProbeResult{}, nil
+}
+func (c *capturingCLIService) ListCharters(service.ListChartersRequest) (service.ListChartersResult, error) {
+	return service.ListChartersResult{}, nil
+}
+func (c *capturingCLIService) Stage(context.Context, service.StageRequest, io.Writer) (service.StageOutput, error) {
+	return service.StageOutput{}, nil
+}
+
+func TestCLIFocusFlagForwarding(t *testing.T) {
+	wantFocus := []string{"internal/web", "internal/questengine"}
+
+	t.Run("review_forwards_repeatable_focus_flag", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--mode", "car", "--focus", "internal/web", "--focus", "internal/questengine",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli review --focus failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.reviewCalled {
+			t.Fatal("expected service.Review to be called")
+		}
+		if !reflect.DeepEqual(capSvc.gotReviewReq.FocusPaths, wantFocus) {
+			t.Fatalf("ReviewRequest.FocusPaths = %v, want %v", capSvc.gotReviewReq.FocusPaths, wantFocus)
+		}
+	})
+
+	t.Run("estimate_forwards_repeatable_focus_flag", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--mode", "car", "--focus", "internal/web", "--focus", "internal/questengine", "--json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate --focus failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.estimateCalled {
+			t.Fatal("expected service.Estimate to be called")
+		}
+		if !reflect.DeepEqual(capSvc.gotEstimateReq.FocusPaths, wantFocus) {
+			t.Fatalf("EstimateRequest.FocusPaths = %v, want %v", capSvc.gotEstimateReq.FocusPaths, wantFocus)
 		}
 	})
 }

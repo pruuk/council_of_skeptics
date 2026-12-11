@@ -110,6 +110,7 @@ type StageRequest struct {
 	Task              string
 	TaskFile          string
 	Rules             []string
+	FocusPaths        []string
 	ExtraExcludeGlobs []string
 	Caps              Caps
 	RootPolicy        RootPolicy
@@ -146,6 +147,7 @@ type Manifest struct {
 	StagedFiles []StagedFile
 	Excluded    []ExcludedItem
 	Truncations []string
+	Warnings    []string
 	TotalBytes  int64
 }
 

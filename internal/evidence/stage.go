@@ -20,6 +20,13 @@ import (
 
 var errSurroundingCapReached = errors.New("surrounding cap reached")
 
+const (
+	maxFocusPaths        = 200
+	maxFocusPathBytes    = 1024
+	maxRawCitedTokens    = 4096
+	maxMatchedCitedFiles = 200
+)
+
 // Stage builds an immutable, read-only staged evidence workspace according to
 // req.Mode (ModeBAR or ModeCAR) and returns a StagedWorkspace whose Close()
 // restores writable permissions and deletes the temporary directory.
@@ -40,6 +47,10 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 	diffSpec := strings.TrimSpace(req.DiffSpec)
 	if len(req.Targets) == 0 && diffSpec == "" {
 		return nil, fmt.Errorf("%w: at least one target or diff must be provided", secerr.ErrValidation)
+	}
+	focusKeys, err := validateFocusPaths(req.Mode, req.FocusPaths)
+	if err != nil {
+		return nil, err
 	}
 	cred, err := procutil.ReviewerCredentialFromEnv()
 	if err != nil {
@@ -68,6 +79,10 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 		manifest:               Manifest{Mode: req.Mode},
 		touchedDirs:            make(map[string]struct{}),
 		touchedFiles:           make(map[string]struct{}),
+		focusKeys:              focusKeys,
+		citedFileKeys:          make(map[string]struct{}),
+		citedDirKeys:           make(map[string]struct{}),
+		collectTargetCitations: req.Mode == ModeCAR && diffSpec == "",
 		explicitTargetRelPaths: make(map[string]struct{}),
 		git:                    newSafeGitRunner(req.RootPolicy),
 	}
@@ -164,6 +179,11 @@ type stager struct {
 	canonRepoRoot          string
 	touchedDirs            map[string]struct{}
 	touchedFiles           map[string]struct{}
+	focusKeys              map[string]struct{}
+	citedFileKeys          map[string]struct{}
+	citedDirKeys           map[string]struct{}
+	collectTargetCitations bool
+	citedHitRawCap         bool
 	explicitTargetRelPaths map[string]struct{}
 	git                    *safeGitRunner
 }
@@ -262,6 +282,7 @@ func (s *stager) stageTargets(ctx context.Context, targets []string) error {
 			if _, err := s.writeStagedFile(rel, RoleTarget, data, true); err != nil {
 				return err
 			}
+			s.recordTargetCitations(data)
 			s.recordTouchedPath(targetPath, false)
 			continue
 		}
@@ -373,6 +394,7 @@ func (s *stager) stageTargetDir(ctx context.Context, index int, targetPath strin
 
 		_, err = s.writeStagedFile(prefix+"/"+relSlash, RoleTarget, data, true)
 		if err == nil {
+			s.recordTargetCitations(data)
 			if repoRel, ok := repoRelSlash(s.canonRepoRoot, entryPath); ok {
 				s.explicitTargetRelPaths[repoRel] = struct{}{}
 			}
@@ -393,29 +415,10 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 		return err
 	}
 
-	// Build ancestor touched dirs set (for context.md prioritization).
-	contextPriorityDirs := map[string]struct{}{".": {}}
-	for td := range s.touchedDirs {
-		cur := td
-		for cur != "" && cur != "." && cur != "/" {
-			contextPriorityDirs[cur] = struct{}{}
-			next := path.Dir(cur)
-			if next == cur {
-				break
-			}
-			cur = next
-		}
-	}
-
-	var (
-		diffTouchedFiles         []string
-		priorityContext          []string
-		touchedDirSourceSiblings []string
-		otherContext             []string
-		otherSourceFiles         []string
-		otherDocFiles            []string
-		seen                     = make(map[string]struct{}, len(candidates))
-	)
+	// Single filtered walk: containment, symlink/junction, non-regular,
+	// secret denylist, extra_exclude_globs, and explicit-target deduplication.
+	walked := make([]string, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
 
 	for _, rawRel := range candidates {
 		relSlash := normalizeSlashPath(rawRel)
@@ -490,6 +493,151 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			}
 		}
 
+		walked = append(walked, relSlash)
+	}
+
+	// Sort walked candidates lexicographically before post-walk matching so
+	// tier assignment and maxMatchedCitedFiles truncation are 100% deterministic.
+	sort.Strings(walked)
+
+	matchedFocusKeys := make(map[string]struct{}, len(s.focusKeys))
+	markMatchedFocus := func(rel string) {
+		for cur := rel; cur != "" && cur != "." && cur != "/"; {
+			if _, exists := s.focusKeys[cur]; exists {
+				matchedFocusKeys[cur] = struct{}{}
+			}
+			next := path.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+	}
+	if len(s.focusKeys) > 0 {
+		for rel := range s.explicitTargetRelPaths {
+			markMatchedFocus(rel)
+		}
+	}
+
+	matchedDirs := make(map[string]struct{})
+	tier1Set := make(map[string]struct{})
+	tier2Set := make(map[string]struct{})
+	pass1Handled := make(map[string]struct{})
+	citedMatchedCount := 0
+	hitMatchedCap := false
+
+	// Pass 1: Tier 1 (diff + explicit focus_paths) and exact target-cited file matches
+	// so exact file citations are never starved by a broad cited directory expansion.
+	for _, relSlash := range walked {
+		isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
+		_, isDiff := s.touchedFiles[relSlash]
+
+		isFocus := false
+		if len(s.focusKeys) > 0 {
+			if _, ok := matchesKeyOrAncestor(relSlash, s.focusKeys); ok {
+				isFocus = true
+				markMatchedFocus(relSlash)
+			}
+		}
+
+		if isDiff || isFocus {
+			pass1Handled[relSlash] = struct{}{}
+			matchedDirs[path.Dir(relSlash)] = struct{}{}
+			if !isContextFile {
+				tier1Set[relSlash] = struct{}{}
+			}
+			continue
+		}
+
+		if len(s.citedFileKeys) > 0 {
+			if _, ok := s.citedFileKeys[relSlash]; ok {
+				pass1Handled[relSlash] = struct{}{}
+				if isContextFile {
+					matchedDirs[path.Dir(relSlash)] = struct{}{}
+				} else if !isRepoDocPath(relSlash) {
+					if citedMatchedCount < maxMatchedCitedFiles {
+						tier2Set[relSlash] = struct{}{}
+						citedMatchedCount++
+						matchedDirs[path.Dir(relSlash)] = struct{}{}
+					} else {
+						hitMatchedCap = true
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 2: target-cited directory expansions fill any remaining Tier 2 budget.
+	if len(s.citedDirKeys) > 0 {
+		for _, relSlash := range walked {
+			if _, done := pass1Handled[relSlash]; done {
+				continue
+			}
+			if _, ok := matchesKeyOrAncestor(relSlash, s.citedDirKeys); !ok {
+				continue
+			}
+			isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
+			if isContextFile {
+				matchedDirs[path.Dir(relSlash)] = struct{}{}
+			} else if !isRepoDocPath(relSlash) {
+				if citedMatchedCount < maxMatchedCitedFiles {
+					tier2Set[relSlash] = struct{}{}
+					citedMatchedCount++
+					matchedDirs[path.Dir(relSlash)] = struct{}{}
+				} else {
+					hitMatchedCap = true
+				}
+			}
+		}
+	}
+
+	if unmatchedFocusCount := len(s.focusKeys) - len(matchedFocusKeys); unmatchedFocusCount > 0 {
+		s.manifest.Warnings = append(s.manifest.Warnings,
+			fmt.Sprintf("%d focus_paths entry(ies) matched no staged repository files", unmatchedFocusCount),
+		)
+	}
+	if s.citedHitRawCap || hitMatchedCap {
+		s.manifest.Warnings = append(s.manifest.Warnings,
+			fmt.Sprintf("target-cited path seeding hit cap (raw_limit=%d, matched_limit=%d); some cited files were not prioritized", maxRawCitedTokens, maxMatchedCitedFiles),
+		)
+	}
+
+	// Derive effectiveTouchedDirs and contextPriorityDirs strictly from existing
+	// diff/explicit-target dirs plus post-walk matched files so unmatched keys
+	// never pollute touchedDirs or contextPriorityDirs.
+	effectiveTouchedDirs := make(map[string]struct{}, len(s.touchedDirs)+len(matchedDirs))
+	for td := range s.touchedDirs {
+		effectiveTouchedDirs[td] = struct{}{}
+	}
+	for md := range matchedDirs {
+		effectiveTouchedDirs[md] = struct{}{}
+	}
+
+	contextPriorityDirs := map[string]struct{}{".": {}}
+	for td := range effectiveTouchedDirs {
+		cur := td
+		for cur != "" && cur != "." && cur != "/" {
+			contextPriorityDirs[cur] = struct{}{}
+			next := path.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+	}
+
+	var (
+		diffAndFocusFiles        []string
+		targetCitedFiles         []string
+		priorityContext          []string
+		touchedDirSourceSiblings []string
+		otherContext             []string
+		otherSourceFiles         []string
+		otherDocFiles            []string
+	)
+
+	for _, relSlash := range walked {
+		isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
 		dir := path.Dir(relSlash)
 		if isContextFile {
 			if _, ok := contextPriorityDirs[dir]; ok {
@@ -497,30 +645,26 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			} else {
 				otherContext = append(otherContext, relSlash)
 			}
-		} else if _, ok := s.touchedFiles[relSlash]; ok {
-			diffTouchedFiles = append(diffTouchedFiles, relSlash)
+		} else if _, ok := tier1Set[relSlash]; ok {
+			diffAndFocusFiles = append(diffAndFocusFiles, relSlash)
+		} else if _, ok := tier2Set[relSlash]; ok {
+			targetCitedFiles = append(targetCitedFiles, relSlash)
 		} else if isRepoDocPath(relSlash) {
 			otherDocFiles = append(otherDocFiles, relSlash)
-		} else if _, ok := s.touchedDirs[dir]; ok {
+		} else if _, ok := effectiveTouchedDirs[dir]; ok {
 			touchedDirSourceSiblings = append(touchedDirSourceSiblings, relSlash)
 		} else {
 			otherSourceFiles = append(otherSourceFiles, relSlash)
 		}
 	}
 
-	sort.Strings(diffTouchedFiles)
-	sort.Strings(priorityContext)
-	sort.Strings(touchedDirSourceSiblings)
-	sort.Strings(otherContext)
-	sort.Strings(otherSourceFiles)
-	sort.Strings(otherDocFiles)
-
 	type tier struct {
 		role  string
 		files []string
 	}
 	tiers := []tier{
-		{RoleRepo, diffTouchedFiles},
+		{RoleRepo, diffAndFocusFiles},
+		{RoleRepo, targetCitedFiles},
 		{RoleContext, priorityContext},
 		{RoleRepo, touchedDirSourceSiblings},
 		{RoleContext, otherContext},
@@ -1007,4 +1151,292 @@ func sanitizeSegment(name string) string {
 		return "root"
 	}
 	return out
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// normalizeOrderingKey performs pure-lexical normalization of a repo-relative
+// ordering key (zero filesystem syscalls). Rejects blank/"." with ErrValidation,
+// and rejects absolute, Windows drive/volume, UNC/device, and ".." paths with
+// ErrTrustBoundary.
+func normalizeOrderingKey(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("%w: ordering key must not be empty", secerr.ErrValidation)
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if strings.HasPrefix(s, "/") {
+		return "", fmt.Errorf("%w: ordering key %q must be repo-relative (not absolute/UNC/device)", secerr.ErrTrustBoundary, raw)
+	}
+	if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
+		return "", fmt.Errorf("%w: ordering key %q must not include a Windows drive prefix", secerr.ErrTrustBoundary, raw)
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: ordering key %q must not contain '..'", secerr.ErrTrustBoundary, raw)
+		}
+	}
+	s = strings.TrimRight(s, "/")
+	cleaned := path.Clean(s)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("%w: ordering key %q escapes repository root", secerr.ErrTrustBoundary, raw)
+	}
+	if cleaned == "." || cleaned == "" {
+		return "", fmt.Errorf("%w: ordering key %q must identify a file or subdirectory (not '.')", secerr.ErrValidation, raw)
+	}
+	return cleaned, nil
+}
+
+// matchesKeyOrAncestor checks rel and each of its parent directories via
+// path.Dir in O(depth) time, enforcing exact "/" segment boundaries.
+func matchesKeyOrAncestor(rel string, keys map[string]struct{}) (string, bool) {
+	if len(keys) == 0 || rel == "" || rel == "." {
+		return "", false
+	}
+	for cur := rel; cur != "" && cur != "." && cur != "/"; {
+		if _, ok := keys[cur]; ok {
+			return cur, true
+		}
+		next := path.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return "", false
+}
+
+func validateFocusPaths(mode Mode, rawPaths []string) (map[string]struct{}, error) {
+	if len(rawPaths) == 0 {
+		return nil, nil
+	}
+	if mode == ModeBAR {
+		return nil, fmt.Errorf("%w: focus_paths is only valid in CAR mode with a repo", secerr.ErrValidation)
+	}
+	if len(rawPaths) > maxFocusPaths {
+		return nil, fmt.Errorf("%w: focus_paths exceeds maximum of %d entries (got %d)", secerr.ErrValidation, maxFocusPaths, len(rawPaths))
+	}
+	keys := make(map[string]struct{}, len(rawPaths))
+	for _, raw := range rawPaths {
+		if len(raw) > maxFocusPathBytes {
+			return nil, fmt.Errorf("%w: focus_paths entry exceeds maximum length of %d bytes", secerr.ErrValidation, maxFocusPathBytes)
+		}
+		norm, err := normalizeOrderingKey(raw)
+		if err != nil {
+			return nil, err
+		}
+		keys[norm] = struct{}{}
+	}
+	return keys, nil
+}
+
+func (s *stager) recordTargetCitations(data []byte) {
+	if !s.collectTargetCitations || s.citedHitRawCap {
+		return
+	}
+	remaining := maxRawCitedTokens - (len(s.citedFileKeys) + len(s.citedDirKeys))
+	if remaining <= 0 {
+		s.citedHitRawCap = true
+		return
+	}
+	files, dirs, hitCap := extractCitedRepoPaths(data, remaining)
+	for _, f := range files {
+		if _, dup := s.citedFileKeys[f]; dup {
+			continue
+		}
+		if len(s.citedFileKeys)+len(s.citedDirKeys) >= maxRawCitedTokens {
+			s.citedHitRawCap = true
+			return
+		}
+		s.citedFileKeys[f] = struct{}{}
+	}
+	for _, d := range dirs {
+		if _, dup := s.citedDirKeys[d]; dup {
+			continue
+		}
+		if len(s.citedFileKeys)+len(s.citedDirKeys) >= maxRawCitedTokens {
+			s.citedHitRawCap = true
+			return
+		}
+		s.citedDirKeys[d] = struct{}{}
+	}
+	if hitCap {
+		s.citedHitRawCap = true
+	}
+}
+
+func isCitationTokenSep(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\v', '\f',
+		'`', '(', ')', '[', ']', '<', '>', '"', '\'', ',', ';':
+		return true
+	default:
+		return false
+	}
+}
+
+// extractCitedRepoPaths performs a single-pass O(n) scan over data to extract
+// deduplicated repo-relative file paths (containing "/" and a file extension)
+// and multi-segment directory paths (ending with "/" and having >= 2 segments).
+func extractCitedRepoPaths(data []byte, maxRawTokens int) (fileKeys []string, dirKeys []string, hitRawCap bool) {
+	if maxRawTokens <= 0 || len(data) == 0 {
+		return nil, nil, false
+	}
+	seenFiles := make(map[string]struct{})
+	seenDirs := make(map[string]struct{})
+
+	n := len(data)
+	i := 0
+	for i < n {
+		for i < n && isCitationTokenSep(data[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && !isCitationTokenSep(data[i]) {
+			i++
+		}
+		tok := string(data[start:i])
+		tok = strings.Trim(tok, "*")
+		for len(tok) > 0 {
+			last := tok[len(tok)-1]
+			if last == '.' || last == ':' || last == '?' || last == '!' {
+				tok = tok[:len(tok)-1]
+			} else {
+				break
+			}
+		}
+		if tok == "" || !strings.ContainsAny(tok, "/\\") {
+			continue
+		}
+		// Skip URLs (http://, https://, file://, ftp://, mailto:, etc.).
+		if strings.Contains(tok, "://") || (len(tok) >= 7 && strings.EqualFold(tok[:7], "mailto:")) {
+			continue
+		}
+
+		tok = stripCitationLineSuffix(tok)
+		if tok == "" {
+			continue
+		}
+
+		isDirTok := strings.HasSuffix(tok, "/") || strings.HasSuffix(tok, "\\")
+		norm, err := normalizeOrderingKey(tok)
+		if err != nil {
+			continue
+		}
+
+		if isDirTok {
+			// Require >= 2 path segments so broad 1-segment dirs (src/, docs/) are skipped.
+			if !strings.Contains(norm, "/") {
+				continue
+			}
+			if _, dup := seenDirs[norm]; dup {
+				continue
+			}
+			if len(fileKeys)+len(dirKeys) >= maxRawTokens {
+				return fileKeys, dirKeys, true
+			}
+			seenDirs[norm] = struct{}{}
+			dirKeys = append(dirKeys, norm)
+			continue
+		}
+
+		// File citation: must contain at least one "/" and a valid file extension.
+		if !strings.Contains(norm, "/") {
+			continue
+		}
+		if !isValidCitedFileExt(path.Base(norm)) {
+			continue
+		}
+		if _, dup := seenFiles[norm]; dup {
+			continue
+		}
+		if len(fileKeys)+len(dirKeys) >= maxRawTokens {
+			return fileKeys, dirKeys, true
+		}
+		seenFiles[norm] = struct{}{}
+		fileKeys = append(fileKeys, norm)
+	}
+
+	return fileKeys, dirKeys, false
+}
+
+func isASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCitationLineRangeSuffix(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	hasL := s[0] == 'L' || s[0] == 'l'
+	body := s
+	if hasL {
+		body = s[1:]
+	}
+	if dash := strings.IndexByte(body, '-'); dash >= 0 {
+		left := body[:dash]
+		right := body[dash+1:]
+		if hasL && len(right) > 0 && (right[0] == 'L' || right[0] == 'l') {
+			right = right[1:]
+		}
+		return isASCIIDigits(left) && isASCIIDigits(right)
+	}
+	return isASCIIDigits(body)
+}
+
+func stripCitationLineSuffix(tok string) string {
+	// Strip #L12 / #L12-L34 / #L12-34 suffix.
+	if hash := strings.IndexByte(tok, '#'); hash >= 0 {
+		frag := tok[hash+1:]
+		if len(frag) >= 2 && (frag[0] == 'L' || frag[0] == 'l') && frag[1] >= '0' && frag[1] <= '9' {
+			tok = tok[:hash]
+		}
+	}
+	// Strip trailing colon line/range suffix: :N, :N:M, :N-M, :LN, :LN-M, :LN-LM.
+	// Guard colon == 1 with leading ASCII alpha so Windows drive prefixes are never stripped.
+	colon := strings.LastIndexByte(tok, ':')
+	if colon <= 0 || colon == len(tok)-1 || (colon == 1 && isASCIIAlpha(tok[0])) {
+		return tok
+	}
+	suffix := tok[colon+1:]
+	if isASCIIDigits(suffix) {
+		tok = tok[:colon]
+		// Allow a second trailing :digits for :line:col (e.g. hub.go:42:5).
+		colon2 := strings.LastIndexByte(tok, ':')
+		if colon2 > 0 && colon2 < len(tok)-1 && !(colon2 == 1 && isASCIIAlpha(tok[0])) && isASCIIDigits(tok[colon2+1:]) {
+			tok = tok[:colon2]
+		}
+		return tok
+	}
+	if isCitationLineRangeSuffix(suffix) {
+		return tok[:colon]
+	}
+	return tok
+}
+
+func isValidCitedFileExt(base string) bool {
+	ext := path.Ext(base)
+	if len(ext) < 2 || len(ext) > 16 {
+		return false
+	}
+	for i := 1; i < len(ext); i++ {
+		b := ext[i]
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '+') {
+			return false
+		}
+	}
+	return true
 }

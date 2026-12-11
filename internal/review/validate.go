@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/pruuk/council_of_skeptics/internal/provider"
@@ -69,19 +70,82 @@ func validateOptionalText(stage, field, val string) error {
 	return nil
 }
 
-func validateTitle(stage, field, val string) error {
-	if err := validateRequiredText(stage, field, val); err != nil {
-		return err
+func isTrailingCombiningOrFormat(r rune) bool {
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r)
+}
+
+func hasVisibleTitleRune(s string) bool {
+	for _, r := range s {
+		if !unicode.IsSpace(r) && !isTrailingCombiningOrFormat(r) && r != '…' {
+			return true
+		}
 	}
-	if count := utf8.RuneCountInString(val); count > MaxTitleRunes {
-		return semanticErr(stage, "%s exceeds %d rune limit (%d runes)", field, MaxTitleRunes, count)
+	return false
+}
+
+func truncateTitleWordBoundary(s string, maxRunes int) (string, bool) {
+	trimmed := strings.Trim(s, " ")
+	if maxRunes <= 0 {
+		return "", trimmed != ""
+	}
+	if utf8.RuneCountInString(trimmed) <= maxRunes {
+		return trimmed, false
+	}
+
+	runes := []rune(trimmed)
+	limit := maxRunes - 1 // reserve 1 rune for '…' (U+2026)
+	cut := limit
+	minWordCut := maxRunes / 2
+	for i := limit; i >= minWordCut; i-- {
+		if runes[i] == ' ' {
+			cut = i
+			break
+		}
+	}
+
+	prefix := runes[:cut]
+	for len(prefix) > 0 && isTrailingCombiningOrFormat(prefix[len(prefix)-1]) {
+		prefix = prefix[:len(prefix)-1]
+	}
+
+	cleaned := prefix
+	for len(cleaned) > 0 {
+		r := cleaned[len(cleaned)-1]
+		if r == ' ' || r == ',' || r == ';' || r == ':' || r == '-' || isTrailingCombiningOrFormat(r) {
+			cleaned = cleaned[:len(cleaned)-1]
+			continue
+		}
+		break
+	}
+	if len(cleaned) > 0 {
+		prefix = cleaned
+	}
+
+	return string(prefix) + "…", true
+}
+
+func normalizeAndValidateTitle(stage, field, val string) (string, bool, error) {
+	if err := validateRequiredText(stage, field, val); err != nil {
+		return "", false, err
 	}
 	for _, r := range val {
 		if isDisallowedControlRune(r) {
-			return semanticErr(stage, "%s must be single-line without control characters", field)
+			return "", false, semanticErr(stage, "%s must be single-line without control characters", field)
 		}
 	}
-	return nil
+	if !hasVisibleTitleRune(val) {
+		return "", false, semanticErr(stage, "%s must contain at least one visible character", field)
+	}
+	normalized, truncated := truncateTitleWordBoundary(val, MaxTitleRunes)
+	if truncated {
+		if err := validateRequiredText(stage, field, normalized); err != nil {
+			return "", false, err
+		}
+		if !hasVisibleTitleRune(strings.TrimSuffix(normalized, "…")) {
+			return "", false, semanticErr(stage, "%s contains no visible characters before truncation boundary", field)
+		}
+	}
+	return normalized, truncated, nil
 }
 
 func validateFindingFields(stage, prefix string, f Finding, allowEmptyFailureScenario bool) error {
@@ -328,55 +392,69 @@ func validateStage3(raw []byte, validFindingIDs map[string]struct{}, forceTarget
 	}, warnings, nil
 }
 
+func stage4TitleWarnings(truncatedCount int) []string {
+	if truncatedCount <= 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("truncated %d Stage 4 title(s) exceeding %d runes", truncatedCount, MaxTitleRunes)}
+}
+
 // ValidateStage4 validates raw JSON against Stage4Schema and Stage 4 semantic invariants.
-func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCharters []string) (Stage4Output, error) {
+func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCharters []string) (Stage4Output, []string, error) {
 	if err := provider.ValidateJSON(Stage4Schema(), raw); err != nil {
-		return Stage4Output{}, err
+		return Stage4Output{}, nil, err
 	}
 
 	var out Stage4Output
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Stage4Output{}, semanticErr("stage4", "unmarshal validated JSON: %v", err)
+		return Stage4Output{}, nil, semanticErr("stage4", "unmarshal validated JSON: %v", err)
 	}
 
 	totalVerdicts := len(out.Findings) + len(out.Concerns) + len(out.Observations) + len(out.Dismissed)
 	if totalVerdicts > maxStage4Verdicts {
-		return Stage4Output{}, semanticErr("stage4", "total verdict count %d exceeds limit %d", totalVerdicts, maxStage4Verdicts)
+		return Stage4Output{}, nil, semanticErr("stage4", "total verdict count %d exceeds limit %d", totalVerdicts, maxStage4Verdicts)
 	}
 	if len(out.CoverageAudit.BlindSpots) > maxBlindSpots {
-		return Stage4Output{}, semanticErr("stage4", "coverage_audit.blind_spots count %d exceeds limit %d", len(out.CoverageAudit.BlindSpots), maxBlindSpots)
+		return Stage4Output{}, nil, semanticErr("stage4", "coverage_audit.blind_spots count %d exceeds limit %d", len(out.CoverageAudit.BlindSpots), maxBlindSpots)
 	}
 	if len(out.CoverageAudit.RecommendedFollowups) > maxFollowups {
-		return Stage4Output{}, semanticErr("stage4", "coverage_audit.recommended_followups count %d exceeds limit %d", len(out.CoverageAudit.RecommendedFollowups), maxFollowups)
+		return Stage4Output{}, nil, semanticErr("stage4", "coverage_audit.recommended_followups count %d exceeds limit %d", len(out.CoverageAudit.RecommendedFollowups), maxFollowups)
 	}
 	if len(out.CoverageAudit.UnansweredTaskQuestions) > maxUnansweredTaskQuestions {
-		return Stage4Output{}, semanticErr("stage4", "coverage_audit.unanswered_task_questions count %d exceeds limit %d", len(out.CoverageAudit.UnansweredTaskQuestions), maxUnansweredTaskQuestions)
+		return Stage4Output{}, nil, semanticErr("stage4", "coverage_audit.unanswered_task_questions count %d exceeds limit %d", len(out.CoverageAudit.UnansweredTaskQuestions), maxUnansweredTaskQuestions)
 	}
 
+	truncatedCount := 0
 	if len(validFindingIDs) == 0 {
 		if totalVerdicts > 0 {
-			return Stage4Output{}, semanticErr("stage4", "no Stage 2 findings exist, but adjudicator emitted %d verdict item(s)", totalVerdicts)
+			return Stage4Output{}, nil, semanticErr("stage4", "no Stage 2 findings exist, but adjudicator emitted %d verdict item(s)", totalVerdicts)
 		}
 	} else {
 		seenGlobal := make(map[string]string, len(validFindingIDs))
 
-		if err := validateAdjudicatedTier("findings", out.Findings, false, validFindingIDs, seenGlobal); err != nil {
-			return Stage4Output{}, err
+		n, err := validateAdjudicatedTier("findings", out.Findings, false, validFindingIDs, seenGlobal)
+		truncatedCount += n
+		if err != nil {
+			return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
 		}
-		if err := validateAdjudicatedTier("concerns", out.Concerns, false, validFindingIDs, seenGlobal); err != nil {
-			return Stage4Output{}, err
+		n, err = validateAdjudicatedTier("concerns", out.Concerns, false, validFindingIDs, seenGlobal)
+		truncatedCount += n
+		if err != nil {
+			return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
 		}
-		if err := validateAdjudicatedTier("observations", out.Observations, true, validFindingIDs, seenGlobal); err != nil {
-			return Stage4Output{}, err
+		n, err = validateAdjudicatedTier("observations", out.Observations, true, validFindingIDs, seenGlobal)
+		truncatedCount += n
+		if err != nil {
+			return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
 		}
 
 		for i, d := range out.Dismissed {
 			label := fmt.Sprintf("dismissed[%d]", i)
 			if err := validateRequiredText("stage4", label+".reason", d.Reason); err != nil {
-				return Stage4Output{}, err
+				return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
 			}
 			if err := validateSourceIDs("stage4", label, d.SourceFindingIDs, validFindingIDs, seenGlobal); err != nil {
-				return Stage4Output{}, err
+				return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
 			}
 		}
 
@@ -388,23 +466,30 @@ func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCha
 				}
 			}
 			sort.Strings(missing)
-			return Stage4Output{}, semanticErr("stage4", "candidate finding(s) silently dropped: %s", strings.Join(missing, ", "))
+			return Stage4Output{}, stage4TitleWarnings(truncatedCount), semanticErr("stage4", "candidate finding(s) silently dropped: %s", strings.Join(missing, ", "))
 		}
 	}
 
 	if err := validateCoverageAudit(&out.CoverageAudit, selectedCharters); err != nil {
-		return Stage4Output{}, err
+		return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
 	}
 
-	return out, nil
+	return out, stage4TitleWarnings(truncatedCount), nil
 }
 
-func validateAdjudicatedTier(tier string, items []AdjudicatedItem, allowEmptyFailureScenario bool, validFindingIDs map[string]struct{}, seenGlobal map[string]string) error {
-	for i, item := range items {
+func validateAdjudicatedTier(tier string, items []AdjudicatedItem, allowEmptyFailureScenario bool, validFindingIDs map[string]struct{}, seenGlobal map[string]string) (int, error) {
+	truncatedCount := 0
+	for i := range items {
 		label := fmt.Sprintf("%s[%d]", tier, i)
-		if err := validateTitle("stage4", label+".title", item.Title); err != nil {
-			return err
+		normTitle, truncated, err := normalizeAndValidateTitle("stage4", label+".title", items[i].Title)
+		if err != nil {
+			return truncatedCount, err
 		}
+		items[i].Title = normTitle
+		if truncated {
+			truncatedCount++
+		}
+		item := items[i]
 		f := Finding{
 			Finding:          item.Finding,
 			Location:         item.Location,
@@ -419,16 +504,16 @@ func validateAdjudicatedTier(tier string, items []AdjudicatedItem, allowEmptyFai
 			VerificationHint: item.VerificationHint,
 		}
 		if err := validateFindingFields("stage4", label, f, allowEmptyFailureScenario); err != nil {
-			return err
+			return truncatedCount, err
 		}
 		if err := validateRequiredText("stage4", label+".adjudication_rationale", item.AdjudicationRationale); err != nil {
-			return err
+			return truncatedCount, err
 		}
 		if err := validateSourceIDs("stage4", label, item.SourceFindingIDs, validFindingIDs, seenGlobal); err != nil {
-			return err
+			return truncatedCount, err
 		}
 	}
-	return nil
+	return truncatedCount, nil
 }
 
 func validateCoverageAudit(audit *CoverageAudit, selectedCharters []string) error {

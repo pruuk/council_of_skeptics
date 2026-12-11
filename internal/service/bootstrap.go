@@ -124,6 +124,7 @@ type stageParams struct {
 	task           string
 	taskFile       string
 	rules          []string
+	focusPaths     []string
 	repoRoot       string
 	maxInlineBytes int64
 	keepStage      bool
@@ -315,6 +316,7 @@ func stageWorkspace(ctx context.Context, s *Service, sp stageParams, loaded load
 		Task:              sp.task,
 		TaskFile:          sp.taskFile,
 		Rules:             loaded.effectiveRules,
+		FocusPaths:        sp.focusPaths,
 		ExtraExcludeGlobs: loaded.cfg.ExtraExcludeGlobs,
 		RootPolicy:        sp.rootPolicy,
 		Caps: evidence.Caps{

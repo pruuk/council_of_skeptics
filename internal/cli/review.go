@@ -129,6 +129,7 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		Targets:        []string(sf.targets),
 		DiffSpec:       sf.diffSpec,
 		Rules:          []string(sf.rules),
+		FocusPaths:     []string(sf.focusPaths),
 		Task:           sf.task,
 		TaskFile:       sf.taskFile,
 		MaxInlineBytes: sf.maxInlineBytes,

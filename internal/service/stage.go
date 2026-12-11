@@ -15,6 +15,7 @@ type StageRequest struct {
 	Targets        []string
 	DiffSpec       string
 	Rules          []string
+	FocusPaths     []string
 	Task           string
 	TaskFile       string
 	MaxInlineBytes int64
@@ -57,6 +58,7 @@ func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer)
 		task:           req.Task,
 		taskFile:       req.TaskFile,
 		rules:          req.Rules,
+		focusPaths:     req.FocusPaths,
 		repoRoot:       req.RepoRoot,
 		maxInlineBytes: req.MaxInlineBytes,
 		keepStage:      req.KeepStage,

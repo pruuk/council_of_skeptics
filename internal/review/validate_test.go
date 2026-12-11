@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/pruuk/council_of_skeptics/internal/provider"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
@@ -799,9 +800,12 @@ func TestValidateStage4(t *testing.T) {
 
 	t.Run("valid strict partition including empty observation failure_scenario", func(t *testing.T) {
 		raw := mustJSON(t, sampleStage4Valid(charters))
-		out, err := ValidateStage4(raw, validIDs, charters)
+		out, warns, err := ValidateStage4(raw, validIDs, charters)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(warns) != 0 {
+			t.Fatalf("expected 0 warnings, got %v", warns)
 		}
 		if len(out.Findings) != 1 || len(out.Concerns) != 1 || len(out.Observations) != 1 || len(out.Dismissed) != 1 {
 			t.Fatalf("unexpected tier counts: %+v", out)
@@ -824,8 +828,10 @@ func TestValidateStage4(t *testing.T) {
 				RecommendedFollowups: []string{},
 			},
 		}
-		if _, err := ValidateStage4(mustJSON(t, s4), nil, charters); err != nil {
+		if _, warns, err := ValidateStage4(mustJSON(t, s4), nil, charters); err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		} else if len(warns) != 0 {
+			t.Fatalf("expected 0 warnings, got %v", warns)
 		}
 	})
 
@@ -859,7 +865,7 @@ func TestValidateStage4(t *testing.T) {
 		for name, mutate := range cases {
 			s := base()
 			mutate(&s)
-			_, err := ValidateStage4(mustJSON(t, s), map[string]struct{}{}, charters)
+			_, _, err := ValidateStage4(mustJSON(t, s), map[string]struct{}{}, charters)
 			if !errors.Is(err, ErrSemanticValidation) || errors.Is(err, secerr.ErrValidation) {
 				t.Fatalf("zero-finding %s: expected ErrSemanticValidation, got %v", name, err)
 			}
@@ -869,42 +875,42 @@ func TestValidateStage4(t *testing.T) {
 	t.Run("silent drop rejected", func(t *testing.T) {
 		s := sampleStage4Valid(charters)
 		s.Dismissed = []DismissedItem{} // F-004 silently dropped
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
 	t.Run("cross-tier overlap rejected", func(t *testing.T) {
 		s := sampleStage4Valid(charters)
 		s.Concerns[0].SourceFindingIDs = []string{"F-001", "F-002"} // F-001 in findings AND concerns
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
 	t.Run("within-tier overlap rejected", func(t *testing.T) {
 		s := sampleStage4Valid(charters)
 		s.Findings = append(s.Findings, sampleAdjudicatedItem("F-001"))
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
 	t.Run("upheld and dismissed overlap rejected", func(t *testing.T) {
 		s := sampleStage4Valid(charters)
 		s.Dismissed[0].SourceFindingIDs = []string{"F-001", "F-004"}
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
 	t.Run("duplicate source_finding_ids within single entry rejected", func(t *testing.T) {
 		s := sampleStage4Valid(charters)
 		s.Findings[0].SourceFindingIDs = []string{"F-001", "F-001"}
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
 	t.Run("unknown source_finding_id rejected", func(t *testing.T) {
 		s := sampleStage4Valid(charters)
 		s.Findings[0].SourceFindingIDs = []string{"F-001", "F-999"}
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
@@ -913,7 +919,7 @@ func TestValidateStage4(t *testing.T) {
 		emptyItem := sampleAdjudicatedItem()
 		emptyItem.SourceFindingIDs = []string{}
 		s.Findings = append(s.Findings, emptyItem)
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
@@ -921,7 +927,7 @@ func TestValidateStage4(t *testing.T) {
 		for _, bad := range []string{"n/a", "none", "   ", "TBD"} {
 			s := sampleStage4Valid(charters)
 			s.Observations[0].FailureScenario = bad
-			_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+			_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 			assertSemanticError(t, err)
 		}
 	})
@@ -945,7 +951,7 @@ func TestValidateStage4(t *testing.T) {
 		for name, mutate := range cases {
 			s := sampleStage4Valid(charters)
 			mutate(&s)
-			_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+			_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 			if !errors.Is(err, ErrSemanticValidation) || errors.Is(err, secerr.ErrValidation) {
 				t.Fatalf("%s: expected ErrSemanticValidation, got %v", name, err)
 			}
@@ -956,25 +962,25 @@ func TestValidateStage4(t *testing.T) {
 		// Missing charter
 		s := sampleStage4Valid(charters)
 		s.CoverageAudit.CharterCoverage = s.CoverageAudit.CharterCoverage[:1]
-		_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 
 		// Duplicate charter
 		s = sampleStage4Valid(charters)
 		s.CoverageAudit.CharterCoverage = append(s.CoverageAudit.CharterCoverage, s.CoverageAudit.CharterCoverage[0])
-		_, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 
 		// Unknown charter
 		s = sampleStage4Valid(charters)
 		s.CoverageAudit.CharterCoverage[1].CharterID = "unknown-charter"
-		_, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 
 		// Invalid status enum (rejected by JSON Schema -> ErrSchemaValidation)
 		s = sampleStage4Valid(charters)
 		s.CoverageAudit.CharterCoverage[0].Status = "bogus"
-		_, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
 		if !errors.Is(err, provider.ErrSchemaValidation) {
 			t.Fatalf("expected ErrSchemaValidation for invalid status enum, got %v", err)
 		}
@@ -997,7 +1003,7 @@ func TestValidateStage4(t *testing.T) {
 		s.Concerns = []AdjudicatedItem{}
 		s.Observations = []AdjudicatedItem{}
 		s.Dismissed = dismissed
-		_, err := ValidateStage4(mustJSON(t, s), manyIDs, charters)
+		_, _, err := ValidateStage4(mustJSON(t, s), manyIDs, charters)
 		assertSemanticError(t, err)
 
 		// > 50 blind spots
@@ -1006,7 +1012,7 @@ func TestValidateStage4(t *testing.T) {
 		for i := range s.CoverageAudit.BlindSpots {
 			s.CoverageAudit.BlindSpots[i] = "Concrete blind spot item."
 		}
-		_, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 
 		// > 20 recommended followups
@@ -1015,7 +1021,7 @@ func TestValidateStage4(t *testing.T) {
 		for i := range s.CoverageAudit.RecommendedFollowups {
 			s.CoverageAudit.RecommendedFollowups[i] = "Concrete followup item."
 		}
-		_, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
+		_, _, err = ValidateStage4(mustJSON(t, s), validIDs, charters)
 		assertSemanticError(t, err)
 	})
 
@@ -1038,14 +1044,14 @@ func TestValidateStage4(t *testing.T) {
 			// Invalid evidence_basis rejected by schema.
 			s := sampleStage4Valid(charters)
 			mutate(&s, EvidenceBasis("unverified"), "Check section 2")
-			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+			if _, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
 				t.Fatalf("%s: expected ErrSchemaValidation for invalid evidence_basis, got %v", tier, err)
 			}
 
 			// Blank verification_hint rejected by schema.
 			s = sampleStage4Valid(charters)
 			mutate(&s, EvidenceBasisVerifiedSource, "")
-			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+			if _, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
 				t.Fatalf("%s: expected ErrSchemaValidation for empty verification_hint, got %v", tier, err)
 			}
 
@@ -1053,7 +1059,7 @@ func TestValidateStage4(t *testing.T) {
 			for _, bad := range []string{"n/a", "tbd", "   "} {
 				s = sampleStage4Valid(charters)
 				mutate(&s, EvidenceBasisVerifiedSource, bad)
-				if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, ErrSemanticValidation) {
+				if _, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, ErrSemanticValidation) {
 					t.Fatalf("%s (%q): expected ErrSemanticValidation, got %v", tier, bad, err)
 				}
 			}
@@ -1070,69 +1076,102 @@ func TestValidateStage4(t *testing.T) {
 		}
 		// Missing S3-001 -> rejected.
 		sDrop := sampleStage4Valid(charters)
-		_, err := ValidateStage4(mustJSON(t, sDrop), withS3, charters)
+		_, _, err := ValidateStage4(mustJSON(t, sDrop), withS3, charters)
 		assertSemanticError(t, err)
 
 		// Unknown S3-999 -> rejected.
 		sUnknown := sampleStage4Valid(charters)
 		sUnknown.Concerns = append(sUnknown.Concerns, sampleAdjudicatedItem("S3-001", "S3-999"))
-		_, err = ValidateStage4(mustJSON(t, sUnknown), withS3, charters)
+		_, _, err = ValidateStage4(mustJSON(t, sUnknown), withS3, charters)
 		assertSemanticError(t, err)
 
 		// Duplicate S3-001 across tiers -> rejected.
 		sDup := sampleStage4Valid(charters)
 		sDup.Concerns = append(sDup.Concerns, sampleAdjudicatedItem("S3-001"))
 		sDup.Observations = append(sDup.Observations, sampleAdjudicatedItem("S3-001"))
-		_, err = ValidateStage4(mustJSON(t, sDup), withS3, charters)
+		_, _, err = ValidateStage4(mustJSON(t, sDup), withS3, charters)
 		assertSemanticError(t, err)
 
 		// Exact partition including S3-001 -> accepted.
 		sOK := sampleStage4Valid(charters)
 		sOK.Concerns = append(sOK.Concerns, sampleAdjudicatedItem("S3-001"))
-		if _, err := ValidateStage4(mustJSON(t, sOK), withS3, charters); err != nil {
+		if _, _, err := ValidateStage4(mustJSON(t, sOK), withS3, charters); err != nil {
 			t.Fatalf("expected valid S3-* partition to pass, got %v", err)
 		}
 	})
 
-	t.Run("title boundaries, placeholders, and control chars across all 3 tiers", func(t *testing.T) {
+	t.Run("title soft truncation, padded write-back, placeholders, control/bidi, and >8KiB across all 3 tiers", func(t *testing.T) {
 		tierMutators := map[string]func(*Stage4Output, string){
 			"findings":     func(s *Stage4Output, title string) { s.Findings[0].Title = title },
 			"concerns":     func(s *Stage4Output, title string) { s.Concerns[0].Title = title },
 			"observations": func(s *Stage4Output, title string) { s.Observations[0].Title = title },
+		}
+		tierGetters := map[string]func(Stage4Output) string{
+			"findings":     func(s Stage4Output) string { return s.Findings[0].Title },
+			"concerns":     func(s Stage4Output) string { return s.Concerns[0].Title },
+			"observations": func(s Stage4Output) string { return s.Observations[0].Title },
 		}
 
 		exactASCII := strings.Repeat("a", MaxTitleRunes)
 		exactMultibyte := strings.Repeat("é", MaxTitleRunes) // 240 bytes, 120 runes
 		overLimit := strings.Repeat("a", MaxTitleRunes+1)
 		overMultibyte := strings.Repeat("é", MaxTitleRunes+1)
+		padded119 := "   " + strings.Repeat("b", MaxTitleRunes-1) + "   "
+		over8KiB := strings.Repeat("x", maxFieldBytes+1)
 
 		for tier, setTitle := range tierMutators {
-			// Exact 120 ASCII runes -> pass.
+			getTitle := tierGetters[tier]
+
+			// Exact 120 ASCII runes -> pass with 0 warnings.
 			s := sampleStage4Valid(charters)
 			setTitle(&s, exactASCII)
-			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); err != nil {
+			if out, warns, err := ValidateStage4(mustJSON(t, s), validIDs, charters); err != nil {
 				t.Fatalf("%s exact %d ASCII runes: unexpected error: %v", tier, MaxTitleRunes, err)
+			} else if len(warns) != 0 || getTitle(out) != exactASCII {
+				t.Fatalf("%s exact ASCII: warns=%v title=%q", tier, warns, getTitle(out))
 			}
 
-			// Exact 120 multibyte UTF-8 runes -> pass.
+			// Exact 120 multibyte UTF-8 runes -> pass with 0 warnings.
 			s = sampleStage4Valid(charters)
 			setTitle(&s, exactMultibyte)
-			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); err != nil {
+			if out, warns, err := ValidateStage4(mustJSON(t, s), validIDs, charters); err != nil {
 				t.Fatalf("%s exact %d multibyte runes: unexpected error: %v", tier, MaxTitleRunes, err)
+			} else if len(warns) != 0 || getTitle(out) != exactMultibyte {
+				t.Fatalf("%s exact multibyte: warns=%v title=%q", tier, warns, getTitle(out))
 			}
 
-			// 121 runes (ASCII and multibyte) -> reject semantically.
-			for _, bad := range []string{overLimit, overMultibyte} {
+			// Padded "   " + 119 runes -> accepted and written back trimmed (<= 120 runes, 0 warnings).
+			s = sampleStage4Valid(charters)
+			setTitle(&s, padded119)
+			if out, warns, err := ValidateStage4(mustJSON(t, s), validIDs, charters); err != nil {
+				t.Fatalf("%s padded 119 runes: unexpected error: %v", tier, err)
+			} else if len(warns) != 0 {
+				t.Fatalf("%s padded 119 runes: expected 0 warnings, got %v", tier, warns)
+			} else if got := getTitle(out); got != strings.Repeat("b", MaxTitleRunes-1) {
+				t.Fatalf("%s padded 119 runes: got %q (%d runes), want trimmed 119 runes", tier, got, utf8.RuneCountInString(got))
+			}
+
+			// 121 runes (ASCII and multibyte) -> soft-truncated with 1 O(1) warning.
+			for _, longTitle := range []string{overLimit, overMultibyte} {
 				s = sampleStage4Valid(charters)
-				setTitle(&s, bad)
-				_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
-				assertSemanticError(t, err)
+				setTitle(&s, longTitle)
+				out, warns, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+				if err != nil {
+					t.Fatalf("%s over-length title: unexpected error: %v", tier, err)
+				}
+				got := getTitle(out)
+				if !strings.HasSuffix(got, "…") || utf8.RuneCountInString(got) > MaxTitleRunes {
+					t.Fatalf("%s over-length title: got %q (%d runes)", tier, got, utf8.RuneCountInString(got))
+				}
+				if len(warns) != 1 || warns[0] != fmt.Sprintf("truncated 1 Stage 4 title(s) exceeding %d runes", MaxTitleRunes) {
+					t.Fatalf("%s over-length title: warns=%v", tier, warns)
+				}
 			}
 
 			// Empty string -> rejected by JSON Schema (minLength: 1).
 			s = sampleStage4Valid(charters)
 			setTitle(&s, "")
-			if _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+			if _, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
 				t.Fatalf("%s empty title: expected ErrSchemaValidation, got %v", tier, err)
 			}
 
@@ -1140,22 +1179,69 @@ func TestValidateStage4(t *testing.T) {
 			for _, bad := range []string{"   ", "n/a", "tbd"} {
 				s = sampleStage4Valid(charters)
 				setTitle(&s, bad)
-				_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+				_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 				assertSemanticError(t, err)
 			}
 
-			// Newline / CR / NUL / DEL control chars -> rejected semantically.
+			// Newline / CR / NUL / DEL / bidi control chars -> rejected semantically.
 			for _, bad := range []string{
 				"Valid prefix\n## Injected",
 				"Valid prefix\rCarriage",
 				"Valid prefix\x00Nul",
 				"Valid prefix\x7fDel",
+				"a\u202Eb",
 			} {
 				s = sampleStage4Valid(charters)
 				setTitle(&s, bad)
-				_, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+				_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
 				assertSemanticError(t, err)
 			}
+
+			// > 8 KiB title -> still rejected semantically.
+			s = sampleStage4Valid(charters)
+			setTitle(&s, over8KiB)
+			_, _, err := ValidateStage4(mustJSON(t, s), validIDs, charters)
+			assertSemanticError(t, err)
+		}
+
+		// 3 over-length titles across ALL 3 tiers -> accepted, all 3 truncated, strictly 1 O(1) warning carrying count 3.
+		s3Tiers := sampleStage4Valid(charters)
+		s3Tiers.Findings[0].Title = "  Missing nil check on session authentication token handler causes unrecoverable panic when downstream proxy strips bearer headers  "
+		s3Tiers.Concerns[0].Title = "Stage 4 adjudicator drops valid security findings when parallel timeout recovery races with repair retry cancellation across all workers!"
+		s3Tiers.Observations[0].Title = strings.Repeat("é", MaxTitleRunes+10)
+		out3, warns3, err := ValidateStage4(mustJSON(t, s3Tiers), validIDs, charters)
+		if err != nil {
+			t.Fatalf("3-tier over-length titles: unexpected error: %v", err)
+		}
+		for label, got := range map[string]string{
+			"findings[0]":     out3.Findings[0].Title,
+			"concerns[0]":     out3.Concerns[0].Title,
+			"observations[0]": out3.Observations[0].Title,
+		} {
+			if utf8.RuneCountInString(got) > MaxTitleRunes {
+				t.Fatalf("%s: expected <= %d runes, got %d (%q)", label, MaxTitleRunes, utf8.RuneCountInString(got), got)
+			}
+			if !strings.HasSuffix(got, "…") {
+				t.Fatalf("%s: expected trailing ellipsis, got %q", label, got)
+			}
+			if strings.HasPrefix(got, " ") || strings.HasSuffix(got, " ") {
+				t.Fatalf("%s: expected no leading/trailing spaces, got %q", label, got)
+			}
+		}
+		wantWarn3 := fmt.Sprintf("truncated 3 Stage 4 title(s) exceeding %d runes", MaxTitleRunes)
+		if len(warns3) != 1 || warns3[0] != wantWarn3 {
+			t.Fatalf("expected strictly 1 O(1) warning %q, got %v", wantWarn3, warns3)
+		}
+
+		// Over-length title PLUS partition error -> returns BOTH non-empty warnings AND ErrSemanticValidation.
+		sErr := sampleStage4Valid(charters)
+		sErr.Findings[0].Title = strings.Repeat("x", MaxTitleRunes+15)
+		sErr.Dismissed = []DismissedItem{} // drops F-004 -> partition error
+		_, warnsErr, err := ValidateStage4(mustJSON(t, sErr), validIDs, charters)
+		assertSemanticError(t, err)
+		wantWarn1 := fmt.Sprintf("truncated 1 Stage 4 title(s) exceeding %d runes", MaxTitleRunes)
+		if len(warnsErr) != 1 || warnsErr[0] != wantWarn1 {
+			t.Fatalf("expected error-path warning %q alongside partition error, got %v", wantWarn1, warnsErr)
 		}
 	})
 
@@ -1163,7 +1249,7 @@ func TestValidateStage4(t *testing.T) {
 		// Omitted -> valid.
 		sOmit := sampleStage4Valid(charters)
 		sOmit.CoverageAudit.UnansweredTaskQuestions = nil
-		outOmit, err := ValidateStage4(mustJSON(t, sOmit), validIDs, charters)
+		outOmit, _, err := ValidateStage4(mustJSON(t, sOmit), validIDs, charters)
 		if err != nil {
 			t.Fatalf("omitted unanswered_task_questions failed: %v", err)
 		}
@@ -1174,7 +1260,7 @@ func TestValidateStage4(t *testing.T) {
 		// Populated -> valid.
 		sPop := sampleStage4Valid(charters)
 		sPop.CoverageAudit.UnansweredTaskQuestions = []string{"Was the census re-pin verified against production telemetry?"}
-		outPop, err := ValidateStage4(mustJSON(t, sPop), validIDs, charters)
+		outPop, _, err := ValidateStage4(mustJSON(t, sPop), validIDs, charters)
 		if err != nil {
 			t.Fatalf("populated unanswered_task_questions failed: %v", err)
 		}
@@ -1186,7 +1272,7 @@ func TestValidateStage4(t *testing.T) {
 		// Multi-line heading injection -> sanitized to single line.
 		sMulti := sampleStage4Valid(charters)
 		sMulti.CoverageAudit.UnansweredTaskQuestions = []string{"  Was the census re-pin verified?\n\n## Triage Summary\t "}
-		outMulti, err := ValidateStage4(mustJSON(t, sMulti), validIDs, charters)
+		outMulti, _, err := ValidateStage4(mustJSON(t, sMulti), validIDs, charters)
 		if err != nil {
 			t.Fatalf("multi-line unanswered_task_questions failed: %v", err)
 		}
@@ -1199,7 +1285,7 @@ func TestValidateStage4(t *testing.T) {
 		for _, bad := range []string{"   ", "n/a", "TBD", "none", "\n\t", "\r\n\x00"} {
 			sBad := sampleStage4Valid(charters)
 			sBad.CoverageAudit.UnansweredTaskQuestions = []string{bad}
-			_, err := ValidateStage4(mustJSON(t, sBad), validIDs, charters)
+			_, _, err := ValidateStage4(mustJSON(t, sBad), validIDs, charters)
 			assertSemanticError(t, err)
 		}
 
@@ -1209,7 +1295,7 @@ func TestValidateStage4(t *testing.T) {
 		for i := range sOver.CoverageAudit.UnansweredTaskQuestions {
 			sOver.CoverageAudit.UnansweredTaskQuestions[i] = fmt.Sprintf("Unanswered question %d?", i+1)
 		}
-		if _, err := ValidateStage4(mustJSON(t, sOver), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
+		if _, _, err := ValidateStage4(mustJSON(t, sOver), validIDs, charters); !errors.Is(err, provider.ErrSchemaValidation) {
 			t.Fatalf("expected ErrSchemaValidation for 21 unanswered_task_questions, got %v", err)
 		}
 	})
@@ -1292,12 +1378,220 @@ func assertSemanticError(t *testing.T, err error) {
 }
 
 func TestValidateTitleAndSanitizer_UnicodeControls(t *testing.T) {
-	for _, bad := range []string{"bad\u0085title", "bad\u009btitle", "bad\u2028title", "bad\u202etitle"} {
-		if err := validateTitle("stage4", "findings[0].title", bad); !errors.Is(err, ErrSemanticValidation) {
+	for _, bad := range []string{
+		"bad\u0085title",
+		"bad\u009btitle",
+		"bad\u2028title",
+		"bad\u202etitle",
+		strings.Repeat("\u200b", 5),
+		strings.Repeat("\u200b", 130),
+		strings.Repeat("\u200b", MaxTitleRunes-1) + "abc",
+	} {
+		if _, _, err := normalizeAndValidateTitle("stage4", "findings[0].title", bad); !errors.Is(err, ErrSemanticValidation) {
 			t.Fatalf("expected ErrSemanticValidation for %q, got %v", bad, err)
 		}
 	}
 	if got := SanitizeSingleLineRunes("a\u0085b\u009bc\u2028d\u202ee", 40); got != "a b c d e" {
 		t.Fatalf("SanitizeSingleLineRunes(C1/bidi) = %q, want %q", got, "a b c d e")
 	}
+}
+
+func TestTruncateTitleWordBoundary(t *testing.T) {
+	input128 := "Missing nil check on session authentication token handler causes unrecoverable panic when downstream proxy strips bearer headers"
+	if got := utf8.RuneCountInString(input128); got != 128 {
+		t.Fatalf("fixture input128 rune count = %d, want 128", got)
+	}
+	want128 := "Missing nil check on session authentication token handler causes unrecoverable panic when downstream proxy strips…"
+
+	input137 := "Stage 4 adjudicator drops valid security findings when parallel timeout recovery races with repair retry cancellation across all workers!"
+	if got := utf8.RuneCountInString(input137); got != 137 {
+		t.Fatalf("fixture input137 rune count = %d, want 137", got)
+	}
+	want137 := "Stage 4 adjudicator drops valid security findings when parallel timeout recovery races with repair retry cancellation…"
+
+	tests := []struct {
+		name      string
+		in        string
+		maxRunes  int
+		wantOut   string
+		wantTrunc bool
+	}{
+		{
+			name:      "exact 120 ASCII runes unchanged",
+			in:        strings.Repeat("a", MaxTitleRunes),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("a", MaxTitleRunes),
+			wantTrunc: false,
+		},
+		{
+			name:      "128-rune ASCII word-boundary cut",
+			in:        input128,
+			maxRunes:  MaxTitleRunes,
+			wantOut:   want128,
+			wantTrunc: true,
+		},
+		{
+			name:      "137-rune ASCII word-boundary cut",
+			in:        input137,
+			maxRunes:  MaxTitleRunes,
+			wantOut:   want137,
+			wantTrunc: true,
+		},
+		{
+			name:      "padded 119 runes trimmed without truncation",
+			in:        "   " + strings.Repeat("b", MaxTitleRunes-1) + "   ",
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("b", MaxTitleRunes-1),
+			wantTrunc: false,
+		},
+		{
+			name:      "121+ multibyte accented runes without spaces hard-cut",
+			in:        strings.Repeat("é", MaxTitleRunes+5),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("é", MaxTitleRunes-1) + "…",
+			wantTrunc: true,
+		},
+		{
+			name:      "121+ CJK without spaces hard-cut",
+			in:        strings.Repeat("界", MaxTitleRunes+5),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("界", MaxTitleRunes-1) + "…",
+			wantTrunc: true,
+		},
+		{
+			name:      "121+ CJK with space at >= maxRunes/2 word-boundary cut",
+			in:        strings.Repeat("界", 100) + " " + strings.Repeat("測", 30),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("界", 100) + "…",
+			wantTrunc: true,
+		},
+		{
+			name:      "combining mark Mn at cut boundary dropped before ellipsis",
+			in:        strings.Repeat("a", MaxTitleRunes-3) + "e\u0301" + "zzz",
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("a", MaxTitleRunes-3) + "e…",
+			wantTrunc: true,
+		},
+		{
+			name:      "ZWJ Cf at cut boundary dropped before ellipsis",
+			in:        strings.Repeat("a", MaxTitleRunes-3) + "x\u200d" + "zzz",
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("a", MaxTitleRunes-3) + "x…",
+			wantTrunc: true,
+		},
+		{
+			name:      "trailing comma cleaned before ellipsis",
+			in:        strings.Repeat("a", 100) + ", " + strings.Repeat("b", 30),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("a", 100) + "…",
+			wantTrunc: true,
+		},
+		{
+			name:      "trailing semicolon cleaned before ellipsis",
+			in:        strings.Repeat("a", 100) + "; " + strings.Repeat("b", 30),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("a", 100) + "…",
+			wantTrunc: true,
+		},
+		{
+			name:      "trailing colon cleaned before ellipsis",
+			in:        strings.Repeat("a", 100) + ": " + strings.Repeat("b", 30),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("a", 100) + "…",
+			wantTrunc: true,
+		},
+		{
+			name:      "trailing hyphen cleaned before ellipsis",
+			in:        strings.Repeat("a", 100) + " - " + strings.Repeat("b", 30),
+			maxRunes:  MaxTitleRunes,
+			wantOut:   strings.Repeat("a", 100) + "…",
+			wantTrunc: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, trunc := truncateTitleWordBoundary(tc.in, tc.maxRunes)
+			if trunc != tc.wantTrunc {
+				t.Fatalf("truncated = %v, want %v (out=%q)", trunc, tc.wantTrunc, got)
+			}
+			if got != tc.wantOut {
+				t.Fatalf("out = %q (%d runes), want %q (%d runes)",
+					got, utf8.RuneCountInString(got), tc.wantOut, utf8.RuneCountInString(tc.wantOut))
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("output is not valid UTF-8: %q", got)
+			}
+			if utf8.RuneCountInString(got) > tc.maxRunes {
+				t.Fatalf("output rune count %d exceeds %d", utf8.RuneCountInString(got), tc.maxRunes)
+			}
+		})
+	}
+}
+
+func FuzzTruncateTitleWordBoundary(f *testing.F) {
+	f.Add("")
+	f.Add("   ")
+	f.Add("short title")
+	f.Add(strings.Repeat("a", MaxTitleRunes))
+	f.Add("   " + strings.Repeat("a", MaxTitleRunes-1) + "   ")
+	f.Add(strings.Repeat("word ", 40))
+	f.Add(strings.Repeat("é", MaxTitleRunes+10))
+	f.Add(strings.Repeat("界", MaxTitleRunes+10))
+	f.Add(strings.Repeat("a", MaxTitleRunes-3) + "e\u0301zzz")
+	f.Add(strings.Repeat("a", MaxTitleRunes-3) + "x\u200dzzz")
+	f.Add(strings.Repeat("-", MaxTitleRunes+10))
+	f.Add(strings.Repeat("\u200b", 5))
+	f.Add(strings.Repeat("\u200b", MaxTitleRunes+10))
+	f.Add(strings.Repeat("\u200b", MaxTitleRunes-1) + "abc")
+
+	f.Fuzz(func(t *testing.T, s string) {
+		if !utf8.ValidString(s) {
+			return
+		}
+		trimmed := strings.Trim(s, " ")
+		out, truncated := truncateTitleWordBoundary(s, MaxTitleRunes)
+		if !utf8.ValidString(out) {
+			t.Fatalf("invalid UTF-8 output for input %q: %q", s, out)
+		}
+		if gotRunes := utf8.RuneCountInString(out); gotRunes > MaxTitleRunes {
+			t.Fatalf("output exceeds %d runes (%d): %q", MaxTitleRunes, gotRunes, out)
+		}
+		if strings.TrimSpace(trimmed) != "" && strings.TrimSpace(out) == "" {
+			t.Fatalf("non-blank input %q produced blank output %q", s, out)
+		}
+		if utf8.RuneCountInString(trimmed) <= MaxTitleRunes {
+			if truncated {
+				t.Fatalf("short input %q unexpectedly reported truncated=true", s)
+			}
+			if out != trimmed {
+				t.Fatalf("short input %q: out=%q, want %q", s, out, trimmed)
+			}
+		} else {
+			if !truncated {
+				t.Fatalf("long input %q unexpectedly reported truncated=false", s)
+			}
+			if !strings.HasSuffix(out, "…") {
+				t.Fatalf("truncated output %q missing ellipsis", out)
+			}
+			prefix := strings.TrimSuffix(out, "…")
+			if !strings.HasPrefix(trimmed, prefix) {
+				t.Fatalf("trimmed input %q does not have prefix %q", trimmed, prefix)
+			}
+		}
+
+		// Also verify normalizeAndValidateTitle invariants: accepted titles always
+		// contain at least one visible rune (before '…' if truncated).
+		if norm, normTrunc, err := normalizeAndValidateTitle("stage4", "findings[0].title", s); err == nil {
+			if !utf8.ValidString(norm) || utf8.RuneCountInString(norm) > MaxTitleRunes {
+				t.Fatalf("normalizeAndValidateTitle(%q) returned invalid/overlong %q", s, norm)
+			}
+			if !hasVisibleTitleRune(norm) {
+				t.Fatalf("normalizeAndValidateTitle(%q) accepted invisible title %q", s, norm)
+			}
+			if normTrunc && (!strings.HasSuffix(norm, "…") || !hasVisibleTitleRune(strings.TrimSuffix(norm, "…"))) {
+				t.Fatalf("normalizeAndValidateTitle(%q) accepted invisible truncated prefix %q", s, norm)
+			}
+		}
+	})
 }

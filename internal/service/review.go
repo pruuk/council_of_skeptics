@@ -18,6 +18,7 @@ type ReviewRequest struct {
 	Targets        []string
 	DiffSpec       string
 	Rules          []string
+	FocusPaths     []string
 	Task           string
 	TaskFile       string // CLI-only; left empty by MCP
 	MaxInlineBytes int64  // CLI-only; left 0 by MCP
@@ -67,6 +68,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 			task:           req.Task,
 			taskFile:       req.TaskFile,
 			rules:          req.Rules,
+			focusPaths:     req.FocusPaths,
 			repoRoot:       req.RepoRoot,
 			maxInlineBytes: req.MaxInlineBytes,
 			keepStage:      req.KeepStage,

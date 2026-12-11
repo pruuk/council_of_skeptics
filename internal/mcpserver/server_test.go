@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1600,6 +1601,117 @@ func TestMCPMultiPathRootAggregation(t *testing.T) {
 		}
 		if fb.modeCalled {
 			t.Fatal("ResolveEffectiveMode MUST NOT be called when explicit paths fail allowlist")
+		}
+	})
+}
+
+func TestMCPFocusPathsForwarding(t *testing.T) {
+	wantFocus := []string{"internal/web", "internal/questengine/engine.go"}
+
+	var (
+		mu              sync.Mutex
+		gotStartFocus   []string
+		gotReviewFocus  []string
+		gotEstimateFocus []string
+	)
+
+	startDone := make(chan struct{}, 1)
+	fb := &fakeBackend{
+		reviewFn: func(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			mu.Lock()
+			if req.Task == "async-start" {
+				gotStartFocus = append([]string(nil), req.FocusPaths...)
+				select {
+				case startDone <- struct{}{}:
+				default:
+				}
+			} else {
+				gotReviewFocus = append([]string(nil), req.FocusPaths...)
+			}
+			mu.Unlock()
+			return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeCAR, Provider: "mock"}}, nil
+		},
+		estimateFn: func(_ context.Context, req service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
+			mu.Lock()
+			gotEstimateFocus = append([]string(nil), req.FocusPaths...)
+			mu.Unlock()
+			return service.EstimateJSON{Mode: "car", Provider: "mock"}, nil
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+
+	t.Run("skeptics_start_review", func(t *testing.T) {
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_start_review",
+			Arguments: map[string]any{
+				"mode":        "car",
+				"task":        "async-start",
+				"focus_paths": wantFocus,
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_start_review returned tool error: %s", firstText(t, res))
+		}
+		select {
+		case <-startDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for async review backend call")
+		}
+		mu.Lock()
+		got := append([]string(nil), gotStartFocus...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, wantFocus) {
+			t.Fatalf("skeptics_start_review FocusPaths = %v, want %v", got, wantFocus)
+		}
+	})
+
+	t.Run("skeptics_review", func(t *testing.T) {
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_review",
+			Arguments: map[string]any{
+				"mode":        "car",
+				"task":        "sync-review",
+				"focus_paths": wantFocus,
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_review returned tool error: %s", firstText(t, res))
+		}
+		mu.Lock()
+		got := append([]string(nil), gotReviewFocus...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, wantFocus) {
+			t.Fatalf("skeptics_review FocusPaths = %v, want %v", got, wantFocus)
+		}
+	})
+
+	t.Run("skeptics_estimate", func(t *testing.T) {
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"mode":        "car",
+				"focus_paths": wantFocus,
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_estimate returned tool error: %s", firstText(t, res))
+		}
+		mu.Lock()
+		got := append([]string(nil), gotEstimateFocus...)
+		mu.Unlock()
+		if !reflect.DeepEqual(got, wantFocus) {
+			t.Fatalf("skeptics_estimate FocusPaths = %v, want %v", got, wantFocus)
 		}
 	})
 }

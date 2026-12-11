@@ -163,6 +163,7 @@ type reviewInput struct {
 	Repo           string   `json:"repo,omitempty"`
 	Diff           string   `json:"diff,omitempty"`
 	Rules          []string `json:"rules,omitempty"`
+	FocusPaths     []string `json:"focus_paths,omitempty"`
 	Task           string   `json:"task,omitempty"`
 	Mode           string   `json:"mode,omitempty"`
 	Access         string   `json:"access,omitempty"`
@@ -182,6 +183,7 @@ type estimateInput struct {
 	Repo         string   `json:"repo,omitempty"`
 	Diff         string   `json:"diff,omitempty"`
 	Rules        []string `json:"rules,omitempty"`
+	FocusPaths   []string `json:"focus_paths,omitempty"`
 	Task         string   `json:"task,omitempty"`
 	Mode         string   `json:"mode,omitempty"`
 	Access       string   `json:"access,omitempty"`
@@ -292,6 +294,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 			Targets:        resolvedTargets,
 			DiffSpec:       in.Diff,
 			Rules:          resolvedRules,
+			FocusPaths:     in.FocusPaths,
 			Task:           in.Task,
 			Profile:        in.Profile,
 			Provider:       in.Provider,
@@ -417,6 +420,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 		Targets:      resolvedTargets,
 		DiffSpec:     in.Diff,
 		Rules:        resolvedRules,
+		FocusPaths:   in.FocusPaths,
 		Task:         in.Task,
 		Profile:      in.Profile,
 		Provider:     in.Provider,
@@ -700,6 +704,11 @@ func reviewInputSchema() map[string]any {
 				"items":       map[string]any{"type": "string"},
 				"description": "Optional rule or convention file paths to include as review context. For CAR reviews of planned work, pass the plan or spec file path here so reviewers can verify intentional-by-plan behavior.",
 			},
+			"focus_paths": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional repo-relative file or directory paths (CAR mode only) to prioritize in Tier 1 before general repo staging (max 200 entries).",
+			},
 			"task": map[string]any{
 				"type":        "string",
 				"description": "Inline task description or acceptance criteria for the review.",
@@ -775,6 +784,11 @@ func estimateInputSchema() map[string]any {
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
 				"description": "Optional rule or convention file paths.",
+			},
+			"focus_paths": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional repo-relative file or directory paths (CAR mode only) to prioritize in Tier 1 before general repo staging (max 200 entries).",
 			},
 			"task": map[string]any{
 				"type":        "string",

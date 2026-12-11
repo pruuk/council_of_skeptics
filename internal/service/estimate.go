@@ -65,6 +65,7 @@ type EstimateRequest struct {
 	Targets        []string
 	DiffSpec       string
 	Rules          []string
+	FocusPaths     []string
 	Task           string
 	TaskFile       string // CLI-only; left empty by MCP
 	MaxInlineBytes int64  // CLI-only; left 0 by MCP
@@ -108,6 +109,7 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 			task:           req.Task,
 			taskFile:       req.TaskFile,
 			rules:          req.Rules,
+			focusPaths:     req.FocusPaths,
 			repoRoot:       req.RepoRoot,
 			maxInlineBytes: req.MaxInlineBytes,
 			keepStage:      req.KeepStage,
@@ -205,7 +207,10 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 	}
 	var warnings []string
 	if len(panel.timeoutWarnings) > 0 {
-		warnings = append([]string(nil), panel.timeoutWarnings...)
+		warnings = append(warnings, panel.timeoutWarnings...)
+	}
+	if panel.ws != nil && len(panel.ws.Manifest.Warnings) > 0 {
+		warnings = append(warnings, panel.ws.Manifest.Warnings...)
 	}
 
 	return EstimateJSON{

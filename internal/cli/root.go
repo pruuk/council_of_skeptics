@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/config"
+	"github.com/pruuk/council_of_skeptics/internal/mcpserver"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 	"github.com/pruuk/council_of_skeptics/internal/service"
@@ -22,6 +23,11 @@ var Version = "0.1.0-dev"
 
 // readBuildInfo is injectable for testing runVersion.
 var readBuildInfo = debug.ReadBuildInfo
+
+type cliService interface {
+	mcpserver.Backend
+	Stage(ctx context.Context, req service.StageRequest, stderr io.Writer) (service.StageOutput, error)
+}
 
 // Runner executes CLI subcommands with injectable dependencies for testing.
 type Runner struct {
@@ -34,6 +40,9 @@ type Runner struct {
 	// OnWorkspace is an optional observer invoked with a staged workspace directory before Close().
 	// Implementations MUST be concurrency-safe when used under concurrent MCP calls.
 	OnWorkspace func(dir string)
+	// svcOverride is an unexported test hook allowing unit tests to capture exact
+	// service requests constructed by CLI flag parsing.
+	svcOverride cliService
 }
 
 // DefaultRunner returns a Runner wired with production defaults.
@@ -175,7 +184,10 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func (r *Runner) service() *service.Service {
+func (r *Runner) service() cliService {
+	if r.svcOverride != nil {
+		return r.svcOverride
+	}
 	return &service.Service{
 		ProviderFactory: r.ProviderFactory,
 		LoadOptionsHook: r.LoadOptionsHook,

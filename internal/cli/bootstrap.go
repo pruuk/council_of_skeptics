@@ -85,6 +85,7 @@ type stageFlags struct {
 	task           string
 	taskFile       string
 	rules          stringSliceFlag
+	focusPaths     stringSliceFlag
 	repoRoot       string
 	maxInlineBytes int64
 	keepStage      bool
@@ -97,6 +98,7 @@ func (sf *stageFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&sf.task, "task", "", "Inline task / acceptance criteria text")
 	fs.StringVar(&sf.taskFile, "task-file", "", "Path to task / acceptance criteria file")
 	fs.Var(&sf.rules, "rules", "Path to rules file to stage (repeatable)")
+	fs.Var(&sf.focusPaths, "focus", "Repo-relative file or directory path to prioritize in CAR Tier 1 (repeatable, max 200)")
 	fs.StringVar(&sf.repoRoot, "repo", "", "Repository root directory (CAR mode defaults to '.')")
 	fs.Int64Var(&sf.maxInlineBytes, "max-inline-bytes", 0, "Maximum inline evidence pack bytes")
 	fs.BoolVar(&sf.keepStage, "keep-stage", false, "Keep the staged workspace directory on disk after exit")

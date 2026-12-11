@@ -45,6 +45,7 @@ func (r *Runner) runStage(ctx context.Context, args []string, stdout, stderr io.
 		Targets:        []string(sf.targets),
 		DiffSpec:       sf.diffSpec,
 		Rules:          []string(sf.rules),
+		FocusPaths:     []string(sf.focusPaths),
 		Task:           sf.task,
 		TaskFile:       sf.taskFile,
 		MaxInlineBytes: sf.maxInlineBytes,
@@ -83,6 +84,12 @@ func writeStageManifest(w io.Writer, out service.StageOutput, keepStage bool) {
 		fmt.Fprintf(w, "Truncations (%d):\n", len(m.Truncations))
 		for _, tr := range m.Truncations {
 			fmt.Fprintf(w, "  - %s\n", tr)
+		}
+	}
+	if len(m.Warnings) > 0 {
+		fmt.Fprintf(w, "Warnings (%d):\n", len(m.Warnings))
+		for _, warn := range m.Warnings {
+			fmt.Fprintf(w, "  - %s\n", warn)
 		}
 	}
 }

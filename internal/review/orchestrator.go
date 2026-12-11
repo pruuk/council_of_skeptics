@@ -210,8 +210,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Always seed warnings with caller-supplied initial warnings (e.g. explicit
-	// timeout warnings) and Stage 1 manifest truncations so they are never silent.
-	warnings := make([]string, 0, len(req.InitialWarnings)+len(req.Workspace.Manifest.Truncations))
+	// timeout warnings), Stage 1 manifest truncations, and Stage 1 manifest
+	// warnings so they are never silent.
+	warnings := make([]string, 0, len(req.InitialWarnings)+len(req.Workspace.Manifest.Truncations)+len(req.Workspace.Manifest.Warnings))
 	for _, w := range req.InitialWarnings {
 		warnings = append(warnings, w)
 		diag.logWarning("stage1", w)
@@ -219,6 +220,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	for _, tr := range req.Workspace.Manifest.Truncations {
 		warnings = append(warnings, tr)
 		diag.logWarning("stage1", tr)
+	}
+	for _, mw := range req.Workspace.Manifest.Warnings {
+		warnings = append(warnings, mw)
+		diag.logWarning("stage1", mw)
 	}
 
 	// Upfront inline pre-check whenever ANY active role resolves to ToolPolicyNone
@@ -394,9 +399,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		Stage:   "stage4",
 		Message: "Running Stage 4 adjudication and coverage audit",
 	})
-	stage4Out, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
+	stage4Out, stage4Warnings, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 	if err != nil {
 		return Result{}, err
+	}
+	for _, w := range stage4Warnings {
+		warnings = append(warnings, w)
+		diag.logWarning("stage4", w)
 	}
 	if stage4Model != "" {
 		observedModels[adjudicatorRoleID] = stage4Model
@@ -1104,6 +1113,11 @@ func runStage3(
 	return out, nil
 }
 
+type stage4Validated struct {
+	output   Stage4Output
+	warnings []string
+}
+
 func runStage4(
 	ctx context.Context,
 	req Request,
@@ -1119,10 +1133,10 @@ func runStage4(
 	stage3TimedOut []string,
 	rc resolvedRole,
 	maxRepairRetries int,
-) (Stage4Output, string, error) {
+) (Stage4Output, []string, string, error) {
 	evCtx, err := buildEvidenceContext(req.Workspace, rc.ToolsEnabled)
 	if err != nil {
-		return Stage4Output{}, "", err
+		return Stage4Output{}, nil, "", err
 	}
 
 	userPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
@@ -1138,7 +1152,7 @@ func runStage4(
 		Stage3TimedOut:    stage3TimedOut,
 	})
 	if err != nil {
-		return Stage4Output{}, "", err
+		return Stage4Output{}, nil, "", err
 	}
 
 	repairCtxPacket := struct {
@@ -1156,7 +1170,7 @@ func runStage4(
 	}
 	repairCtxJSON, err := json.Marshal(repairCtxPacket)
 	if err != nil {
-		return Stage4Output{}, "", fmt.Errorf("stage4: marshal repair context: %w", err)
+		return Stage4Output{}, nil, "", fmt.Errorf("stage4: marshal repair context: %w", err)
 	}
 
 	invReq := provider.InvokeRequest{
@@ -1177,8 +1191,12 @@ func runStage4(
 		"stage4",
 		adjudicatorRoleID,
 		invReq,
-		func(raw []byte) (Stage4Output, error) {
-			return ValidateStage4(raw, validFindingIDs, selectedCharterIDs)
+		func(raw []byte) (stage4Validated, error) {
+			out, warns, verr := ValidateStage4(raw, validFindingIDs, selectedCharterIDs)
+			if verr != nil {
+				return stage4Validated{}, verr
+			}
+			return stage4Validated{output: out, warnings: warns}, nil
 		},
 		string(repairCtxJSON),
 		maxRepairRetries,
@@ -1201,15 +1219,15 @@ func runStage4(
 			Status:   "error",
 			Err:      err,
 		})
-		return Stage4Output{}, "", err
+		return Stage4Output{}, nil, "", err
 	}
 	if flaggedOut != nil {
 		if maxRepairRetries == 0 {
-			return Stage4Output{}, "", fmt.Errorf("stage4 adjudicator failed validation: %s", flaggedOut.Error)
+			return Stage4Output{}, nil, "", fmt.Errorf("stage4 adjudicator failed validation: %s", flaggedOut.Error)
 		}
-		return Stage4Output{}, "", fmt.Errorf("stage4 adjudicator failed validation after repair retry: %s", flaggedOut.Error)
+		return Stage4Output{}, nil, "", fmt.Errorf("stage4 adjudicator failed validation after repair retry: %s", flaggedOut.Error)
 	}
-	return val, model, nil
+	return val.output, val.warnings, model, nil
 }
 
 func acquireSemaphore(

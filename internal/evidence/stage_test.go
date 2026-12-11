@@ -1570,6 +1570,766 @@ func TestStageRules_DisplayPathAndPromptPrivacy(t *testing.T) {
 	})
 }
 
+func TestNormalizeOrderingKey(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr error
+	}{
+		{name: "posix_rel_file", raw: "internal/web/hub.go", want: "internal/web/hub.go"},
+		{name: "windows_backslashes", raw: `internal\web\hub.go`, want: "internal/web/hub.go"},
+		{name: "dot_slash_prefix", raw: "./src/lower.rs", want: "src/lower.rs"},
+		{name: "trailing_slash_dir", raw: "internal/web/", want: "internal/web"},
+		{name: "whitespace_trimmed", raw: "  internal/web/hub.go  ", want: "internal/web/hub.go"},
+		{name: "empty", raw: "", wantErr: secerr.ErrValidation},
+		{name: "blank", raw: "   \t ", wantErr: secerr.ErrValidation},
+		{name: "dot", raw: ".", wantErr: secerr.ErrValidation},
+		{name: "dot_slash", raw: "./", wantErr: secerr.ErrValidation},
+		{name: "dotdot_leading", raw: "../escape.go", wantErr: secerr.ErrTrustBoundary},
+		{name: "dotdot_embedded", raw: "a/../b.go", wantErr: secerr.ErrTrustBoundary},
+		{name: "dotdot_backslash", raw: `..\escape.go`, wantErr: secerr.ErrTrustBoundary},
+		{name: "posix_abs", raw: "/etc/passwd", wantErr: secerr.ErrTrustBoundary},
+		{name: "windows_drive", raw: `C:\repo\a.go`, wantErr: secerr.ErrTrustBoundary},
+		{name: "unc_backslash", raw: `\\server\share\a.go`, wantErr: secerr.ErrTrustBoundary},
+		{name: "unc_slash", raw: "//server/share/a.go", wantErr: secerr.ErrTrustBoundary},
+		{name: "device_question", raw: `\\?\C:\a.go`, wantErr: secerr.ErrTrustBoundary},
+		{name: "device_dot", raw: `\\.\C:\a.go`, wantErr: secerr.ErrTrustBoundary},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizeOrderingKey(tc.raw)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("normalizeOrderingKey(%q) err = %v, want %v (got=%q)", tc.raw, err, tc.wantErr, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalizeOrderingKey(%q) unexpected err = %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("normalizeOrderingKey(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractCitedRepoPaths(t *testing.T) {
+	t.Run("extracts_files_and_multiseg_dirs_skips_urls_1seg_and_traversal", func(t *testing.T) {
+		doc := strings.Join([]string{
+			"# Plan",
+			"See internal/web/hub.go:42 and ./src/lower.rs for details.",
+			"Also check store/characters.go:598-608, internal/web/hub.go:120-135, src/lower.rs:L40, and src/lower.rs:L40-L55.",
+			"Also check world/dogmud/quests/28.yaml#L10 and world/dogmud/quests/28.yaml#L10-L20.",
+			"Backticked `internal/web/hub.go` and parenthesized (internal/web/hub.go:42:5) deduplicate.",
+			"Packages: `internal/questengine/` and internal/citeddir/.",
+			"Single-segment dirs src/ and docs/ must be skipped.",
+			"URLs https://example.com/a/b.html and http://foo.bar/x/y.go and file:///a/b.go and mailto:user@example.com/a.go must be skipped.",
+			"Traversal ../escape.go and /etc/passwd and C:\\repo\\a.go and \\\\server\\share\\a.go must be skipped.",
+		}, "\n")
+
+		files, dirs, hitCap := extractCitedRepoPaths([]byte(doc), maxRawCitedTokens)
+		if hitCap {
+			t.Fatalf("expected hitRawCap=false, got true")
+		}
+		wantFiles := []string{
+			"internal/web/hub.go",
+			"src/lower.rs",
+			"store/characters.go",
+			"world/dogmud/quests/28.yaml",
+		}
+		wantDirs := []string{
+			"internal/questengine",
+			"internal/citeddir",
+		}
+		if !reflect.DeepEqual(files, wantFiles) {
+			t.Errorf("files = %v, want %v", files, wantFiles)
+		}
+		if !reflect.DeepEqual(dirs, wantDirs) {
+			t.Errorf("dirs = %v, want %v", dirs, wantDirs)
+		}
+	})
+
+	t.Run("raw_token_cap_flag", func(t *testing.T) {
+		doc := []byte("a/f1.go a/f2.go a/f3.go a/f4.go")
+		files, dirs, hitCap := extractCitedRepoPaths(doc, 3)
+		if !hitCap {
+			t.Fatalf("expected hitRawCap=true when tokens exceed cap 3")
+		}
+		if len(files)+len(dirs) != 3 {
+			t.Fatalf("expected 3 unique tokens, got files=%v dirs=%v", files, dirs)
+		}
+
+		files2, dirs2, hitCap2 := extractCitedRepoPaths(doc, 4)
+		if hitCap2 {
+			t.Fatalf("expected hitRawCap=false when tokens equal cap 4")
+		}
+		if len(files2)+len(dirs2) != 4 {
+			t.Fatalf("expected 4 unique tokens, got files=%v dirs=%v", files2, dirs2)
+		}
+	})
+}
+
+func TestStageCAR_PlanFocusAndCitedSeeding(t *testing.T) {
+	ctx := context.Background()
+
+	type pathRole struct {
+		RelPath string
+		Role    string
+	}
+	stagedPathRoles := func(m Manifest) []pathRole {
+		out := make([]pathRole, 0, len(m.StagedFiles))
+		for _, sf := range m.StagedFiles {
+			out = append(out, pathRole{RelPath: sf.RelPath, Role: sf.Role})
+		}
+		return out
+	}
+
+	buildSevenTierRepo := func(t *testing.T) (repo string, planPath string) {
+		t.Helper()
+		repo = initTestGitRepo(t)
+
+		// Tier 1 (FocusPaths: ["internal/web"]):
+		mustWriteFile(t, filepath.Join(repo, "internal", "web", "hub.go"), "package web\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "web", "context.md"), "# web context\n") // -> Tier 3 RoleContext!
+		// Segment boundary check (must NOT match "internal/web"):
+		mustWriteFile(t, filepath.Join(repo, "internal", "webhooks", "other.go"), "package webhooks\n")
+
+		// Tier 2 (target-cited file + multi-segment dir):
+		mustWriteFile(t, filepath.Join(repo, "internal", "questengine", "engine.go"), "package questengine\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "questengine", "context.md"), "# questengine context\n") // -> Tier 3
+		mustWriteFile(t, filepath.Join(repo, "internal", "questengine", "sibling.go"), "package questengine\n")   // -> Tier 4
+		mustWriteFile(t, filepath.Join(repo, "internal", "citeddir", "code.go"), "package citeddir\n")            // -> Tier 2
+		mustWriteFile(t, filepath.Join(repo, "internal", "citeddir", "notes.md"), "# citeddir notes\n")           // -> Tier 7 (cited doc)
+
+		// Tiers 5-6 (untouched/unmatched):
+		mustWriteFile(t, filepath.Join(repo, "internal", "other", "context.md"), "# other context\n") // -> Tier 5
+		mustWriteFile(t, filepath.Join(repo, "internal", "other", "svc.go"), "package other\n")       // -> Tier 6
+		mustWriteFile(t, filepath.Join(repo, "internal", "taskonly", "only_in_task.go"), "package taskonly\n")
+
+		// Tier 7 (docs):
+		mustWriteFile(t, filepath.Join(repo, "docs", "cited.md"), "# cited doc\n")
+
+		// Plan target citing internal/questengine/engine.go, internal/citeddir/,
+		// missing internal/other/missing.go, and doc docs/cited.md.
+		planPath = filepath.Join(repo, "docs", "plans", "plan.md")
+		planBody := strings.Join([]string{
+			"# Plan",
+			"Modify `internal/questengine/engine.go:42` and package `internal/citeddir/`.",
+			"Also references nonexistent `internal/other/missing.go` and doc `docs/cited.md`.",
+		}, "\n")
+		mustWriteFile(t, planPath, planBody)
+
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		return repo, planPath
+	}
+
+	t.Run("A_uncapped_full_seven_tier_exact_order", func(t *testing.T) {
+		repo, planPath := buildSevenTierRepo(t)
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{planPath},
+			Task:       "Review plan; note internal/taskonly/only_in_task.go is only mentioned in task.",
+			FocusPaths: []string{"internal/web"},
+		})
+		if err != nil {
+			t.Fatalf("Stage Plan CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPathRoles(ws.Manifest)
+		want := []pathRole{
+			{"meta/task.md", RoleTask},
+			{"targets/01-plan.md", RoleTarget},
+			// Tier 1: diffAndFocusFiles
+			{"repo/internal/web/hub.go", RoleRepo},
+			// Tier 2: targetCitedFiles (non-doc, non-context.md)
+			{"repo/internal/citeddir/code.go", RoleRepo},
+			{"repo/internal/questengine/engine.go", RoleRepo},
+			// Tier 3: priorityContext
+			{"repo/internal/questengine/context.md", RoleContext},
+			{"repo/internal/web/context.md", RoleContext},
+			// Tier 4: touchedDirSourceSiblings
+			{"repo/internal/questengine/sibling.go", RoleRepo},
+			// Tier 5: otherContext
+			{"repo/internal/other/context.md", RoleContext},
+			// Tier 6: otherSourceFiles
+			{"repo/internal/other/svc.go", RoleRepo},
+			{"repo/internal/taskonly/only_in_task.go", RoleRepo},
+			{"repo/internal/webhooks/other.go", RoleRepo},
+			// Tier 7: otherDocFiles
+			{"repo/docs/cited.md", RoleRepo},
+			{"repo/internal/citeddir/notes.md", RoleRepo},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("7-tier order mismatch:\n got: %+v\nwant: %+v", got, want)
+		}
+		if len(ws.Manifest.Warnings) != 0 {
+			t.Fatalf("expected zero warnings, got %v", ws.Manifest.Warnings)
+		}
+	})
+
+	t.Run("B_tight_cap_tiers_1_to_4_survive_filler_truncated", func(t *testing.T) {
+		repo, planPath := buildSevenTierRepo(t)
+		for i := 0; i < 30; i++ {
+			mustWriteFile(t, filepath.Join(repo, "_datafiles", "world", "default", "items", fmt.Sprintf("item_%02d.yaml", i)), "id: 1\n")
+		}
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "add filler")
+
+		caps := DefaultCaps()
+		// 1 target + 1 Tier 1 + 2 Tier 2 + 2 Tier 3 + 1 Tier 4 = 7 files; filler in Tier 6 must truncate.
+		caps.MaxStagedFiles = 7
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{planPath},
+			FocusPaths: []string{"internal/web"},
+			Caps:       caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage tight-cap Plan CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"targets/01-plan.md",
+			"repo/internal/web/hub.go",
+			"repo/internal/citeddir/code.go",
+			"repo/internal/questengine/engine.go",
+			"repo/internal/questengine/context.md",
+			"repo/internal/web/context.md",
+			"repo/internal/questengine/sibling.go",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("tight-cap order mismatch:\n got: %v\nwant: %v", got, want)
+		}
+		if len(ws.Manifest.Truncations) == 0 {
+			t.Fatalf("expected truncation entry for filler files")
+		}
+	})
+
+	t.Run("C_explicitly_focused_doc_dir_promotes_to_tier_1", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "docs", "arch", "overview.md"), "# Arch Overview\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "svc.go"), "package internal\n")
+		planPath := filepath.Join(repo, "plan.md")
+		mustWriteFile(t, planPath, "# Plan\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{planPath},
+			FocusPaths: []string{"docs/arch"},
+		})
+		if err != nil {
+			t.Fatalf("Stage focused doc dir failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"targets/01-plan.md",
+			"repo/docs/arch/overview.md", // promoted to Tier 1 ahead of internal/svc.go
+			"repo/internal/svc.go",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("focused doc dir order mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("D_unmatched_focus_paths_nonfatal_single_O1_warning", func(t *testing.T) {
+		repo, planPath := buildSevenTierRepo(t)
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{planPath},
+			FocusPaths: []string{"internal/web", "internal/typo1", "internal/typo2", "internal/typo3"},
+		})
+		if err != nil {
+			t.Fatalf("Stage with unmatched focus_paths must not fail, got: %v", err)
+		}
+		defer ws.Close()
+
+		if len(ws.Manifest.Truncations) != 0 {
+			t.Fatalf("unmatched focus_paths must not mark workspace truncated: %v", ws.Manifest.Truncations)
+		}
+		if len(ws.Manifest.Warnings) != 1 {
+			t.Fatalf("expected strictly 1 O(1) warning for 3 unmatched focus keys, got %d: %v", len(ws.Manifest.Warnings), ws.Manifest.Warnings)
+		}
+		if !strings.Contains(ws.Manifest.Warnings[0], "3") {
+			t.Fatalf("expected warning to carry exact unmatched count 3, got %q", ws.Manifest.Warnings[0])
+		}
+	})
+
+	t.Run("D2_focus_path_matching_explicit_target_produces_zero_unmatched_warnings", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		planPath := filepath.Join(repo, "docs", "plan.md")
+		mustWriteFile(t, planPath, "# Plan\n\nFocus includes the target file itself.\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "svc.go"), "package internal\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{planPath},
+			FocusPaths: []string{"docs/plan.md"},
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		if len(ws.Manifest.Warnings) != 0 {
+			t.Fatalf("expected zero unmatched-focus warnings when focus_paths matches explicit target, got %v", ws.Manifest.Warnings)
+		}
+	})
+
+	t.Run("E_diff_CAR_isolation_and_diff_CAR_focus_paths", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "internal", "diffed", "mod.go"), "package diffed\n// v1\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "pinned", "pin.go"), "package pinned\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "questengine", "engine.go"), "package questengine\n")
+		mustWriteFile(t, filepath.Join(repo, "aaa", "other.go"), "package aaa\n")
+		planPath := filepath.Join(repo, "plan.md")
+		mustWriteFile(t, planPath, "Cites `internal/questengine/engine.go`.\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+
+		mustWriteFile(t, filepath.Join(repo, "internal", "diffed", "mod.go"), "package diffed\n// v2\n")
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			DiffSpec:   "working",
+			Targets:    []string{planPath},
+			FocusPaths: []string{"internal/pinned/pin.go"},
+		})
+		if err != nil {
+			t.Fatalf("Stage diff CAR with FocusPaths failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"diff/changes.patch",
+			"targets/01-plan.md",
+			// Tier 1: diff-touched + explicit FocusPaths (sorted)
+			"repo/internal/diffed/mod.go",
+			"repo/internal/pinned/pin.go",
+			// Tier 6: aaa/other.go comes BEFORE internal/questengine/engine.go because cited seeding is OFF in diff CAR!
+			"repo/aaa/other.go",
+			"repo/internal/questengine/engine.go",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("diff CAR isolation/focus order mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("F_post_walk_200_cap_antistarvation_and_single_cap_warning", func(t *testing.T) {
+		t.Run("250_fake_before_real_still_seeds_real", func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			mustWriteFile(t, filepath.Join(repo, "aaa", "filler.go"), "package aaa\n")
+			mustWriteFile(t, filepath.Join(repo, "internal", "real", "a.go"), "package real\n")
+			var b strings.Builder
+			for i := 1; i <= 250; i++ {
+				fmt.Fprintf(&b, "See fake/p%03d.go\n", i)
+			}
+			b.WriteString("And real internal/real/a.go\n")
+			planPath := filepath.Join(repo, "plan.md")
+			mustWriteFile(t, planPath, b.String())
+			runGitTest(t, repo, "add", ".")
+			runGitTest(t, repo, "commit", "-m", "init")
+
+			ws, err := Stage(ctx, StageRequest{
+				Mode:     ModeCAR,
+				RepoRoot: repo,
+				Targets:  []string{planPath},
+			})
+			if err != nil {
+				t.Fatalf("Stage failed: %v", err)
+			}
+			defer ws.Close()
+
+			got := stagedPaths(ws.Manifest)
+			want := []string{
+				"targets/01-plan.md",
+				"repo/internal/real/a.go", // Tier 2 ahead of aaa/filler.go
+				"repo/aaa/filler.go",      // Tier 6
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("anti-starvation order mismatch:\n got: %v\nwant: %v", got, want)
+			}
+			if len(ws.Manifest.Warnings) != 0 {
+				t.Fatalf("expected 0 warnings when matched count (1) < 200 and raw count (251) < 4096, got %v", ws.Manifest.Warnings)
+			}
+		})
+
+		t.Run("205_existing_cited_files_in_separate_dirs_caps_tier_2_at_200_and_drops_overflow_to_tier_6", func(t *testing.T) {
+			repo := t.TempDir()
+			mustWriteFile(t, filepath.Join(repo, "aaa", "uncited.go"), "package aaa\n")
+			var b strings.Builder
+			for i := 0; i < 205; i++ {
+				dir := fmt.Sprintf("d%03d", i)
+				rel := dir + "/f.go"
+				mustWriteFile(t, filepath.Join(repo, dir, "f.go"), "package "+dir+"\n")
+				mustWriteFile(t, filepath.Join(repo, dir, "sib.go"), "package "+dir+"\n")
+				fmt.Fprintf(&b, "See %s\n", rel)
+			}
+			planPath := filepath.Join(t.TempDir(), "plan.md")
+			mustWriteFile(t, planPath, b.String())
+
+			caps := DefaultCaps()
+			caps.MaxStagedFiles = 600
+			ws, err := Stage(ctx, StageRequest{
+				Mode:     ModeCAR,
+				RepoRoot: repo,
+				Targets:  []string{planPath},
+				Caps:     caps,
+			})
+			if err != nil {
+				t.Fatalf("Stage failed: %v", err)
+			}
+			defer ws.Close()
+
+			paths := stagedPaths(ws.Manifest)
+			// index 0: targets/01-plan.md
+			// indices 1..200: Tier 2 (d000/f.go..d199/f.go)
+			// indices 201..400: Tier 4 (d000/sib.go..d199/sib.go)
+			// index 401: Tier 6 starts with aaa/uncited.go, followed by d200/f.go..d204/sib.go
+			if len(paths) != 1+205*2+1 {
+				t.Fatalf("expected %d staged files, got %d", 1+205*2+1, len(paths))
+			}
+			if paths[1] != "repo/d000/f.go" || paths[200] != "repo/d199/f.go" {
+				t.Fatalf("expected Tier 2 to contain d000/f.go..d199/f.go, got [1]=%q [200]=%q", paths[1], paths[200])
+			}
+			if paths[201] != "repo/d000/sib.go" || paths[400] != "repo/d199/sib.go" {
+				t.Fatalf("expected Tier 4 to contain d000/sib.go..d199/sib.go, got [201]=%q [400]=%q", paths[201], paths[400])
+			}
+			if paths[401] != "repo/aaa/uncited.go" || paths[402] != "repo/d200/f.go" {
+				t.Fatalf("expected overflow files d200/f.go..d204/f.go in Tier 6 after aaa/uncited.go, got [401]=%q [402]=%q", paths[401], paths[402])
+			}
+			if len(ws.Manifest.Warnings) != 1 {
+				t.Fatalf("expected strictly 1 O(1) warning for >200 matched cited files, got %d: %v", len(ws.Manifest.Warnings), ws.Manifest.Warnings)
+			}
+		})
+
+		t.Run("exact_cited_file_not_starved_by_broad_cited_dir_expansion", func(t *testing.T) {
+			repo := t.TempDir()
+			for i := 0; i < 205; i++ {
+				mustWriteFile(t, filepath.Join(repo, "aaa", "big", fmt.Sprintf("f%03d.go", i)), "package big\n")
+			}
+			mustWriteFile(t, filepath.Join(repo, "mmm", "uncited.go"), "package mmm\n")
+			mustWriteFile(t, filepath.Join(repo, "zzz", "exact.go"), "package zzz\n")
+			planPath := filepath.Join(t.TempDir(), "plan.md")
+			mustWriteFile(t, planPath, "Cites broad dir `aaa/big/` and exact file `zzz/exact.go`.\n")
+
+			caps := DefaultCaps()
+			caps.MaxStagedFiles = 300
+			ws, err := Stage(ctx, StageRequest{
+				Mode:     ModeCAR,
+				RepoRoot: repo,
+				Targets:  []string{planPath},
+				Caps:     caps,
+			})
+			if err != nil {
+				t.Fatalf("Stage failed: %v", err)
+			}
+			defer ws.Close()
+
+			paths := stagedPaths(ws.Manifest)
+			// index 0: targets/01-plan.md
+			// indices 1..199: aaa/big/f000.go..aaa/big/f198.go (199 dir-expanded files)
+			// index 200: zzz/exact.go (1 exact cited file -> Tier 2!)
+			// indices 201..206: aaa/big/f199.go..f204.go (Tier 4 siblings of aaa/big)
+			// index 207: mmm/uncited.go (Tier 6)
+			if len(paths) < 201 {
+				t.Fatalf("expected at least 201 staged files, got %d", len(paths))
+			}
+			if paths[200] != "repo/zzz/exact.go" {
+				t.Fatalf("expected zzz/exact.go at index 200 (Tier 2), got [200]=%q", paths[200])
+			}
+			if len(ws.Manifest.Warnings) != 1 {
+				t.Fatalf("expected 1 cap warning, got %v", ws.Manifest.Warnings)
+			}
+		})
+
+		t.Run("raw_token_cap_alone_with_under_200_matched_emits_single_warning_with_raw_limit", func(t *testing.T) {
+			repo := t.TempDir()
+			mustWriteFile(t, filepath.Join(repo, "internal", "real.go"), "package internal\n")
+			var b strings.Builder
+			b.WriteString("See internal/real.go\n")
+			for i := 0; i < 4200; i++ {
+				fmt.Fprintf(&b, "fake/tok%04d.go\n", i)
+			}
+			planPath := filepath.Join(t.TempDir(), "plan.md")
+			mustWriteFile(t, planPath, b.String())
+
+			ws, err := Stage(ctx, StageRequest{
+				Mode:     ModeCAR,
+				RepoRoot: repo,
+				Targets:  []string{planPath},
+			})
+			if err != nil {
+				t.Fatalf("Stage failed: %v", err)
+			}
+			defer ws.Close()
+
+			if len(ws.Manifest.Warnings) != 1 {
+				t.Fatalf("expected strictly 1 warning for raw token cap, got %d: %v", len(ws.Manifest.Warnings), ws.Manifest.Warnings)
+			}
+			if !strings.Contains(ws.Manifest.Warnings[0], "raw_limit=4096") {
+				t.Fatalf("expected warning to mention raw_limit=4096, got %q", ws.Manifest.Warnings[0])
+			}
+		})
+
+		t.Run("two_target_citation_accumulation_seeds_both_in_tier_2", func(t *testing.T) {
+			repo := t.TempDir()
+			mustWriteFile(t, filepath.Join(repo, "aaa", "filler.go"), "package aaa\n")
+			mustWriteFile(t, filepath.Join(repo, "internal", "alpha", "a.go"), "package alpha\n")
+			mustWriteFile(t, filepath.Join(repo, "internal", "beta", "b.go"), "package beta\n")
+
+			targetDir := t.TempDir()
+			t1 := filepath.Join(targetDir, "part1.md")
+			t2 := filepath.Join(targetDir, "part2.md")
+			mustWriteFile(t, t1, "Part 1 references `internal/alpha/a.go`.\n")
+			mustWriteFile(t, t2, "Part 2 references `internal/beta/b.go`.\n")
+
+			ws, err := Stage(ctx, StageRequest{
+				Mode:     ModeCAR,
+				RepoRoot: repo,
+				Targets:  []string{t1, t2},
+			})
+			if err != nil {
+				t.Fatalf("Stage failed: %v", err)
+			}
+			defer ws.Close()
+
+			got := stagedPaths(ws.Manifest)
+			want := []string{
+				"targets/01-part1.md",
+				"targets/02-part2.md",
+				"repo/internal/alpha/a.go",
+				"repo/internal/beta/b.go",
+				"repo/aaa/filler.go",
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("two-target accumulation order mismatch:\n got: %v\nwant: %v", got, want)
+			}
+		})
+	})
+}
+
+func TestStageCAR_FocusAndCitedTrustBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("request_1_lexically_valid_hostile_sentinels_never_staged", func(t *testing.T) {
+		parent := t.TempDir()
+		repo := filepath.Join(parent, "repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			sentinelDotEnv   = "SENTINEL_FOCUS_DOTENV_8812"
+			sentinelExcluded = "SENTINEL_FOCUS_EXCLUDED_9923"
+			sentinelSymlink  = "SENTINEL_FOCUS_SYMLINK_7734"
+			sentinelOutside  = "SENTINEL_CITED_OUTSIDE_6645"
+		)
+
+		mustWriteFile(t, filepath.Join(repo, "config", ".env"), "SECRET="+sentinelDotEnv+"\n")
+		mustWriteFile(t, filepath.Join(repo, "excluded", "gen.go"), "package excluded\n// "+sentinelExcluded+"\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "ok.go"), "package internal\n")
+		mustWriteFile(t, filepath.Join(parent, "outside.txt"), sentinelOutside+"\n")
+
+		// Create escaping symlink or Windows NTFS junction at repo/link/escape.go.
+		outsideFile := filepath.Join(parent, "outside_secret.go")
+		mustWriteFile(t, outsideFile, "package secret\n// "+sentinelSymlink+"\n")
+		if err := os.MkdirAll(filepath.Join(repo, "link"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(repo, "link", "escape.go")); err != nil {
+			if runtime.GOOS != "windows" {
+				t.Fatalf("os.Symlink failed: %v", err)
+			}
+			// Fall back to Windows NTFS junction at repo/link -> juncTarget containing escape.go.
+			_ = os.RemoveAll(filepath.Join(repo, "link"))
+			juncTarget := filepath.Join(parent, "junc_target")
+			mustWriteFile(t, filepath.Join(juncTarget, "escape.go"), "package secret\n// "+sentinelSymlink+"\n")
+			juncPath := filepath.Join(repo, "link")
+			cmd := exec.Command("cmd", "/c", "mklink", "/J", juncPath, juncTarget)
+			if out, jErr := cmd.CombinedOutput(); jErr != nil {
+				t.Fatalf("mklink /J failed: %v\n%s", jErr, string(out))
+			}
+			defer os.Remove(juncPath)
+		}
+
+		planPath := filepath.Join(parent, "plan.md")
+		mustWriteFile(t, planPath, "Target cites config/.env, excluded/gen.go, link/escape.go, ../outside.txt, and internal/ok.go.\n")
+
+		assertNoHostileLeaks := func(t *testing.T, label string, ws *StagedWorkspace) {
+			t.Helper()
+			for _, sf := range ws.Manifest.StagedFiles {
+				for _, forbidden := range []string{".env", "gen.go", "escape.go", "outside.txt"} {
+					if strings.Contains(sf.RelPath, forbidden) {
+						t.Errorf("%s: forbidden path %q was staged as %q (role=%s)", label, forbidden, sf.RelPath, sf.Role)
+					}
+				}
+			}
+			if !containsString(stagedPaths(ws.Manifest), "repo/internal/ok.go") {
+				t.Fatalf("%s: expected repo/internal/ok.go to be staged, got %v", label, stagedPaths(ws.Manifest))
+			}
+
+			pack, err := ws.InlinePack(64 << 10)
+			if err != nil {
+				t.Fatalf("%s: InlinePack failed: %v", label, err)
+			}
+			for _, sentinel := range []string{sentinelDotEnv, sentinelExcluded, sentinelSymlink, sentinelOutside} {
+				if strings.Contains(pack.Text, sentinel) {
+					t.Errorf("%s: sentinel %q leaked into InlinePack output", label, sentinel)
+				}
+			}
+		}
+
+		ws, err := Stage(ctx, StageRequest{
+			Mode:              ModeCAR,
+			RepoRoot:          repo,
+			Targets:           []string{planPath},
+			FocusPaths:        []string{"config/.env", "excluded/gen.go", "link/escape.go", "internal/ok.go"},
+			ExtraExcludeGlobs: []string{"excluded/*.go"},
+		})
+		if err != nil {
+			t.Fatalf("Stage (focus + cited) failed: %v", err)
+		}
+		defer ws.Close()
+		assertNoHostileLeaks(t, "focus_and_cited", ws)
+
+		// Dedicated cited-only request (FocusPaths: nil) verifies the isCited branch independently.
+		wsCitedOnly, err := Stage(ctx, StageRequest{
+			Mode:              ModeCAR,
+			RepoRoot:          repo,
+			Targets:           []string{planPath},
+			FocusPaths:        nil,
+			ExtraExcludeGlobs: []string{"excluded/*.go"},
+		})
+		if err != nil {
+			t.Fatalf("Stage (cited-only) failed: %v", err)
+		}
+		defer wsCitedOnly.Close()
+		assertNoHostileLeaks(t, "cited_only", wsCitedOnly)
+	})
+
+	t.Run("request_2_rejected_and_exact_limit_focus_paths", func(t *testing.T) {
+		repo := t.TempDir()
+		targetFile := filepath.Join(repo, "app.go")
+		mustWriteFile(t, targetFile, "package app\n")
+
+		// BAR rejects non-empty FocusPaths with ErrValidation.
+		if ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeBAR,
+			Targets:    []string{targetFile},
+			FocusPaths: []string{"app.go"},
+		}); !errors.Is(err, secerr.ErrValidation) {
+			if ws != nil {
+				_ = ws.Close()
+			}
+			t.Fatalf("BAR with FocusPaths: got %v, want ErrValidation", err)
+		}
+
+		// Validation rejections: ".", blank, 201 entries, 1025-byte entry.
+		tooMany := make([]string, 201)
+		for i := range tooMany {
+			tooMany[i] = fmt.Sprintf("pkg/f%03d.go", i)
+		}
+		tooLong := strings.Repeat("a", 1025)
+		for _, tc := range []struct {
+			name  string
+			paths []string
+		}{
+			{"dot", []string{"."}},
+			{"blank", []string{"   "}},
+			{"201_entries", tooMany},
+			{"1025_bytes", []string{tooLong}},
+		} {
+			t.Run("validation_"+tc.name, func(t *testing.T) {
+				if ws, err := Stage(ctx, StageRequest{
+					Mode:       ModeCAR,
+					RepoRoot:   repo,
+					Targets:    []string{targetFile},
+					FocusPaths: tc.paths,
+				}); !errors.Is(err, secerr.ErrValidation) {
+					if ws != nil {
+						_ = ws.Close()
+					}
+					t.Fatalf("FocusPaths %s: got %v, want ErrValidation", tc.name, err)
+				}
+			})
+		}
+
+		// Exact limits: 200 entries and 1024-byte entry must be accepted.
+		exact200 := make([]string, 200)
+		for i := range exact200 {
+			exact200[i] = fmt.Sprintf("pkg/f%03d.go", i)
+		}
+		if ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{targetFile},
+			FocusPaths: exact200,
+		}); err != nil {
+			t.Fatalf("exact 200 FocusPaths should be accepted, got: %v", err)
+		} else {
+			_ = ws.Close()
+		}
+
+		exact1024 := strings.Repeat("a", 1024)
+		if ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{targetFile},
+			FocusPaths: []string{exact1024},
+		}); err != nil {
+			t.Fatalf("exact 1024-byte FocusPath should be accepted, got: %v", err)
+		} else {
+			_ = ws.Close()
+		}
+
+		// Trust-boundary rejections.
+		for _, bad := range []string{
+			"../outside.go",
+			`..\outside.go`,
+			"/abs/path.go",
+			`C:\abs\path.go`,
+			`\\server\share\a.go`,
+			`\\.\C:\a.go`,
+		} {
+			t.Run("trust_"+bad, func(t *testing.T) {
+				if ws, err := Stage(ctx, StageRequest{
+					Mode:       ModeCAR,
+					RepoRoot:   repo,
+					Targets:    []string{targetFile},
+					FocusPaths: []string{bad},
+				}); !errors.Is(err, secerr.ErrTrustBoundary) {
+					if ws != nil {
+						_ = ws.Close()
+					}
+					t.Fatalf("FocusPaths %q: got %v, want ErrTrustBoundary", bad, err)
+				}
+			})
+		}
+	})
+}
+
 // --- Test Helpers ---
 
 func mustWriteFile(t *testing.T, path, content string) {
