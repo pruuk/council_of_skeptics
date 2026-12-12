@@ -529,3 +529,106 @@ func nonNilSlice[T any](in []T) []T {
 	}
 	return in
 }
+
+// BuildStage2SectionLedgerSystemPrompt builds the Stage 2A SystemPrompt for
+// ledger-producing TargetCopy charters (copy-continuity-canon,
+// copy-narrative-coherence), staying strictly within provider.MaxClaudeFlagBytes
+// alongside Stage2SectionLedgerSchema().
+// Accepts ONLY deterministic sectionID (never untrusted manuscript headings).
+func BuildStage2SectionLedgerSystemPrompt(c charter.Charter, mode evidence.Mode, sectionID string) string {
+	var b strings.Builder
+	b.WriteString(BuildStage2SystemPrompt(c, mode, false, charter.TargetCopy))
+	b.WriteString("\nSectioned Manuscript & Ledger Extraction Rules:\n")
+	fmt.Fprintf(&b, "- You are inspecting ONLY assigned section %s. Prefix every finding location with [%s].\n", sectionID, sectionID)
+	fmt.Fprintf(&b, "- Populate section_ledger with exact section_id=%q and concise, deduplicated facts directly stated in this section ONLY (never invent unshown chapters).\n", sectionID)
+	fmt.Fprintf(&b, "- Strict ledger caps: characters<=%d, objects<=%d, locations<=%d, timeline_events<=%d, plot_threads<=%d; every entry MUST be non-empty and <=%d characters.\n",
+		maxLedgerCharacters, maxLedgerObjects, maxLedgerLocations, maxLedgerTimelineEvents, maxLedgerPlotThreads, maxLedgerItemRunes)
+	return b.String()
+}
+
+// BuildStage2BSynthesisSystemPrompt builds the Stage 2B cross-section synthesis
+// SystemPrompt for TargetCopy continuity/narrative charters inspecting compact
+// S1..SK section ledgers + staged rules (no raw prose).
+func BuildStage2BSynthesisSystemPrompt(c charter.Charter, mode evidence.Mode, sectionCount int) string {
+	var b strings.Builder
+	b.WriteString(BuildStage2SystemPrompt(c, mode, false, charter.TargetCopy))
+	b.WriteString("\nStage 2B (Cross-Section Continuity & Narrative Synthesis) Rules:\n")
+	fmt.Fprintf(&b, "- You are comparing compact section ledgers across S1..S%d plus staged rules (raw chapter prose is omitted).\n", sectionCount)
+	fmt.Fprintf(&b, "- Report ONLY concrete cross-section contradictions, broken plot threads, timeline impossibilities, or story-bible conflicts across distant sections; cite [Sa vs Sb] (1<=a,b<=%d, a!=b) or [Cross-Section] in every finding location.\n", sectionCount)
+	b.WriteString("- If a section is marked [Si: LEDGER MISSING DUE TO TIMEOUT], treat that section as uninspected rather than asserting absence.\n")
+	return b.String()
+}
+
+// BuildStage3SectionedSystemPrompt builds the Stage 3 SystemPrompt for sectioned
+// TargetCopy mode (toolsEnabled=false), noting that Stage 2A findings were
+// grounded against per-section prose while Stage 3 sees compact ledgers + rules.
+func BuildStage3SectionedSystemPrompt(c charter.Charter, mode evidence.Mode) string {
+	var b strings.Builder
+	b.WriteString(BuildStage3SystemPrompt(c, mode, false, charter.TargetCopy))
+	b.WriteString("\nSectioned Manuscript Addendum:\n")
+	b.WriteString("- Stage 2A findings were deterministically grounded against per-section prose; Stage 3 receives compact S1..SK ledgers + rules rather than raw prose. Focus challenges on logical soundness, cross-section ledger/bible consistency, and merge hygiene while preserving every per-section [Si] em-dash inventory.\n")
+	return b.String()
+}
+
+// BuildStage4SectionedSystemPrompt builds the Stage 4 SystemPrompt for sectioned
+// TargetCopy mode (toolsEnabled=false), preserving every per-section em-dash
+// inventory and surfacing sectioned coverage/compaction gaps in coverage_audit.
+func BuildStage4SectionedSystemPrompt(mode evidence.Mode) string {
+	var b strings.Builder
+	b.WriteString(BuildStage4SystemPrompt(mode, false, charter.TargetCopy))
+	b.WriteString("\nSectioned Manuscript Addendum:\n")
+	b.WriteString("- Stage 2A findings were deterministically grounded against per-section prose; Stage 4 receives compact S1..SK ledgers + rules rather than raw prose. Preserve every per-section [Si] em-dash inventory and record any missing-section, ledger-truncation, compaction, or Stage 2B synthesis gaps in coverage_audit.\n")
+	return b.String()
+}
+
+// ValidateSectionedPromptBudgets verifies that all sectioned-mode (SystemPrompt +
+// JSONSchema) byte lengths (Stage 2A ledger, Stage 2B synthesis, Stage 3 sectioned,
+// and Stage 4 sectioned) stay strictly within provider.MaxClaudeFlagBytes (24 KiB)
+// before any Stage 2A call is dispatched.
+func ValidateSectionedPromptBudgets(charters []charter.Charter, mode evidence.Mode, sectionCount int) error {
+	if err := mode.Validate(); err != nil {
+		return err
+	}
+	if sectionCount < 1 {
+		sectionCount = 1
+	}
+	maxSecID := fmt.Sprintf("S%d", sectionCount)
+	ledgerSchema := Stage2SectionLedgerSchema()
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	for _, c := range charters {
+		if IsLedgerProducerCharter(c.ID) {
+			pLedger := BuildStage2SectionLedgerSystemPrompt(c, mode, maxSecID)
+			if total := len(pLedger) + len(ledgerSchema); total > provider.MaxClaudeFlagBytes {
+				return fmt.Errorf(
+					"%w: charter %q sectioned stage2a ledger system prompt + schema (%d bytes) exceeds max flag budget (%d bytes)",
+					secerr.ErrValidation, c.ID, total, provider.MaxClaudeFlagBytes,
+				)
+			}
+			pSynth := BuildStage2BSynthesisSystemPrompt(c, mode, sectionCount)
+			if total := len(pSynth) + len(s2Schema); total > provider.MaxClaudeFlagBytes {
+				return fmt.Errorf(
+					"%w: charter %q sectioned stage2b synthesis system prompt + schema (%d bytes) exceeds max flag budget (%d bytes)",
+					secerr.ErrValidation, c.ID, total, provider.MaxClaudeFlagBytes,
+				)
+			}
+		}
+		p3Sec := BuildStage3SectionedSystemPrompt(c, mode)
+		if total := len(p3Sec) + len(s3Schema); total > provider.MaxClaudeFlagBytes {
+			return fmt.Errorf(
+				"%w: charter %q sectioned stage3 system prompt + schema (%d bytes) exceeds max flag budget (%d bytes)",
+				secerr.ErrValidation, c.ID, total, provider.MaxClaudeFlagBytes,
+			)
+		}
+	}
+	p4Sec := BuildStage4SectionedSystemPrompt(mode)
+	if total := len(p4Sec) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
+		return fmt.Errorf(
+			"%w: sectioned stage4 system prompt + schema (mode=%s, %d bytes) exceeds max flag budget (%d bytes)",
+			secerr.ErrValidation, mode, total, provider.MaxClaudeFlagBytes,
+		)
+	}
+	return nil
+}

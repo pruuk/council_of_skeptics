@@ -38,6 +38,7 @@ const (
 	RoleTarget  = "target"
 	RoleContext = "context"
 	RoleRepo    = "repo"
+	RoleSection = "section"
 )
 
 func isPrimaryRole(role string) bool {
@@ -53,6 +54,7 @@ func isPrimaryRole(role string) bool {
 type Caps struct {
 	MaxStagedFiles      int
 	MaxFileBytes        int64
+	TargetMaxFileBytes  int64
 	MaxDiffBytes        int64
 	MaxTotalStagedBytes int64
 	MaxInlineBytes      int64
@@ -71,7 +73,7 @@ func DefaultCaps() Caps {
 
 func (c Caps) withDefaults() (Caps, error) {
 	def := DefaultCaps()
-	if c.MaxStagedFiles < 0 || c.MaxFileBytes < 0 || c.MaxDiffBytes < 0 || c.MaxTotalStagedBytes < 0 || c.MaxInlineBytes < 0 {
+	if c.MaxStagedFiles < 0 || c.MaxFileBytes < 0 || c.TargetMaxFileBytes < 0 || c.MaxDiffBytes < 0 || c.MaxTotalStagedBytes < 0 || c.MaxInlineBytes < 0 {
 		return Caps{}, fmt.Errorf("%w: staging caps must not be negative", secerr.ErrValidation)
 	}
 	if c.MaxStagedFiles == 0 {
@@ -90,6 +92,13 @@ func (c Caps) withDefaults() (Caps, error) {
 		c.MaxInlineBytes = def.MaxInlineBytes
 	}
 	return c, nil
+}
+
+func (c Caps) effectiveTargetMaxFileBytes() int64 {
+	if c.TargetMaxFileBytes > 0 {
+		return c.TargetMaxFileBytes
+	}
+	return c.MaxFileBytes
 }
 
 // RootPolicy configures optional root-directory containment enforcement for
@@ -170,6 +179,15 @@ type StagedWorkspace struct {
 	defaultMaxInlineBytes int64
 	closeMu               sync.Mutex
 	closed                bool
+}
+
+// MaxInlineBytes returns the effective inline byte budget configured for this
+// staged workspace (falling back to DefaultCaps().MaxInlineBytes when unset).
+func (w *StagedWorkspace) MaxInlineBytes() int64 {
+	if w != nil && w.defaultMaxInlineBytes > 0 {
+		return w.defaultMaxInlineBytes
+	}
+	return DefaultCaps().MaxInlineBytes
 }
 
 // Close restores writable permissions top-down and removes the staged workspace

@@ -186,9 +186,10 @@ type Stage2Output struct {
 // IndexedFinding binds a Stage 2 Finding to its deterministic anonymized ID
 // (F-001, F-002, ...) and originating charter ID.
 type IndexedFinding struct {
-	ID        string `json:"id"`
-	CharterID string `json:"charter_id"`
+	ID          string `json:"id"`
+	CharterID   string `json:"charter_id"`
 	Finding
+	fromStage2B bool
 }
 
 // AnonymizedFinding is the charter-blind Stage 3 view of a Stage 2 finding,
@@ -398,6 +399,7 @@ type Request struct {
 	RoleProviders    map[string]RoleProvider
 	Charters         []charter.Charter
 	Estimate         *EstimateSummary
+	SectionedPlan    *evidence.SectionedPlan
 	MaxConcurrency    int  // 0 = all selected charters
 	MaxRepairRetries  *int // nil defaults to 1; valid range [0, 3]
 	MaxTimeoutRetries *int // nil defaults to 1; valid range [0, 1] (Stage 2/3 single-reviewer timeout retry)

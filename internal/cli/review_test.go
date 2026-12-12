@@ -1720,6 +1720,7 @@ type capturingCLIService struct {
 	gotEstimateReq service.EstimateRequest
 	reviewCalled   bool
 	estimateCalled bool
+	estimateResp   *service.EstimateJSON
 }
 
 func (c *capturingCLIService) ValidateTrustedConfig(string) error { return nil }
@@ -1734,6 +1735,9 @@ func (c *capturingCLIService) Review(_ context.Context, req service.ReviewReques
 func (c *capturingCLIService) Estimate(_ context.Context, req service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
 	c.estimateCalled = true
 	c.gotEstimateReq = req
+	if c.estimateResp != nil {
+		return *c.estimateResp, nil
+	}
 	return service.EstimateJSON{Mode: "car", Provider: "mock"}, nil
 }
 func (c *capturingCLIService) Probe(context.Context, service.ProbeRequest, io.Writer) (service.ProbeResult, error) {
@@ -1889,6 +1893,159 @@ func TestCLIKindFlagForwardingAndValidation(t *testing.T) {
 				}
 				if secerr.ExitCode(err) == 0 {
 					t.Fatalf("cli %s --kind blog: expected non-zero exit code", subcmd)
+				}
+			})
+		}
+	})
+}
+
+func TestCLISectionBytesFlagForwardingAndValidation(t *testing.T) {
+	t.Run("review_forwards_section_bytes", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--kind", "copy", "--section-bytes", "16384",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli review --section-bytes 16384 failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.reviewCalled {
+			t.Fatal("expected service.Review to be called")
+		}
+		if capSvc.gotReviewReq.SectionMaxBytes != 16384 {
+			t.Fatalf("ReviewRequest.SectionMaxBytes = %d, want 16384", capSvc.gotReviewReq.SectionMaxBytes)
+		}
+	})
+
+	t.Run("estimate_forwards_section_bytes_and_omits_nil_sectioned", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--kind", "copy", "--section-bytes", "16384", "--json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate --section-bytes 16384 failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.estimateCalled {
+			t.Fatal("expected service.Estimate to be called")
+		}
+		if capSvc.gotEstimateReq.SectionMaxBytes != 16384 {
+			t.Fatalf("EstimateRequest.SectionMaxBytes = %d, want 16384", capSvc.gotEstimateReq.SectionMaxBytes)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &wire); err != nil {
+			t.Fatalf("unmarshal estimate --json: %v", err)
+		}
+		if _, exists := wire["sectioned"]; exists {
+			t.Fatalf("single-pass estimate --json must omit 'sectioned' key, got: %s", stdout.String())
+		}
+	})
+
+	t.Run("estimate_populated_sectioned_text_and_json_round_trip", func(t *testing.T) {
+		wantSec := &service.SectionedEstimateJSON{
+			SectionCount:           2,
+			SectionMaxBytes:        131072,
+			TotalManuscriptBytes:   600000,
+			TotalStage2Invocations: 6,
+			WorstCaseAttempts:      36,
+			TotalPlannedInputBytes: 1200000,
+			Sections: []service.SectionEstimateItemJSON{
+				{
+					ID:        "S1",
+					Label:     "Chapter 1",
+					ByteCount: 300000,
+					Slices:    []service.SectionSliceEstimateJSON{{RelPath: "novel.md", StartLine: 1, EndLine: 100}},
+				},
+				{
+					ID:        "S2",
+					Label:     "Chapter 2",
+					ByteCount: 300000,
+					Slices:    []service.SectionSliceEstimateJSON{{RelPath: "novel.md", StartLine: 101, EndLine: 200}},
+				},
+			},
+			Assignments: []service.SectionAssignmentEstimateJSON{
+				{
+					CharterID:                     "copy-continuity-canon",
+					SectionIDs:                    []string{"S1", "S2"},
+					IncludesCrossSectionSynthesis: true,
+				},
+			},
+			Guidance: "Sectioned copy review activated (oversized target file > 524288 bytes): ...",
+		}
+		capSvc := &capturingCLIService{
+			estimateResp: &service.EstimateJSON{
+				Mode:       "bar",
+				TargetKind: "copy",
+				Provider:   "mock",
+				Sectioned:  wantSec,
+			},
+		}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		// Text rendering check.
+		var textOut, textErr bytes.Buffer
+		if err := r.Run(context.Background(), []string{"estimate", "--kind", "copy"}, &textOut, &textErr); err != nil {
+			t.Fatalf("cli estimate text failed: %v\nstderr:\n%s", err, textErr.String())
+		}
+		text := textOut.String()
+		for _, want := range []string{
+			"Sectioned Copy Plan: 2 sections",
+			"S1 (300000 bytes): Chapter 1",
+			"Section Assignments:",
+			"copy-continuity-canon: [S1, S2] + cross-section synthesis",
+			"Guidance: Sectioned copy review activated",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("estimate text output missing %q:\n%s", want, text)
+			}
+		}
+
+		// JSON round-trip check.
+		var jsonOut, jsonErr bytes.Buffer
+		if err := r.Run(context.Background(), []string{"estimate", "--kind", "copy", "--json"}, &jsonOut, &jsonErr); err != nil {
+			t.Fatalf("cli estimate --json failed: %v\nstderr:\n%s", err, jsonErr.String())
+		}
+		var got service.EstimateJSON
+		if err := json.Unmarshal(jsonOut.Bytes(), &got); err != nil {
+			t.Fatalf("unmarshal estimate --json: %v", err)
+		}
+		if !reflect.DeepEqual(got.Sectioned, wantSec) {
+			t.Fatalf("CLI estimate --json Sectioned mismatch:\ngot:  %+v\nwant: %+v", got.Sectioned, wantSec)
+		}
+	})
+
+	t.Run("rejects_negative_too_small_and_non_copy_section_bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := writeTestFile(t, filepath.Join(dir, "doc.md"), "# Doc\n\nBody.\n")
+
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{name: "review negative", args: []string{"review", "--kind", "copy", "--section-bytes", "-1", "--target", doc}},
+			{name: "estimate negative", args: []string{"estimate", "--kind", "copy", "--section-bytes", "-1", "--target", doc}},
+			{name: "review too small", args: []string{"review", "--kind", "copy", "--section-bytes", "100", "--target", doc}},
+			{name: "estimate too small", args: []string{"estimate", "--kind", "copy", "--section-bytes", "100", "--target", doc}},
+			{name: "review non-copy", args: []string{"review", "--kind", "spec", "--section-bytes", "16384", "--target", doc}},
+			{name: "estimate non-copy", args: []string{"estimate", "--kind", "spec", "--section-bytes", "16384", "--target", doc}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := newTestRunner(t)
+				var stdout, stderr bytes.Buffer
+				err := r.Run(context.Background(), tc.args, &stdout, &stderr)
+				if !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("%s: expected ErrValidation, got %v", tc.name, err)
+				}
+				if secerr.ExitCode(err) == 0 {
+					t.Fatalf("%s: expected non-zero exit code", tc.name)
 				}
 			})
 		}

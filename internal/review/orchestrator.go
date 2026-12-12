@@ -175,6 +175,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if err := validateRequest(req); err != nil {
 		return Result{}, err
 	}
+	if req.SectionedPlan != nil {
+		return runSectioned(ctx, req, start)
+	}
 
 	diag := newDiagLogger(req.Stderr)
 	roleConfigs, anyInline, err := resolveActiveRoles(req)
@@ -320,39 +323,84 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	indexedFindings := sortAndIndexFindingsWithPrefix(rawFindings, "F")
-	validFindingIDs := make(map[string]struct{}, len(indexedFindings))
-	sourceBasis := make(map[string]EvidenceBasis, len(indexedFindings))
+	return finalizeStage34Tail(stage34TailParams{
+		req:                     req,
+		diag:                    diag,
+		start:                   start,
+		selectedCharterIDs:      selectedCharterIDs,
+		roleConfigs:             roleConfigs,
+		observedModels:          observedModels,
+		indexedFindings:         indexedFindings,
+		stage3Participants:      validStage2Charters,
+		s2TimedOut:              s2.timedOut,
+		flagged:                 flagged,
+		warnings:                warnings,
+		adjudicatorToolsEnabled: roleConfigs[adjudicatorRoleID].ToolsEnabled,
+		runS3: func(validFindingIDs map[string]struct{}) (stage3Outcome, error) {
+			return runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
+		},
+		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string) (Stage4Output, []string, string, error) {
+			return runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
+		},
+	})
+}
+
+type stage34TailParams struct {
+	req                     Request
+	diag                    *diagLogger
+	start                   time.Time
+	selectedCharterIDs      []string
+	roleConfigs             map[string]resolvedRole
+	observedModels          map[string]string
+	indexedFindings         []IndexedFinding
+	stage3Participants      []charter.Charter
+	s2TimedOut              []string
+	flagged                 []FlaggedOutput
+	warnings                []string
+	adjudicatorToolsEnabled bool
+	extraAuditBlindSpots    []string
+	runS3                   func(validFindingIDs map[string]struct{}) (stage3Outcome, error)
+	runS4                   func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string) (Stage4Output, []string, string, error)
+}
+
+func finalizeStage34Tail(p stage34TailParams) (Result, error) {
+	validFindingIDs := make(map[string]struct{}, len(p.indexedFindings))
+	sourceBasis := make(map[string]EvidenceBasis, len(p.indexedFindings))
 	var sourceCharters map[string]string
-	if len(indexedFindings) > 0 {
-		sourceCharters = make(map[string]string, len(indexedFindings))
+	if len(p.indexedFindings) > 0 {
+		sourceCharters = make(map[string]string, len(p.indexedFindings))
 	}
-	for _, f := range indexedFindings {
+	for _, f := range p.indexedFindings {
 		validFindingIDs[f.ID] = struct{}{}
 		sourceBasis[f.ID] = f.EvidenceBasis
 		sourceCharters[f.ID] = f.CharterID
 	}
+
+	flagged := p.flagged
+	warnings := p.warnings
+	observedModels := p.observedModels
 
 	// Stage 3: Parallel Anonymized Challenge Round (or clean short-circuit).
 	var stage3Challenges []CharterChallenges
 	var indexedS3 []IndexedFinding
 	var stage3TimedOut []string
 	var allStage3TimedOut bool
-	if len(indexedFindings) == 0 || len(validStage2Charters) < 2 {
+	if len(p.indexedFindings) == 0 || len(p.stage3Participants) < 2 {
 		reason := "no Stage 2 findings to challenge"
-		if len(indexedFindings) > 0 {
-			reason = fmt.Sprintf("fewer than 2 valid Stage 2 reviewers (%d)", len(validStage2Charters))
+		if len(p.indexedFindings) > 0 {
+			reason = fmt.Sprintf("fewer than 2 valid Stage 2 reviewers (%d)", len(p.stage3Participants))
 		}
-		diag.log(diagEvent{
+		p.diag.log(diagEvent{
 			Stage:  "stage3",
 			Status: "skipped",
 			Note:   reason,
 		})
 	} else {
-		emitProgress(req.OnProgress, ProgressEvent{
+		emitProgress(p.req.OnProgress, ProgressEvent{
 			Stage:   "stage3",
-			Message: fmt.Sprintf("Running Stage 3 anonymized challenge round (%d findings, %d reviewers)", len(indexedFindings), len(validStage2Charters)),
+			Message: fmt.Sprintf("Running Stage 3 anonymized challenge round (%d findings, %d reviewers)", len(p.indexedFindings), len(p.stage3Participants)),
 		})
-		s3, err := runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
+		s3, err := p.runS3(validFindingIDs)
 		if err != nil {
 			return Result{}, err
 		}
@@ -361,7 +409,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		flagged = append(flagged, s3.flagged...)
 		for _, w := range s3.warnings {
 			warnings = append(warnings, w)
-			diag.logWarning("stage3", w)
+			p.diag.logWarning("stage3", w)
 		}
 		if len(s3.newFindings) > 0 {
 			indexedS3 = sortAndIndexFindingsWithPrefix(s3.newFindings, "S3")
@@ -370,7 +418,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 				indexedS3 = indexedS3[:maxTotalStage3NewFindings]
 				msg := formatS3TruncationWarning(dropped, maxTotalStage3NewFindings)
 				warnings = append(warnings, msg)
-				diag.logWarning("stage3", msg)
+				p.diag.logWarning("stage3", msg)
 			}
 			for _, f := range indexedS3 {
 				validFindingIDs[f.ID] = struct{}{}
@@ -381,11 +429,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 				sourceCharters[f.ID] = f.CharterID
 			}
 		}
-		if len(stage3TimedOut) > 0 && len(stage3TimedOut) == len(validStage2Charters) {
+		if len(stage3TimedOut) > 0 && len(stage3TimedOut) == len(p.stage3Participants) {
 			allStage3TimedOut = true
 			msg := "all Stage 3 challengers timed out; challenge round skipped"
 			warnings = append(warnings, msg)
-			diag.logWarning("stage3", msg)
+			p.diag.logWarning("stage3", msg)
 		}
 		for id, m := range s3.observedModels {
 			if m != "" && observedModels[id] == "" {
@@ -395,33 +443,36 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Stage 4: Single-Pass Adjudication & Coverage Audit.
-	emitProgress(req.OnProgress, ProgressEvent{
+	emitProgress(p.req.OnProgress, ProgressEvent{
 		Stage:   "stage4",
 		Message: "Running Stage 4 adjudication and coverage audit",
 	})
-	stage4Out, stage4Warnings, stage4Model, err := runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
+	stage4Out, stage4Warnings, stage4Model, err := p.runS4(indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, stage3TimedOut)
 	if err != nil {
 		return Result{}, err
 	}
 	for _, w := range stage4Warnings {
 		warnings = append(warnings, w)
-		diag.logWarning("stage4", w)
+		p.diag.logWarning("stage4", w)
 	}
 	if stage4Model != "" {
 		observedModels[adjudicatorRoleID] = stage4Model
 	}
-	enforceEvidenceBasisProvenance(&stage4Out, sourceBasis, roleConfigs[adjudicatorRoleID].ToolsEnabled)
-	enforceDegradationAudit(&stage4Out.CoverageAudit, s2.timedOut, stage3TimedOut)
+	enforceEvidenceBasisProvenance(&stage4Out, sourceBasis, p.adjudicatorToolsEnabled)
+	enforceDegradationAudit(&stage4Out.CoverageAudit, p.s2TimedOut, stage3TimedOut)
 	if allStage3TimedOut {
 		appendUniqueString(&stage4Out.CoverageAudit.BlindSpots, "All Stage 3 challengers timed out")
 	}
+	for _, bs := range p.extraAuditBlindSpots {
+		appendUniqueString(&stage4Out.CoverageAudit.BlindSpots, bs)
+	}
 
-	activeRoleIDs := make([]string, 0, len(selectedCharterIDs)+1)
-	activeRoleIDs = append(activeRoleIDs, selectedCharterIDs...)
+	activeRoleIDs := make([]string, 0, len(p.selectedCharterIDs)+1)
+	activeRoleIDs = append(activeRoleIDs, p.selectedCharterIDs...)
 	activeRoleIDs = append(activeRoleIDs, adjudicatorRoleID)
 
 	var ruleAliases map[string]string
-	for _, sf := range req.Workspace.Manifest.StagedFiles {
+	for _, sf := range p.req.Workspace.Manifest.StagedFiles {
 		if sf.Role == evidence.RoleRules && sf.DisplayPath != "" {
 			if ruleAliases == nil {
 				ruleAliases = make(map[string]string)
@@ -431,13 +482,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	res := Result{
-		Mode:              req.Mode,
-		TargetSummary:     req.TargetSummary,
-		Provider:          summarizeProviders(activeRoleIDs, roleConfigs),
-		Model:             summarizeModels(activeRoleIDs, roleConfigs, observedModels),
-		Charters:          selectedCharterIDs,
-		Estimate:          req.Estimate,
-		Duration:          time.Since(start),
+		Mode:              p.req.Mode,
+		TargetSummary:     p.req.TargetSummary,
+		Provider:          summarizeProviders(activeRoleIDs, p.roleConfigs),
+		Model:             summarizeModels(activeRoleIDs, p.roleConfigs, observedModels),
+		Charters:          p.selectedCharterIDs,
+		Estimate:          p.req.Estimate,
+		Duration:          time.Since(p.start),
 		CompletedAt:       time.Now().UTC(),
 		Warnings:          warnings,
 		Findings:          stage4Out.Findings,
@@ -453,7 +504,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if len(cappedIDs) > 0 {
 		msg := fmt.Sprintf("capped confidence from high to medium for target_text_only item(s): %s", strings.Join(cappedIDs, ", "))
 		normRes.Warnings = append(normRes.Warnings, msg)
-		diag.logWarning("stage4", msg)
+		p.diag.logWarning("stage4", msg)
 	}
 	return normRes, nil
 }
@@ -569,6 +620,17 @@ func validateRequest(req Request) error {
 	if req.Provider == nil {
 		return fmt.Errorf("%w: provider must not be nil", secerr.ErrValidation)
 	}
+	if req.SectionedPlan != nil {
+		if req.TargetKind != charter.TargetCopy {
+			return fmt.Errorf("%w: sectioned orchestration is only allowed for TargetCopy reviews (got %q)", secerr.ErrValidation, req.TargetKind)
+		}
+		if len(req.SectionedPlan.Sections) < 2 {
+			return fmt.Errorf("%w: sectioned plan requires at least 2 sections (got %d)", secerr.ErrValidation, len(req.SectionedPlan.Sections))
+		}
+		if len(req.SectionedPlan.Assignments) == 0 {
+			return fmt.Errorf("%w: sectioned plan must include at least one charter assignment", secerr.ErrValidation)
+		}
+	}
 	if err := req.Mode.Validate(); err != nil {
 		return err
 	}
@@ -625,6 +687,11 @@ func validateRequest(req Request) error {
 	}
 	if err := ValidateStage4PromptBudget(req.Mode, req.TargetKind); err != nil {
 		return err
+	}
+	if req.SectionedPlan != nil {
+		if err := ValidateSectionedPromptBudgets(req.Charters, req.Mode, len(req.SectionedPlan.Sections)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

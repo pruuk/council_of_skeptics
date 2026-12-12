@@ -274,7 +274,7 @@ func (s *stager) stageTargets(ctx context.Context, targets []string) error {
 		}
 
 		if !info.IsDir() {
-			data, err := ReadStandaloneFile(targetPath, s.caps.MaxFileBytes)
+			data, err := ReadStandaloneFile(targetPath, s.caps.effectiveTargetMaxFileBytes())
 			if err != nil {
 				return err
 			}
@@ -380,7 +380,7 @@ func (s *stager) stageTargetDir(ctx context.Context, index int, targetPath strin
 			return nil
 		}
 
-		data, err := ReadContainedFile(root, relOS, s.caps.MaxFileBytes)
+		data, err := ReadContainedFile(root, relOS, s.caps.effectiveTargetMaxFileBytes())
 		if err != nil {
 			return err
 		}
@@ -791,8 +791,11 @@ func (s *stager) writeStagedFileWithMeta(relPath, role string, content []byte, i
 	redacted, hits := RedactSecrets(content)
 
 	fileCap := s.caps.MaxFileBytes
-	if role == RoleDiff {
+	switch role {
+	case RoleDiff:
 		fileCap = s.caps.MaxDiffBytes
+	case RoleTarget:
+		fileCap = s.caps.effectiveTargetMaxFileBytes()
 	}
 	if int64(len(redacted)) > fileCap {
 		if isPrimary {

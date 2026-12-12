@@ -22,6 +22,9 @@ type EstimateSelectionJSON = service.EstimateSelectionJSON
 // EstimateJSON is the structured JSON output contract for `skeptics estimate --json`.
 type EstimateJSON = service.EstimateJSON
 
+// SectionedEstimateJSON is the structured JSON work-breakdown preview for sectioned copy reviews.
+type SectionedEstimateJSON = service.SectionedEstimateJSON
+
 func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("estimate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -71,9 +74,10 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 		Rules:          []string(sf.rules),
 		FocusPaths:     []string(sf.focusPaths),
 		Task:           sf.task,
-		TaskFile:       sf.taskFile,
-		MaxInlineBytes: sf.maxInlineBytes,
-		KeepStage:      sf.keepStage,
+		TaskFile:        sf.taskFile,
+		MaxInlineBytes:  sf.maxInlineBytes,
+		SectionMaxBytes: plf.sectionBytes,
+		KeepStage:       sf.keepStage,
 		Profile:        pf.profile,
 		Provider:       pf.provider,
 		Model:          pf.model,
@@ -180,5 +184,28 @@ func writeEstimateText(w io.Writer, e EstimateJSON) {
 	for _, s := range e.Skipped {
 		fmt.Fprintf(w, "  - %s (group=%s, source=%s): %s\n",
 			s.CharterID, s.Group, s.Source, s.Reason)
+	}
+
+	if e.Sectioned != nil {
+		sec := e.Sectioned
+		fmt.Fprintf(w, "Sectioned Copy Plan: %d sections (target <= %d bytes/section, manuscript=%d bytes, stage2_invocations=%d, worst_case_attempts=%d, planned_input_bytes=%d)\n",
+			sec.SectionCount, sec.SectionMaxBytes, sec.TotalManuscriptBytes,
+			sec.TotalStage2Invocations, sec.WorstCaseAttempts, sec.TotalPlannedInputBytes)
+		for _, item := range sec.Sections {
+			fmt.Fprintf(w, "  - %s (%d bytes): %s\n", item.ID, item.ByteCount, item.Label)
+		}
+		if len(sec.Assignments) > 0 {
+			fmt.Fprintln(w, "Section Assignments:")
+			for _, a := range sec.Assignments {
+				synthTag := ""
+				if a.IncludesCrossSectionSynthesis {
+					synthTag = " + cross-section synthesis"
+				}
+				fmt.Fprintf(w, "  - %s: [%s]%s\n", a.CharterID, strings.Join(a.SectionIDs, ", "), synthTag)
+			}
+		}
+		if sec.Guidance != "" {
+			fmt.Fprintf(w, "Guidance: %s\n", sec.Guidance)
+		}
 	}
 }

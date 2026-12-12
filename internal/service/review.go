@@ -21,9 +21,10 @@ type ReviewRequest struct {
 	Rules          []string
 	FocusPaths     []string
 	Task           string
-	TaskFile       string // CLI-only; left empty by MCP
-	MaxInlineBytes int64  // CLI-only; left 0 by MCP
-	KeepStage      bool   // CLI-only; left false by MCP
+	TaskFile        string // CLI-only; left empty by MCP
+	MaxInlineBytes  int64  // CLI-only; left 0 by MCP
+	SectionMaxBytes int64
+	KeepStage       bool // CLI-only; left false by MCP
 	Profile        string
 	Provider       string
 	Model          string
@@ -47,6 +48,9 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 	if err := validateStageInputs(req.RepoRoot, req.Targets, req.Rules, req.Task, req.TaskFile, req.MaxInlineBytes); err != nil {
 		return ReviewOutput{}, err
 	}
+	if err := evidence.ValidateSectionMaxBytes(req.SectionMaxBytes); err != nil {
+		return ReviewOutput{}, err
+	}
 	if err := validateNonBlankSlice("charters", req.Charters); err != nil {
 		return ReviewOutput{}, err
 	}
@@ -64,13 +68,13 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 		configPath: req.ConfigPath,
 		kind:       req.Kind,
 		sp: stageParams{
-			mode:           req.Mode,
-			targets:        req.Targets,
-			diffSpec:       req.DiffSpec,
-			task:           req.Task,
-			taskFile:       req.TaskFile,
-			rules:          req.Rules,
-			focusPaths:     req.FocusPaths,
+			mode:            req.Mode,
+			targets:         req.Targets,
+			diffSpec:        req.DiffSpec,
+			task:            req.Task,
+			taskFile:        req.TaskFile,
+			rules:           req.Rules,
+			focusPaths:      req.FocusPaths,
 			repoRoot:       req.RepoRoot,
 			maxInlineBytes: req.MaxInlineBytes,
 			keepStage:      req.KeepStage,
@@ -83,11 +87,12 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 			timeout:    req.Timeout,
 			maxRetries: req.MaxRetries,
 		},
-		charters:       req.Charters,
-		maxReviewers:   req.MaxReviewers,
-		maxConcurrency: req.MaxConcurrency,
-		accessPolicy:   accessPolicy,
-		stderr:         syncStderr,
+		charters:        req.Charters,
+		maxReviewers:    req.MaxReviewers,
+		maxConcurrency:  req.MaxConcurrency,
+		sectionMaxBytes: req.SectionMaxBytes,
+		accessPolicy:    accessPolicy,
+		stderr:          syncStderr,
 	})
 	if err != nil {
 		return ReviewOutput{}, err
@@ -118,6 +123,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 		RoleProviders:    panel.roleProviders,
 		Charters:         panel.selectedCharters,
 		Estimate:         toEstimateSummary(panel),
+		SectionedPlan:    panel.sectionedPlan,
 		MaxConcurrency:   panel.maxConcurrency,
 		MaxRepairRetries: &maxRepairRetries,
 		InitialWarnings:  panel.timeoutWarnings,

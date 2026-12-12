@@ -36,6 +36,42 @@ type EstimateSelectionJSON struct {
 	Timeout        string                  `json:"timeout,omitempty"`
 }
 
+// SectionSliceEstimateJSON is the JSON representation of one file/line slice inside a section.
+type SectionSliceEstimateJSON struct {
+	RelPath   string `json:"rel_path"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+}
+
+// SectionEstimateItemJSON is the JSON representation of one planned manuscript section.
+type SectionEstimateItemJSON struct {
+	ID        string                     `json:"id"`
+	Label     string                     `json:"label"`
+	ByteCount int64                      `json:"byte_count"`
+	Slices    []SectionSliceEstimateJSON `json:"slices"`
+}
+
+// SectionAssignmentEstimateJSON is the JSON representation of a charter's section assignment.
+type SectionAssignmentEstimateJSON struct {
+	CharterID                     string   `json:"charter_id"`
+	SectionIDs                    []string `json:"section_ids"`
+	IncludesCrossSectionSynthesis bool     `json:"includes_cross_section_synthesis"`
+}
+
+// SectionedEstimateJSON is the structured JSON work-breakdown preview for
+// large-manuscript sectioned copy reviews. Omitted completely on single-pass runs.
+type SectionedEstimateJSON struct {
+	SectionCount           int                             `json:"section_count"`
+	SectionMaxBytes        int64                           `json:"section_max_bytes"`
+	TotalManuscriptBytes   int64                           `json:"total_manuscript_bytes"`
+	TotalStage2Invocations int                             `json:"total_stage2_invocations"`
+	WorstCaseAttempts      int                             `json:"worst_case_attempts"`
+	TotalPlannedInputBytes int64                           `json:"total_planned_input_bytes"`
+	Sections               []SectionEstimateItemJSON       `json:"sections"`
+	Assignments            []SectionAssignmentEstimateJSON `json:"assignments"`
+	Guidance               string                          `json:"guidance"`
+}
+
 // EstimateJSON is the structured JSON output contract for `skeptics estimate --json`
 // and `skeptics_estimate`.
 type EstimateJSON struct {
@@ -55,37 +91,42 @@ type EstimateJSON struct {
 	Selected           []EstimateSelectionJSON `json:"selected"`
 	Skipped            []EstimateSelectionJSON `json:"skipped"`
 	Adjudicator        *EstimateSelectionJSON  `json:"adjudicator,omitempty"`
+	Sectioned          *SectionedEstimateJSON  `json:"sectioned,omitempty"`
 }
 
 // EstimateRequest configures a zero-LLM panel estimation preview.
 type EstimateRequest struct {
-	ConfigPath     string
-	Mode           string
-	Kind           string
-	RepoRoot       string
-	Targets        []string
-	DiffSpec       string
-	Rules          []string
-	FocusPaths     []string
-	Task           string
-	TaskFile       string // CLI-only; left empty by MCP
-	MaxInlineBytes int64  // CLI-only; left 0 by MCP
-	KeepStage      bool   // CLI-only; left false by MCP
-	Profile        string
-	Provider       string
-	Model          string
-	Timeout        time.Duration
-	MaxRetries     *int
-	Charters       []string
-	MaxReviewers   *int
-	AccessPolicy   review.AccessPolicy
-	RootPolicy     evidence.RootPolicy
+	ConfigPath      string
+	Mode            string
+	Kind            string
+	RepoRoot        string
+	Targets         []string
+	DiffSpec        string
+	Rules           []string
+	FocusPaths      []string
+	Task            string
+	TaskFile        string // CLI-only; left empty by MCP
+	MaxInlineBytes  int64  // CLI-only; left 0 by MCP
+	SectionMaxBytes int64
+	KeepStage       bool // CLI-only; left false by MCP
+	Profile         string
+	Provider        string
+	Model           string
+	Timeout         time.Duration
+	MaxRetries      *int
+	Charters        []string
+	MaxReviewers    *int
+	AccessPolicy    review.AccessPolicy
+	RootPolicy      evidence.RootPolicy
 }
 
 // Estimate previews resolved mode, access policy, scope tier, signals, and panel
 // selection with zero LLM calls and automatic workspace cleanup.
 func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.Writer) (EstimateJSON, error) {
 	if err := validateStageInputs(req.RepoRoot, req.Targets, req.Rules, req.Task, req.TaskFile, req.MaxInlineBytes); err != nil {
+		return EstimateJSON{}, err
+	}
+	if err := evidence.ValidateSectionMaxBytes(req.SectionMaxBytes); err != nil {
 		return EstimateJSON{}, err
 	}
 	if err := validateNonBlankSlice("charters", req.Charters); err != nil {
@@ -105,13 +146,13 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 		configPath: req.ConfigPath,
 		kind:       req.Kind,
 		sp: stageParams{
-			mode:           req.Mode,
-			targets:        req.Targets,
-			diffSpec:       req.DiffSpec,
-			task:           req.Task,
-			taskFile:       req.TaskFile,
-			rules:          req.Rules,
-			focusPaths:     req.FocusPaths,
+			mode:            req.Mode,
+			targets:         req.Targets,
+			diffSpec:        req.DiffSpec,
+			task:            req.Task,
+			taskFile:        req.TaskFile,
+			rules:           req.Rules,
+			focusPaths:      req.FocusPaths,
 			repoRoot:       req.RepoRoot,
 			maxInlineBytes: req.MaxInlineBytes,
 			keepStage:      req.KeepStage,
@@ -124,10 +165,11 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 			timeout:    req.Timeout,
 			maxRetries: req.MaxRetries,
 		},
-		charters:     req.Charters,
-		maxReviewers: req.MaxReviewers,
-		accessPolicy: accessPolicy,
-		stderr:       syncStderr,
+		charters:        req.Charters,
+		maxReviewers:    req.MaxReviewers,
+		sectionMaxBytes: req.SectionMaxBytes,
+		accessPolicy:    accessPolicy,
+		stderr:          syncStderr,
 	})
 	if err != nil {
 		return EstimateJSON{}, err
@@ -135,7 +177,7 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 	defer panel.cleanup(syncStderr)
 
 	resolvedAccess := panel.resolvedAccessSummary()
-	if resolvedAccess != "read-only" {
+	if panel.sectionedPlan == nil && resolvedAccess != "read-only" {
 		if err := panel.ws.CheckPrimaryInlineBudget(panel.loaded.cfg.StagingCaps.MaxInlineBytes); err != nil {
 			_ = panel.ws.Close()
 			return EstimateJSON{}, err
@@ -222,6 +264,11 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 		warnings = append(warnings, panel.ws.Manifest.Warnings...)
 	}
 
+	var sectionedJSON *SectionedEstimateJSON
+	if panel.sectionedPlan != nil {
+		sectionedJSON = buildSectionedEstimateJSON(panel.sectionedPlan)
+	}
+
 	return EstimateJSON{
 		Mode:             string(est.EffectiveMode),
 		RecommendedMode:  string(est.RecommendedMode),
@@ -247,5 +294,49 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 		Selected:           toSelections(est.Selected, true),
 		Skipped:            toSelections(est.Skipped, false),
 		Adjudicator:        adjudicator,
+		Sectioned:          sectionedJSON,
+	}
+}
+
+func buildSectionedEstimateJSON(plan *evidence.SectionedPlan) *SectionedEstimateJSON {
+	sections := make([]SectionEstimateItemJSON, len(plan.Sections))
+	for i, sec := range plan.Sections {
+		slices := make([]SectionSliceEstimateJSON, len(sec.Slices))
+		for j, sl := range sec.Slices {
+			slices[j] = SectionSliceEstimateJSON{
+				RelPath:   sl.RelPath,
+				StartLine: sl.StartLine,
+				EndLine:   sl.EndLine,
+			}
+		}
+		sections[i] = SectionEstimateItemJSON{
+			ID:        sec.ID,
+			Label:     sec.Label,
+			ByteCount: sec.TotalBytes,
+			Slices:    slices,
+		}
+	}
+	assignments := make([]SectionAssignmentEstimateJSON, len(plan.Assignments))
+	for i, a := range plan.Assignments {
+		sids := append([]string(nil), a.SectionIDs...)
+		if sids == nil {
+			sids = []string{}
+		}
+		assignments[i] = SectionAssignmentEstimateJSON{
+			CharterID:                     a.CharterID,
+			SectionIDs:                    sids,
+			IncludesCrossSectionSynthesis: a.IncludesCrossSectionSynthesis,
+		}
+	}
+	return &SectionedEstimateJSON{
+		SectionCount:           len(plan.Sections),
+		SectionMaxBytes:        plan.SectionMaxBytes,
+		TotalManuscriptBytes:   plan.TotalManuscriptBytes,
+		TotalStage2Invocations: plan.TotalStage2Invocations,
+		WorstCaseAttempts:      plan.WorstCaseAttempts,
+		TotalPlannedInputBytes: plan.TotalPlannedInputBytes,
+		Sections:               sections,
+		Assignments:            assignments,
+		Guidance:               plan.Guidance,
 	}
 }

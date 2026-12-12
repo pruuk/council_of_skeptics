@@ -10,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ import (
 	"github.com/pruuk/council_of_skeptics/internal/estimator"
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/provider"
+	"github.com/pruuk/council_of_skeptics/internal/report"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
@@ -1812,10 +1816,10 @@ func TestServiceCopyKindEndToEndAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized copy 512 KiB boundary fails closed without silent truncation", func(t *testing.T) {
-		const exactLimit = 512 << 10
-		exactPath := writeTestFile(t, filepath.Join(dir, "exact_512k.md"), strings.Repeat("a", exactLimit))
-		overPath := writeTestFile(t, filepath.Join(dir, "over_512k.md"), strings.Repeat("a", exactLimit+1))
+	t.Run("oversized copy 4 MiB boundary fails closed without silent truncation", func(t *testing.T) {
+		const exactSinglePassLimit = 512 << 10
+		exactPath := writeTestFile(t, filepath.Join(dir, "exact_512k.md"), strings.Repeat("a", exactSinglePassLimit))
+		overMaxPath := writeTestFile(t, filepath.Join(dir, "over_4m.md"), strings.Repeat("a", int(evidence.MaxManuscriptBytes)+1))
 
 		cases := []struct {
 			name    string
@@ -1824,9 +1828,9 @@ func TestServiceCopyKindEndToEndAndGuards(t *testing.T) {
 			wantErr bool
 		}{
 			{name: "Estimate/exact_512KiB_accepted", op: "estimate", target: exactPath, wantErr: false},
-			{name: "Estimate/512KiB_plus_1_rejected", op: "estimate", target: overPath, wantErr: true},
+			{name: "Estimate/4MiB_plus_1_rejected", op: "estimate", target: overMaxPath, wantErr: true},
 			{name: "Review/exact_512KiB_accepted", op: "review", target: exactPath, wantErr: false},
-			{name: "Review/512KiB_plus_1_rejected", op: "review", target: overPath, wantErr: true},
+			{name: "Review/4MiB_plus_1_rejected", op: "review", target: overMaxPath, wantErr: true},
 		}
 
 		for _, tc := range cases {
@@ -1840,7 +1844,7 @@ func TestServiceCopyKindEndToEndAndGuards(t *testing.T) {
 						Kind:           "copy",
 						Targets:        []string{tc.target},
 						Charters:       []string{"copy-ai-tells"},
-						MaxInlineBytes: 1 << 20, // isolate MaxFileBytes exact 512 KiB boundary
+						MaxInlineBytes: 1 << 20, // isolate MaxFileBytes / MaxManuscriptBytes boundary
 					}, io.Discard)
 				case "review":
 					_, err = s.Review(context.Background(), ReviewRequest{
@@ -1848,12 +1852,12 @@ func TestServiceCopyKindEndToEndAndGuards(t *testing.T) {
 						Kind:           "copy",
 						Targets:        []string{tc.target},
 						Charters:       []string{"copy-ai-tells"},
-						MaxInlineBytes: 1 << 20, // isolate MaxFileBytes exact 512 KiB boundary
+						MaxInlineBytes: 1 << 20, // isolate MaxFileBytes / MaxManuscriptBytes boundary
 					}, io.Discard)
 				}
 				if tc.wantErr {
 					if !errors.Is(err, secerr.ErrValidation) {
-						t.Fatalf("expected ErrValidation for >512 KiB copy, got %v", err)
+						t.Fatalf("expected ErrValidation for >4 MiB copy, got %v", err)
 					}
 				} else if err != nil {
 					t.Fatalf("expected exact 512 KiB copy to be accepted, got %v", err)
@@ -1963,4 +1967,698 @@ func TestServiceCopyKindEndToEndAndGuards(t *testing.T) {
 			t.Errorf("expected explicit style-guide.md to be staged as rules/01-style-guide.md in copy review user prompts")
 		}
 	})
+}
+
+func buildSyntheticNovel(chapters int, approxChapterBytes int) string {
+	var b strings.Builder
+	para := "Mara stepped onto the rusted iron platform at Ashford Station, holding the brass compass tightly in her coat pocket while the autumn rain drummed across the glass canopy.\n\n"
+	for ch := 1; ch <= chapters; ch++ {
+		fmt.Fprintf(&b, "# Chapter %d: The Station at Dusk\n\n", ch)
+		written := 0
+		for written < approxChapterBytes {
+			line := fmt.Sprintf("Chapter %d scene %d: %s", ch, written/len(para)+1, para)
+			b.WriteString(line)
+			written += len(line)
+		}
+	}
+	return b.String()
+}
+
+type fakeReadOnlyCopyProvider struct {
+	calls atomic.Int64
+}
+
+func (f *fakeReadOnlyCopyProvider) Name() string { return "fake-ro" }
+func (f *fakeReadOnlyCopyProvider) Capabilities() provider.Capabilities {
+	return provider.Capabilities{SupportsReadOnlyTools: true}
+}
+func (f *fakeReadOnlyCopyProvider) Invoke(_ context.Context, _ provider.InvokeRequest) (provider.InvokeResponse, error) {
+	f.calls.Add(1)
+	return provider.InvokeResponse{Content: `{"no_findings":true,"no_findings_rationale":"Clean.","findings":[]}`}, nil
+}
+
+type sectionedRecordingProvider struct {
+	mu              sync.Mutex
+	stage2AUnits    []string // "charterID@sectionID"
+	stage2BCharters []string
+	stage3Calls     int
+	stage4Calls     int
+	totalCalls      int
+	selectedIDs     []string
+}
+
+var (
+	reSvcCharterID = regexp.MustCompile(`Charter: [^\n]*\(([a-z0-9-]+)\)`)
+	reSvcSectionID = regexp.MustCompile(`sections/S(\d+)\.txt`)
+	reSvcFindingID = regexp.MustCompile(`"id":"((?:F|S3)-\d{3})"`)
+)
+
+func (p *sectionedRecordingProvider) Name() string { return "fake-sectioned" }
+func (p *sectionedRecordingProvider) Capabilities() provider.Capabilities {
+	return provider.Capabilities{SupportsReadOnlyTools: false}
+}
+func (p *sectionedRecordingProvider) Invoke(_ context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+	p.mu.Lock()
+	p.totalCalls++
+	sys := req.SystemPrompt
+	user := req.UserPrompt
+
+	var charterID string
+	if m := reSvcCharterID.FindStringSubmatch(sys); len(m) == 2 {
+		charterID = m[1]
+	}
+
+	switch {
+	case strings.Contains(sys, "Stage 4 Editorial Adjudicator") || strings.Contains(sys, "Stage 4 Adjudicator"):
+		p.stage4Calls++
+		selIDs := append([]string(nil), p.selectedIDs...)
+		p.mu.Unlock()
+		matches := reSvcFindingID.FindAllStringSubmatch(user, -1)
+		seen := map[string]bool{}
+		items := make([]review.AdjudicatedItem, 0)
+		for _, m := range matches {
+			id := m[1]
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			items = append(items, review.AdjudicatedItem{
+				Title:                 "Upheld " + id,
+				Finding:               "Upheld finding " + id,
+				Location:              "[S1] Chapter 1",
+				Severity:              review.SeverityMedium,
+				Category:              "editorial",
+				Evidence:              "Verified in staged prose.",
+				FailureScenario:       "Reader notices defect.",
+				Impact:                "Reduced readability.",
+				Recommendation:        "Revise line.",
+				Confidence:            review.ConfidenceMedium,
+				EvidenceBasis:         review.EvidenceBasisTargetTextOnly,
+				VerificationHint:      "Inspect cited chapter.",
+				SourceFindingIDs:      []string{id},
+				AdjudicationRationale: "Upheld.",
+			})
+		}
+		cov := make([]review.CharterCoverage, len(selIDs))
+		for i, cid := range selIDs {
+			cov[i] = review.CharterCoverage{
+				CharterID: cid,
+				Status:    review.CoverageCovered,
+				Notes:     "Covered across assigned sections.",
+			}
+		}
+		out := review.Stage4Output{
+			Findings:     items,
+			Concerns:     []review.AdjudicatedItem{},
+			Observations: []review.AdjudicatedItem{},
+			Dismissed:    []review.DismissedItem{},
+			CoverageAudit: review.CoverageAudit{
+				CharterCoverage:      cov,
+				BlindSpots:           []string{},
+				RecommendedFollowups: []string{},
+				OverallAssessment:    "Sectioned copy manuscript review completed across all sections.",
+			},
+		}
+		b, _ := json.Marshal(out)
+		return provider.InvokeResponse{Content: string(b)}, nil
+
+	case strings.Contains(sys, "Stage 3 (Anonymized Challenge Round)"):
+		p.stage3Calls++
+		p.mu.Unlock()
+		out := review.Stage3Output{
+			Challenges:  []review.Challenge{},
+			NewFindings: []review.Finding{},
+		}
+		b, _ := json.Marshal(out)
+		return provider.InvokeResponse{Content: string(b)}, nil
+
+	case strings.Contains(sys, "Stage 2B (Cross-Section"):
+		p.stage2BCharters = append(p.stage2BCharters, charterID)
+		p.mu.Unlock()
+		out := review.Stage2Output{
+			NoFindings:          true,
+			NoFindingsRationale: "No cross-section contradictions detected in synthetic manuscript.",
+			Findings:            []review.Finding{},
+		}
+		b, _ := json.Marshal(out)
+		return provider.InvokeResponse{Content: string(b)}, nil
+
+	default:
+		secID := ""
+		if m := reSvcSectionID.FindStringSubmatch(user); len(m) == 2 {
+			var n int
+			_, _ = fmt.Sscanf(m[1], "%d", &n)
+			secID = fmt.Sprintf("S%d", n)
+		}
+		p.stage2AUnits = append(p.stage2AUnits, charterID+"@"+secID)
+		p.mu.Unlock()
+
+		finding := review.Finding{
+			Finding:          fmt.Sprintf("Minor editorial issue observed by %s on %s.", charterID, secID),
+			Location:         fmt.Sprintf("[%s] Chapter 1:1", secID),
+			Severity:         review.SeverityLow,
+			Category:         "editorial",
+			Evidence:         "Observed in section text.",
+			FailureScenario:  "Reader notices repetitive phrasing.",
+			Impact:           "Minor pacing drag.",
+			Recommendation:   "Tighten wording.",
+			Confidence:       review.ConfidenceMedium,
+			EvidenceBasis:    review.EvidenceBasisTargetTextOnly,
+			VerificationHint: "Inspect chapter opening.",
+		}
+		if review.IsLedgerProducerCharter(charterID) {
+			out := review.Stage2SectionLedgerOutput{
+				NoFindings: false,
+				Findings:   []review.Finding{finding},
+				SectionLedger: review.SectionLedger{
+					SectionID:      secID,
+					Characters:     []string{"Mara — carries brass compass"},
+					Objects:        []string{"brass compass"},
+					Locations:      []string{"Ashford Station"},
+					TimelineEvents: []string{"Arrived at dusk"},
+					PlotThreads:    []string{"Waiting for train"},
+				},
+			}
+			b, _ := json.Marshal(out)
+			return provider.InvokeResponse{Content: string(b)}, nil
+		}
+		out := review.Stage2Output{
+			NoFindings: false,
+			Findings:   []review.Finding{finding},
+		}
+		b, _ := json.Marshal(out)
+		return provider.InvokeResponse{Content: string(b)}, nil
+	}
+}
+
+func TestSectionedCopyEstimateAndReviewParityAndWireJSON(t *testing.T) {
+	dir := t.TempDir()
+	// ~600 KiB multi-chapter synthetic novel (10 chapters x ~60 KiB).
+	novelContent := buildSyntheticNovel(10, 60<<10)
+	novelPath := writeTestFile(t, filepath.Join(dir, "novel.md"), novelContent)
+	charters := []string{
+		"copy-ai-tells",
+		"copy-prose-craft",
+		"copy-continuity-canon",
+		"copy-narrative-coherence",
+		"copy-commercial-viability",
+		"copy-hostile-reader",
+	}
+
+	s := newTestService(t)
+	est, err := s.Estimate(context.Background(), EstimateRequest{
+		Profile:  "ci",
+		Kind:     "copy",
+		Targets:  []string{novelPath},
+		Charters: charters,
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("Estimate(600 KiB copy) failed: %v", err)
+	}
+	if est.Sectioned == nil {
+		t.Fatalf("expected Estimate.Sectioned != nil for 600 KiB copy manuscript")
+	}
+
+	// Verify exact JSON wire contract for SectionedEstimateJSON.
+	rawJSON, err := json.Marshal(est)
+	if err != nil {
+		t.Fatalf("marshal EstimateJSON: %v", err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(rawJSON, &wire); err != nil {
+		t.Fatalf("unmarshal EstimateJSON: %v", err)
+	}
+	secObj, ok := wire["sectioned"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected wire JSON 'sectioned' object, got: %T", wire["sectioned"])
+	}
+	for _, key := range []string{
+		"section_count",
+		"section_max_bytes",
+		"total_manuscript_bytes",
+		"total_stage2_invocations",
+		"worst_case_attempts",
+		"total_planned_input_bytes",
+		"sections",
+		"assignments",
+		"guidance",
+	} {
+		if _, exists := secObj[key]; !exists {
+			t.Errorf("SectionedEstimateJSON missing required wire key %q", key)
+		}
+	}
+	if est.Sectioned.SectionCount < 2 || est.Sectioned.SectionCount != len(est.Sectioned.Sections) {
+		t.Fatalf("unexpected section_count=%d len(sections)=%d", est.Sectioned.SectionCount, len(est.Sectioned.Sections))
+	}
+	if est.Sectioned.TotalManuscriptBytes != int64(len(novelContent)) {
+		t.Fatalf("total_manuscript_bytes = %d, want %d", est.Sectioned.TotalManuscriptBytes, len(novelContent))
+	}
+	if est.Sectioned.TotalPlannedInputBytes <= 0 || est.Sectioned.WorstCaseAttempts <= 0 || strings.TrimSpace(est.Sectioned.Guidance) == "" {
+		t.Fatalf("expected positive planned bytes, worst_case_attempts, and non-empty guidance: %+v", est.Sectioned)
+	}
+	for _, sec := range est.Sectioned.Sections {
+		if sec.ID == "" || sec.Label == "" || sec.ByteCount <= 0 || len(sec.Slices) == 0 {
+			t.Errorf("invalid section estimate item: %+v", sec)
+		}
+		for _, sl := range sec.Slices {
+			if sl.RelPath == "" || sl.StartLine < 1 || sl.EndLine < sl.StartLine {
+				t.Errorf("invalid section slice item: %+v", sl)
+			}
+		}
+	}
+
+	// Build expected (charter, section) dispatch sets from Estimate.Sectioned.
+	var want2A []string
+	var want2B []string
+	for _, a := range est.Sectioned.Assignments {
+		for _, sid := range a.SectionIDs {
+			want2A = append(want2A, a.CharterID+"@"+sid)
+		}
+		if a.IncludesCrossSectionSynthesis {
+			want2B = append(want2B, a.CharterID)
+		}
+	}
+	sort.Strings(want2A)
+	sort.Strings(want2B)
+
+	// Run Service.Review with a fake recording provider and assert exact parity.
+	rec := &sectionedRecordingProvider{selectedIDs: charters}
+	sReview := newTestService(t)
+	sReview.ProviderFactory = func(_ provider.ProviderConfig) (provider.Provider, error) {
+		return rec, nil
+	}
+	var stderrBuf bytes.Buffer
+	out, err := sReview.Review(context.Background(), ReviewRequest{
+		Profile:  "ci",
+		Kind:     "copy",
+		Targets:  []string{novelPath},
+		Charters: charters,
+	}, &stderrBuf)
+	if err != nil {
+		t.Fatalf("Review(600 KiB copy) failed: %v\nstderr:\n%s", err, stderrBuf.String())
+	}
+
+	rec.mu.Lock()
+	got2A := append([]string(nil), rec.stage2AUnits...)
+	got2B := append([]string(nil), rec.stage2BCharters...)
+	gotStage3 := rec.stage3Calls
+	gotStage4 := rec.stage4Calls
+	rec.mu.Unlock()
+	sort.Strings(got2A)
+	sort.Strings(got2B)
+
+	if !reflect.DeepEqual(got2A, want2A) {
+		t.Fatalf("Stage 2A dispatch mismatch:\ngot  (%d): %v\nwant (%d): %v", len(got2A), got2A, len(want2A), want2A)
+	}
+	if !reflect.DeepEqual(got2B, want2B) {
+		t.Fatalf("Stage 2B dispatch mismatch:\ngot  (%d): %v\nwant (%d): %v", len(got2B), got2B, len(want2B), want2B)
+	}
+	if len(got2A)+len(got2B) != est.Sectioned.TotalStage2Invocations {
+		t.Fatalf("total Stage 2 invocations = %d, want %d", len(got2A)+len(got2B), est.Sectioned.TotalStage2Invocations)
+	}
+	if gotStage3 != len(charters) {
+		t.Fatalf("Stage 3 calls = %d, want %d", gotStage3, len(charters))
+	}
+	if gotStage4 != 1 {
+		t.Fatalf("Stage 4 calls = %d, want 1", gotStage4)
+	}
+
+	jsonBytes, err := report.RenderJSON(out.Result)
+	if err != nil {
+		t.Fatalf("RenderJSON failed: %v", err)
+	}
+	var jr report.JSONReport
+	if err := json.Unmarshal(jsonBytes, &jr); err != nil {
+		t.Fatalf("unmarshal JSONReport: %v", err)
+	}
+	if jr.SchemaVersion != report.SchemaVersion {
+		t.Fatalf("schema_version = %d, want %d", jr.SchemaVersion, report.SchemaVersion)
+	}
+}
+
+func TestSectionedCopyActivationAndBoundaryMatrix(t *testing.T) {
+	assertOmitSectionedJSON := func(t *testing.T, est EstimateJSON) {
+		t.Helper()
+		if est.Sectioned != nil {
+			t.Fatalf("expected single-pass (Sectioned == nil), got %+v", est.Sectioned)
+		}
+		raw, err := json.Marshal(est)
+		if err != nil {
+			t.Fatalf("marshal EstimateJSON: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal EstimateJSON: %v", err)
+		}
+		if _, exists := m["sectioned"]; exists {
+			t.Fatalf("single-pass EstimateJSON must omit 'sectioned' key, got: %s", string(raw))
+		}
+	}
+
+	newReadOnlyService := func(t *testing.T) *Service {
+		t.Helper()
+		s := newTestService(t)
+		s.ProviderFactory = func(_ provider.ProviderConfig) (provider.Provider, error) {
+			return &fakeReadOnlyCopyProvider{}, nil
+		}
+		return s
+	}
+
+	t.Run("read_only_512KiB_exact_stays_single_pass", func(t *testing.T) {
+		dir := t.TempDir()
+		content := strings.Repeat("a", 512<<10)
+		target := writeTestFile(t, filepath.Join(dir, "exact512.md"), content)
+		s := newReadOnlyService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:      "ci",
+			Mode:         "car",
+			Kind:         "copy",
+			RepoRoot:     dir,
+			Targets:      []string{target},
+			AccessPolicy: review.AccessReadOnly,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate failed: %v", err)
+		}
+		assertOmitSectionedJSON(t, est)
+	})
+
+	t.Run("read_only_multi_file_over_4MiB_stays_single_pass", func(t *testing.T) {
+		dir := t.TempDir()
+		var targets []string
+		// 9 x 480 KiB = 4.32 MiB (> 4 MiB MaxManuscriptBytes), each <= 512 KiB.
+		chunk := strings.Repeat("b", 480<<10)
+		for i := 1; i <= 9; i++ {
+			targets = append(targets, writeTestFile(t, filepath.Join(dir, fmt.Sprintf("ch%02d.md", i)), chunk))
+		}
+		s := newReadOnlyService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:      "ci",
+			Mode:         "car",
+			Kind:         "copy",
+			RepoRoot:     dir,
+			Targets:      targets,
+			AccessPolicy: review.AccessReadOnly,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("read-only multi-file > 4 MiB must stay single-pass without M15 regression, got: %v", err)
+		}
+		assertOmitSectionedJSON(t, est)
+	})
+
+	t.Run("inline_exact_MaxInlineBytes_single_pass_plus_one_triggers_sectioned", func(t *testing.T) {
+		dir := t.TempDir()
+		// Measure exact framing + target header overhead using a 1-byte file first.
+		probePath := writeTestFile(t, filepath.Join(dir, "novel.md"), "x\n")
+		ws, err := evidence.Stage(context.Background(), evidence.StageRequest{
+			Mode:    evidence.ModeBAR,
+			Targets: []string{probePath},
+		})
+		if err != nil {
+			t.Fatalf("stage probe: %v", err)
+		}
+		pack, err := ws.InlinePack(evidence.DefaultCaps().MaxInlineBytes)
+		_ = ws.Close()
+		if err != nil {
+			t.Fatalf("InlinePack probe: %v", err)
+		}
+		// overhead = pack.Bytes - 2 (since "x\n" is 2 bytes and already ends with '\n').
+		overhead := pack.Bytes - 2
+		exactBodyBytes := evidence.DefaultCaps().MaxInlineBytes - overhead
+
+		// Exact fit (ending with '\n' so no extra newline is added).
+		exactContent := strings.Repeat("a", int(exactBodyBytes-1)) + "\n"
+		writeTestFile(t, probePath, exactContent)
+
+		s := newTestService(t)
+		estExact, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Kind:    "copy",
+			Targets: []string{probePath},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate at exact MaxInlineBytes failed: %v", err)
+		}
+		assertOmitSectionedJSON(t, estExact)
+
+		// +1 byte overflows MaxInlineBytes and must activate sectioned mode.
+		plusOneContent := strings.Repeat("a", int(exactBodyBytes)) + "\n"
+		writeTestFile(t, probePath, plusOneContent)
+		estPlusOne, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Kind:    "copy",
+			Targets: []string{probePath},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate at MaxInlineBytes+1 failed: %v", err)
+		}
+		if estPlusOne.Sectioned == nil || estPlusOne.Sectioned.SectionCount < 2 {
+			t.Fatalf("expected sectioned mode at MaxInlineBytes+1, got %+v", estPlusOne.Sectioned)
+		}
+	})
+
+	t.Run("two_300KiB_files_inline_sectioned_vs_read_only_single_pass", func(t *testing.T) {
+		dir := t.TempDir()
+		ch1 := writeTestFile(t, filepath.Join(dir, "ch1.md"), buildSyntheticNovel(5, 60<<10))
+		ch2 := writeTestFile(t, filepath.Join(dir, "ch2.md"), buildSyntheticNovel(5, 60<<10))
+
+		sInline := newTestService(t)
+		estInline, err := sInline.Estimate(context.Background(), EstimateRequest{
+			Profile: "ci",
+			Kind:    "copy",
+			Targets: []string{ch1, ch2},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("inline Estimate(2x300KiB) failed: %v", err)
+		}
+		if estInline.Sectioned == nil || estInline.Sectioned.SectionCount < 2 {
+			t.Fatalf("expected inline 2x300KiB to activate sectioned mode, got %+v", estInline.Sectioned)
+		}
+
+		sRO := newReadOnlyService(t)
+		estRO, err := sRO.Estimate(context.Background(), EstimateRequest{
+			Profile:      "ci",
+			Mode:         "car",
+			Kind:         "copy",
+			RepoRoot:     dir,
+			Targets:      []string{ch1, ch2},
+			AccessPolicy: review.AccessReadOnly,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("read-only Estimate(2x300KiB) failed: %v", err)
+		}
+		assertOmitSectionedJSON(t, estRO)
+	})
+
+	t.Run("explicit_section_bytes_K_ge_2_vs_K_eq_1", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := writeTestFile(t, filepath.Join(dir, "novella.md"), buildSyntheticNovel(4, 25<<10))
+		s := newTestService(t)
+
+		estSplit, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:         "ci",
+			Kind:            "copy",
+			Targets:         []string{doc},
+			SectionMaxBytes: 16 << 10,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(section_bytes=16KiB) failed: %v", err)
+		}
+		if estSplit.Sectioned == nil || estSplit.Sectioned.SectionCount < 2 {
+			t.Fatalf("expected K >= 2 for 100KiB copy at section_bytes=16KiB, got %+v", estSplit.Sectioned)
+		}
+
+		estSingle, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:         "ci",
+			Kind:            "copy",
+			Targets:         []string{doc},
+			SectionMaxBytes: 256 << 10,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(section_bytes=256KiB) failed: %v", err)
+		}
+		assertOmitSectionedJSON(t, estSingle)
+	})
+
+	t.Run("clamped_section_bytes_384KiB_under_large_rules", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := writeTestFile(t, filepath.Join(dir, "novel.md"), buildSyntheticNovel(6, 60<<10))
+		rulesFile := writeTestFile(t, filepath.Join(dir, "bible.md"), strings.Repeat("Rule line for story bible continuity.\n", 5000))
+
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:         "ci",
+			Kind:            "copy",
+			Targets:         []string{doc},
+			Rules:           []string{rulesFile},
+			SectionMaxBytes: evidence.MaxSectionBytesOverride, // 384 KiB
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(clamped 384KiB under large rules) failed: %v", err)
+		}
+		if est.Sectioned == nil {
+			t.Fatalf("expected sectioned plan")
+		}
+		if est.Sectioned.SectionMaxBytes >= evidence.MaxSectionBytesOverride {
+			t.Fatalf("expected SectionMaxBytes clamped below 384 KiB due to large rules, got %d", est.Sectioned.SectionMaxBytes)
+		}
+	})
+
+	t.Run("negative_section_bytes_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		doc := writeTestFile(t, filepath.Join(dir, "novel.md"), "# Chapter 1\n\nProse.\n")
+		s := newTestService(t)
+		if _, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:         "ci",
+			Kind:            "copy",
+			Targets:         []string{doc},
+			SectionMaxBytes: -1,
+		}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for negative section_bytes, got %v", err)
+		}
+	})
+
+	t.Run("multi_file_inline_over_4MiB_rejected_zero_provider_calls", func(t *testing.T) {
+		dir := t.TempDir()
+		var targets []string
+		// 10 x 420 KiB = 4.2 MiB (> 4 MiB MaxManuscriptBytes).
+		chunk := strings.Repeat("c", 420<<10)
+		for i := 1; i <= 10; i++ {
+			targets = append(targets, writeTestFile(t, filepath.Join(dir, fmt.Sprintf("part%02d.md", i)), chunk))
+		}
+		rec := &sectionedRecordingProvider{}
+		s := newTestService(t)
+		s.ProviderFactory = func(_ provider.ProviderConfig) (provider.Provider, error) {
+			return rec, nil
+		}
+		_, err := s.Review(context.Background(), ReviewRequest{
+			Profile: "ci",
+			Kind:    "copy",
+			Targets: targets,
+		}, io.Discard)
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for 4.2 MiB inline copy, got %v", err)
+		}
+		if rec.totalCalls != 0 {
+			t.Fatalf("expected 0 provider calls on > 4 MiB rejection, got %d", rec.totalCalls)
+		}
+	})
+
+	t.Run("600KiB_spec_and_code_still_fail_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		bigSpec := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\n"+strings.Repeat("requirement line\n", 40000))
+		bigCode := writeTestFile(t, filepath.Join(dir, "big.go"), "package main\n\n// "+strings.Repeat("x", 600<<10)+"\n")
+		s := newTestService(t)
+
+		if _, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:        "ci",
+			Kind:           "spec",
+			Targets:        []string{bigSpec},
+			MaxInlineBytes: 1 << 20, // isolate MaxFileBytes (512 KiB) guard from inline budget
+		}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected 600 KiB spec to fail closed with ErrValidation, got %v", err)
+		}
+
+		if _, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:        "ci",
+			Kind:           "code",
+			Targets:        []string{bigCode},
+			MaxInlineBytes: 1 << 20, // isolate MaxFileBytes (512 KiB) guard from inline budget
+		}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected 600 KiB code to fail closed with ErrValidation, got %v", err)
+		}
+	})
+}
+
+func TestSectionedCopyPreLaunchAdmissionRejectionZeroProviderCalls(t *testing.T) {
+	dir := t.TempDir()
+	// ~320 KiB novel split at 16 KiB -> ~21 sections.
+	// With ~380 KiB rules: 380 KiB + 21*4 KiB + 64 KiB = ~528 KiB > 512 KiB MaxInlineBytes!
+	novel := writeTestFile(t, filepath.Join(dir, "novel.md"), buildSyntheticNovel(20, 16<<10))
+	hugeRules := writeTestFile(t, filepath.Join(dir, "bible.md"), strings.Repeat("Continuity canon rule entry.\n", 13500))
+
+	rec := &sectionedRecordingProvider{}
+	s := newTestService(t)
+	s.ProviderFactory = func(_ provider.ProviderConfig) (provider.Provider, error) {
+		return rec, nil
+	}
+
+	_, err := s.Review(context.Background(), ReviewRequest{
+		Profile:         "ci",
+		Kind:            "copy",
+		Targets:         []string{novel},
+		Rules:           []string{hugeRules},
+		SectionMaxBytes: 16 << 10,
+	}, io.Discard)
+	if !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("expected ErrValidation from pre-launch synthesis/Stage 3/4 admission, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "synthesis/Stage 3/4") {
+		t.Fatalf("expected error to name synthesis/Stage 3/4 budget, got: %v", err)
+	}
+	if rec.totalCalls != 0 {
+		t.Fatalf("expected 0 provider calls on pre-launch admission rejection, got %d", rec.totalCalls)
+	}
+}
+
+func TestSectionBytesRejectedOnNonCopyTarget(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), "# Spec\n\nContent.\n")
+	s := newTestService(t)
+
+	if _, err := s.Estimate(context.Background(), EstimateRequest{
+		Profile:         "ci",
+		Kind:            "spec",
+		Targets:         []string{specFile},
+		SectionMaxBytes: 16 << 10,
+	}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("Estimate(Kind=spec, SectionMaxBytes=16KiB): expected ErrValidation, got %v", err)
+	}
+
+	if _, err := s.Review(context.Background(), ReviewRequest{
+		Profile:         "ci",
+		Kind:            "spec",
+		Targets:         []string{specFile},
+		SectionMaxBytes: 16 << 10,
+	}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+		t.Fatalf("Review(Kind=spec, SectionMaxBytes=16KiB): expected ErrValidation, got %v", err)
+	}
+}
+
+func TestSectionedCopyActivationReasonAndReadOnlyAccessWarning(t *testing.T) {
+	dir := t.TempDir()
+	novel := writeTestFile(t, filepath.Join(dir, "novel.md"), buildSyntheticNovel(6, 100<<10))
+
+	s := newTestService(t)
+	s.ProviderFactory = func(_ provider.ProviderConfig) (provider.Provider, error) {
+		return &fakeReadOnlyCopyProvider{}, nil
+	}
+
+	est, err := s.Estimate(context.Background(), EstimateRequest{
+		Profile:      "ci",
+		Mode:         "car",
+		Kind:         "copy",
+		RepoRoot:     dir,
+		Targets:      []string{novel},
+		AccessPolicy: review.AccessReadOnly,
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("Estimate(car, copy, read-only, oversized) failed: %v", err)
+	}
+	if est.Sectioned == nil {
+		t.Fatal("expected sectioned plan to activate for oversized novel")
+	}
+	if !strings.Contains(est.Sectioned.Guidance, "oversized target file") {
+		t.Fatalf("expected ActivationReason in Guidance, got: %q", est.Sectioned.Guidance)
+	}
+	foundReadOnlyWarn := false
+	for _, w := range est.Warnings {
+		if strings.Contains(w, "read-only") && strings.Contains(w, "inline-only") {
+			foundReadOnlyWarn = true
+			break
+		}
+	}
+	if !foundReadOnlyWarn {
+		t.Fatalf("expected warning explaining read-only -> inline-only override in sectioned mode, got: %v", est.Warnings)
+	}
 }

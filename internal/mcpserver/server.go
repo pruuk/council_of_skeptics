@@ -179,6 +179,7 @@ type reviewInput struct {
 	MaxConcurrency *int     `json:"max_concurrency,omitempty"`
 	Timeout        string   `json:"timeout,omitempty"`
 	MaxRetries     *int     `json:"max_retries,omitempty"`
+	SectionBytes   int64    `json:"section_bytes,omitempty"`
 	IncludeJSON    bool     `json:"include_json,omitempty"`
 	ReportDir      string   `json:"report_dir,omitempty"`
 }
@@ -200,6 +201,7 @@ type estimateInput struct {
 	MaxReviewers *int     `json:"max_reviewers,omitempty"`
 	Timeout      string   `json:"timeout,omitempty"`
 	MaxRetries   *int     `json:"max_retries,omitempty"`
+	SectionBytes int64    `json:"section_bytes,omitempty"`
 }
 
 type listChartersInput struct {
@@ -285,6 +287,9 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 	if err != nil {
 		return preparedReview{}, err
 	}
+	if err := evidence.ValidateSectionMaxBytes(in.SectionBytes); err != nil {
+		return preparedReview{}, err
+	}
 	if err := validateCommonInputs(in.Repo, in.Targets, in.Rules, in.Charters); err != nil {
 		return preparedReview{}, err
 	}
@@ -301,25 +306,26 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 
 	return preparedReview{
 		req: service.ReviewRequest{
-			ConfigPath:     s.cfg.ConfigPath,
-			Mode:           resolvedMode,
-			Kind:           in.Kind,
-			RepoRoot:       resolvedRepo,
-			Targets:        resolvedTargets,
-			DiffSpec:       in.Diff,
-			Rules:          resolvedRules,
-			FocusPaths:     in.FocusPaths,
-			Task:           in.Task,
-			Profile:        in.Profile,
-			Provider:       in.Provider,
-			Model:          in.Model,
-			Timeout:        timeout,
-			MaxRetries:     in.MaxRetries,
-			Charters:       in.Charters,
-			MaxReviewers:   in.MaxReviewers,
-			MaxConcurrency: in.MaxConcurrency,
-			AccessPolicy:   review.AccessPolicy(in.Access),
-			RootPolicy:     s.allowlist.RootPolicy(),
+			ConfigPath:      s.cfg.ConfigPath,
+			Mode:            resolvedMode,
+			Kind:            in.Kind,
+			RepoRoot:        resolvedRepo,
+			Targets:         resolvedTargets,
+			DiffSpec:        in.Diff,
+			Rules:           resolvedRules,
+			FocusPaths:      in.FocusPaths,
+			Task:            in.Task,
+			SectionMaxBytes: in.SectionBytes,
+			Profile:         in.Profile,
+			Provider:        in.Provider,
+			Model:           in.Model,
+			Timeout:         timeout,
+			MaxRetries:      in.MaxRetries,
+			Charters:        in.Charters,
+			MaxReviewers:    in.MaxReviewers,
+			MaxConcurrency:  in.MaxConcurrency,
+			AccessPolicy:    review.AccessPolicy(in.Access),
+			RootPolicy:      s.allowlist.RootPolicy(),
 		},
 		includeJSON:  in.IncludeJSON,
 		reportRoot:   reportRoot,
@@ -420,6 +426,9 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return toolErrorResult(err)
 	}
+	if err := evidence.ValidateSectionMaxBytes(in.SectionBytes); err != nil {
+		return toolErrorResult(err)
+	}
 	if err := validateCommonInputs(in.Repo, in.Targets, in.Rules, in.Charters); err != nil {
 		return toolErrorResult(err)
 	}
@@ -430,24 +439,25 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 	}
 
 	est, err := s.backend.Estimate(callCtx, service.EstimateRequest{
-		ConfigPath:   s.cfg.ConfigPath,
-		Mode:         resolvedMode,
-		Kind:         in.Kind,
-		RepoRoot:     resolvedRepo,
-		Targets:      resolvedTargets,
-		DiffSpec:     in.Diff,
-		Rules:        resolvedRules,
-		FocusPaths:   in.FocusPaths,
-		Task:         in.Task,
-		Profile:      in.Profile,
-		Provider:     in.Provider,
-		Model:        in.Model,
-		Timeout:      timeout,
-		MaxRetries:   in.MaxRetries,
-		Charters:     in.Charters,
-		MaxReviewers: in.MaxReviewers,
-		AccessPolicy: review.AccessPolicy(in.Access),
-		RootPolicy:   s.allowlist.RootPolicy(),
+		ConfigPath:      s.cfg.ConfigPath,
+		Mode:            resolvedMode,
+		Kind:            in.Kind,
+		RepoRoot:        resolvedRepo,
+		Targets:         resolvedTargets,
+		DiffSpec:        in.Diff,
+		Rules:           resolvedRules,
+		FocusPaths:      in.FocusPaths,
+		Task:            in.Task,
+		SectionMaxBytes: in.SectionBytes,
+		Profile:         in.Profile,
+		Provider:        in.Provider,
+		Model:           in.Model,
+		Timeout:         timeout,
+		MaxRetries:      in.MaxRetries,
+		Charters:        in.Charters,
+		MaxReviewers:    in.MaxReviewers,
+		AccessPolicy:    review.AccessPolicy(in.Access),
+		RootPolicy:      s.allowlist.RootPolicy(),
 	}, s.stderr)
 	if err != nil {
 		return toolErrorResult(err)
@@ -699,6 +709,15 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 	return resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, nil
 }
 
+func sectionBytesSchemaProperty() map[string]any {
+	return map[string]any{
+		"type":        "integer",
+		"minimum":     evidence.MinSectionBytes,
+		"maximum":     evidence.MaxSectionBytesOverride,
+		"description": "Optional per-section inline byte budget override for large-manuscript copy reviews (kind: 'copy' only, range 4096..393216; omit for automatic sizing).",
+	}
+}
+
 func reviewInputSchema() map[string]any {
 	return map[string]any{
 		"type":                 "object",
@@ -777,6 +796,7 @@ func reviewInputSchema() map[string]any {
 				"type":        "integer",
 				"description": "Maximum transient retry attempts per call (0..5).",
 			},
+			"section_bytes": sectionBytesSchemaProperty(),
 			"include_json": map[string]any{
 				"type":        "boolean",
 				"description": "When true, return a second TextContent block containing the schema_version: 1 JSON report.",
@@ -863,6 +883,7 @@ func estimateInputSchema() map[string]any {
 				"type":        "integer",
 				"description": "Maximum transient retry attempts (0..5).",
 			},
+			"section_bytes": sectionBytesSchemaProperty(),
 		},
 	}
 }

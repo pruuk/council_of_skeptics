@@ -8,6 +8,7 @@ import (
 
 	"github.com/pruuk/council_of_skeptics/internal/config"
 	"github.com/pruuk/council_of_skeptics/internal/estimator"
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
@@ -39,6 +40,7 @@ type panelFlags struct {
 	maxReviewers    int
 	maxReviewersSet bool
 	accessRaw       string
+	sectionBytes    int64
 }
 
 func (plf *panelFlags) register(fs *flag.FlagSet) {
@@ -46,6 +48,7 @@ func (plf *panelFlags) register(fs *flag.FlagSet) {
 	fs.Var(&plf.charters, "charters", "Comma-separated or repeatable charter IDs to run")
 	fs.IntVar(&plf.maxReviewers, "max-reviewers", 0, "Maximum number of reviewers to select (default from config: 6)")
 	fs.StringVar(&plf.accessRaw, "access", string(review.AccessAuto), "Workspace access policy: auto, inline, or read-only")
+	fs.Int64Var(&plf.sectionBytes, "section-bytes", 0, "Optional per-section inline byte budget override for copy reviews (4096..393216; 0 = auto)")
 }
 
 func (plf *panelFlags) validate(fs *flag.FlagSet) (review.AccessPolicy, error) {
@@ -74,6 +77,9 @@ func (plf *panelFlags) validate(fs *flag.FlagSet) (review.AccessPolicy, error) {
 		if _, err := estimator.ParseKindOverride(plf.kind); err != nil {
 			return "", err
 		}
+	}
+	if err := evidence.ValidateSectionMaxBytes(plf.sectionBytes); err != nil {
+		return "", err
 	}
 	accessPolicy, err := review.ParseAccessPolicy(plf.accessRaw)
 	if err != nil {

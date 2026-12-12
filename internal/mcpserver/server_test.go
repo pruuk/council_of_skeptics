@@ -1880,3 +1880,210 @@ func TestMCPKindForwarding(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPSectionBytesForwardingAndSinglePassOmitEmpty(t *testing.T) {
+	var (
+		mu                   sync.Mutex
+		gotReviewSection     int64
+		gotEstimateSection   int64
+		gotStartEstSection   int64
+		gotStartRevSection   int64
+		startReviewCompleted = make(chan struct{}, 1)
+	)
+
+	fb := &fakeBackend{
+		reviewFn: func(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			mu.Lock()
+			gotReviewSection = req.SectionMaxBytes
+			gotStartRevSection = req.SectionMaxBytes
+			mu.Unlock()
+			select {
+			case startReviewCompleted <- struct{}{}:
+			default:
+			}
+			return service.ReviewOutput{
+				Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock"},
+			}, nil
+		},
+		estimateFn: func(_ context.Context, req service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
+			mu.Lock()
+			gotEstimateSection = req.SectionMaxBytes
+			gotStartEstSection = req.SectionMaxBytes
+			mu.Unlock()
+			return service.EstimateJSON{
+				Mode:       "bar",
+				TargetKind: "copy",
+			}, nil
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+
+	t.Run("skeptics_review_forwards_section_bytes", func(t *testing.T) {
+		mu.Lock()
+		gotReviewSection = 0
+		mu.Unlock()
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_review",
+			Arguments: map[string]any{
+				"kind":          "copy",
+				"section_bytes": 16384,
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_review tool error: %s", firstText(t, res))
+		}
+		mu.Lock()
+		got := gotReviewSection
+		mu.Unlock()
+		if got != 16384 {
+			t.Fatalf("skeptics_review SectionMaxBytes = %d, want 16384", got)
+		}
+	})
+
+	t.Run("skeptics_start_review_forwards_section_bytes", func(t *testing.T) {
+		mu.Lock()
+		gotStartEstSection = 0
+		gotStartRevSection = 0
+		mu.Unlock()
+		started := mustStartAsyncReview(t, env.clientSession, map[string]any{
+			"kind":          "copy",
+			"section_bytes": 16384,
+		})
+		select {
+		case <-startReviewCompleted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("async review did not complete")
+		}
+		// Drain job completion.
+		_, _ = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": started.JobID, "wait_seconds": 5},
+		})
+		mu.Lock()
+		gotEst := gotStartEstSection
+		gotRev := gotStartRevSection
+		mu.Unlock()
+		if gotEst != 16384 {
+			t.Fatalf("skeptics_start_review preflight Estimate SectionMaxBytes = %d, want 16384", gotEst)
+		}
+		if gotRev != 16384 {
+			t.Fatalf("skeptics_start_review Review SectionMaxBytes = %d, want 16384", gotRev)
+		}
+	})
+
+	t.Run("skeptics_estimate_forwards_section_bytes_and_omits_nil_sectioned", func(t *testing.T) {
+		mu.Lock()
+		gotEstimateSection = 0
+		mu.Unlock()
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"kind":          "copy",
+				"section_bytes": 16384,
+			},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_estimate tool error: %s", firstText(t, res))
+		}
+		mu.Lock()
+		got := gotEstimateSection
+		mu.Unlock()
+		if got != 16384 {
+			t.Fatalf("skeptics_estimate SectionMaxBytes = %d, want 16384", got)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal([]byte(firstText(t, res)), &wire); err != nil {
+			t.Fatalf("unmarshal estimate JSON: %v", err)
+		}
+		if _, exists := wire["sectioned"]; exists {
+			t.Fatalf("single-pass skeptics_estimate JSON must omit 'sectioned' key, got: %s", firstText(t, res))
+		}
+	})
+}
+
+func TestMCPProbeSchemaOmitsSectionBytesAndEstimatePopulatedSectionedRoundTrip(t *testing.T) {
+	t.Run("probeInputSchema omits section_bytes while review and estimate include it", func(t *testing.T) {
+		probeProps, _ := probeInputSchema()["properties"].(map[string]any)
+		if _, exists := probeProps["section_bytes"]; exists {
+			t.Fatalf("probeInputSchema must NOT contain section_bytes")
+		}
+		reviewProps, _ := reviewInputSchema()["properties"].(map[string]any)
+		if _, exists := reviewProps["section_bytes"]; !exists {
+			t.Fatalf("reviewInputSchema must contain section_bytes")
+		}
+		estimateProps, _ := estimateInputSchema()["properties"].(map[string]any)
+		if _, exists := estimateProps["section_bytes"]; !exists {
+			t.Fatalf("estimateInputSchema must contain section_bytes")
+		}
+	})
+
+	t.Run("skeptics_estimate_populated_sectioned_round_trip", func(t *testing.T) {
+		wantSec := &service.SectionedEstimateJSON{
+			SectionCount:           2,
+			SectionMaxBytes:        131072,
+			TotalManuscriptBytes:   600000,
+			TotalStage2Invocations: 6,
+			WorstCaseAttempts:      36,
+			TotalPlannedInputBytes: 1200000,
+			Sections: []service.SectionEstimateItemJSON{
+				{
+					ID:        "S1",
+					Label:     "Chapter 1",
+					ByteCount: 300000,
+					Slices:    []service.SectionSliceEstimateJSON{{RelPath: "novel.md", StartLine: 1, EndLine: 100}},
+				},
+				{
+					ID:        "S2",
+					Label:     "Chapter 2",
+					ByteCount: 300000,
+					Slices:    []service.SectionSliceEstimateJSON{{RelPath: "novel.md", StartLine: 101, EndLine: 200}},
+				},
+			},
+			Assignments: []service.SectionAssignmentEstimateJSON{
+				{
+					CharterID:                     "copy-continuity-canon",
+					SectionIDs:                    []string{"S1", "S2"},
+					IncludesCrossSectionSynthesis: true,
+				},
+			},
+			Guidance: "Sectioned copy review activated (oversized target file > 524288 bytes): ...",
+		}
+
+		fb := &fakeBackend{
+			estimateFn: func(_ context.Context, _ service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
+				return service.EstimateJSON{
+					Mode:       "bar",
+					TargetKind: "copy",
+					Provider:   "mock",
+					Sectioned:  wantSec,
+				}, nil
+			},
+		}
+		env := startInMemoryTestServer(t, Config{}, fb)
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_estimate",
+			Arguments: map[string]any{"kind": "copy"},
+		})
+		if err != nil {
+			t.Fatalf("protocol error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("skeptics_estimate tool error: %s", firstText(t, res))
+		}
+		var got service.EstimateJSON
+		if err := json.Unmarshal([]byte(firstText(t, res)), &got); err != nil {
+			t.Fatalf("unmarshal estimate JSON: %v", err)
+		}
+		if !reflect.DeepEqual(got.Sectioned, wantSec) {
+			t.Fatalf("wire Sectioned mismatch:\ngot:  %+v\nwant: %+v", got.Sectioned, wantSec)
+		}
+	})
+}

@@ -218,35 +218,41 @@ func ValidateStage2(raw []byte) (Stage2Output, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Stage2Output{}, semanticErr("stage2", "unmarshal validated JSON: %v", err)
 	}
+	if err := validateStage2Output("stage2", out); err != nil {
+		return Stage2Output{}, err
+	}
+	return out, nil
+}
 
+func validateStage2Output(stage string, out Stage2Output) error {
 	if len(out.Findings) > maxStage2Findings {
-		return Stage2Output{}, semanticErr("stage2", "findings count %d exceeds limit %d", len(out.Findings), maxStage2Findings)
+		return semanticErr(stage, "findings count %d exceeds limit %d", len(out.Findings), maxStage2Findings)
 	}
 
 	if out.NoFindings {
 		if len(out.Findings) > 0 {
-			return Stage2Output{}, semanticErr("stage2", "no_findings is true but %d finding(s) were returned", len(out.Findings))
+			return semanticErr(stage, "no_findings is true but %d finding(s) were returned", len(out.Findings))
 		}
-		if err := validateRequiredText("stage2", "no_findings_rationale", out.NoFindingsRationale); err != nil {
-			return Stage2Output{}, err
+		if err := validateRequiredText(stage, "no_findings_rationale", out.NoFindingsRationale); err != nil {
+			return err
 		}
-		return out, nil
+		return nil
 	}
 
 	if len(out.Findings) == 0 {
-		return Stage2Output{}, semanticErr("stage2", "no_findings is false but findings array is empty")
+		return semanticErr(stage, "no_findings is false but findings array is empty")
 	}
 	if len(out.NoFindingsRationale) > maxFieldBytes {
-		return Stage2Output{}, semanticErr("stage2", "no_findings_rationale exceeds %d byte limit", maxFieldBytes)
+		return semanticErr(stage, "no_findings_rationale exceeds %d byte limit", maxFieldBytes)
 	}
 
 	for i, f := range out.Findings {
-		if err := validateFindingFields("stage2", fmt.Sprintf("findings[%d]", i), f, false); err != nil {
-			return Stage2Output{}, err
+		if err := validateFindingFields(stage, fmt.Sprintf("findings[%d]", i), f, false); err != nil {
+			return err
 		}
 	}
 
-	return out, nil
+	return nil
 }
 
 // ValidateStage3 validates raw JSON against Stage3Schema and Stage 3 semantic invariants.

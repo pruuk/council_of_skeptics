@@ -118,13 +118,13 @@ const (
 )
 
 type stageParams struct {
-	mode           string
-	targets        []string
-	diffSpec       string
-	task           string
-	taskFile       string
-	rules          []string
-	focusPaths     []string
+	mode            string
+	targets         []string
+	diffSpec        string
+	task            string
+	taskFile        string
+	rules           []string
+	focusPaths      []string
 	repoRoot       string
 	maxInlineBytes int64
 	keepStage      bool
@@ -317,6 +317,17 @@ func stageWorkspace(ctx context.Context, s *Service, sp stageParams, loaded load
 		}
 	}
 
+	caps := evidence.Caps{
+		MaxStagedFiles:      loaded.cfg.StagingCaps.MaxStagedFiles,
+		MaxFileBytes:        loaded.cfg.StagingCaps.MaxFileBytes,
+		MaxDiffBytes:        loaded.cfg.StagingCaps.MaxDiffBytes,
+		MaxTotalStagedBytes: loaded.cfg.StagingCaps.MaxTotalStagedBytes,
+		MaxInlineBytes:      loaded.cfg.StagingCaps.MaxInlineBytes,
+	}
+	if loaded.targetKind == charter.TargetCopy {
+		caps.TargetMaxFileBytes = evidence.MaxManuscriptBytes
+	}
+
 	req := evidence.StageRequest{
 		Mode:              loaded.effectiveMode,
 		RepoRoot:          stageRepoRoot,
@@ -328,13 +339,7 @@ func stageWorkspace(ctx context.Context, s *Service, sp stageParams, loaded load
 		FocusPaths:        sp.focusPaths,
 		ExtraExcludeGlobs: loaded.cfg.ExtraExcludeGlobs,
 		RootPolicy:        sp.rootPolicy,
-		Caps: evidence.Caps{
-			MaxStagedFiles:      loaded.cfg.StagingCaps.MaxStagedFiles,
-			MaxFileBytes:        loaded.cfg.StagingCaps.MaxFileBytes,
-			MaxDiffBytes:        loaded.cfg.StagingCaps.MaxDiffBytes,
-			MaxTotalStagedBytes: loaded.cfg.StagingCaps.MaxTotalStagedBytes,
-			MaxInlineBytes:      loaded.cfg.StagingCaps.MaxInlineBytes,
-		},
+		Caps:              caps,
 	}
 
 	ws, err := evidence.Stage(ctx, req)
@@ -442,15 +447,16 @@ func resolveProviderConfig(cfg config.Config, pp providerParams, getenv func(str
 }
 
 type reviewPanelOptions struct {
-	configPath     string
-	kind           string
-	sp             stageParams
-	pp             providerParams
-	charters       []string
-	maxReviewers   *int
-	maxConcurrency *int
-	accessPolicy   review.AccessPolicy
-	stderr         io.Writer
+	configPath      string
+	kind            string
+	sp              stageParams
+	pp              providerParams
+	charters        []string
+	maxReviewers    *int
+	maxConcurrency  *int
+	sectionMaxBytes int64
+	accessPolicy    review.AccessPolicy
+	stderr          io.Writer
 }
 
 type preparedReviewPanel struct {
@@ -468,6 +474,7 @@ type preparedReviewPanel struct {
 	repoCharterIDs   []string
 	estimate         estimator.Result
 	selectedCharters []charter.Charter
+	sectionedPlan    *evidence.SectionedPlan
 }
 
 func (p *preparedReviewPanel) resolveRole(roleID string) (provider.Provider, provider.ProviderConfig) {
@@ -484,6 +491,9 @@ func (p *preparedReviewPanel) resolveRoleInfo(roleID string) (provName, model, a
 		provName = cfg.Provider
 	}
 	model = cfg.Model
+	if p.sectionedPlan != nil {
+		return provName, model, "inline"
+	}
 	tp, _ := review.ResolveToolPolicy(p.loaded.effectiveMode, p.accessPolicy, prov.Capabilities().SupportsReadOnlyTools)
 	if tp == provider.ToolPolicyReadOnly {
 		access = "read-only"
@@ -550,6 +560,11 @@ func (p *preparedReviewPanel) resolvedAccessSummary() string {
 // 24 KiB prompt budgets, and explicit charters conflicts strictly BEFORE staging
 // any workspace, then stages evidence and executes the deterministic Estimator.
 func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions) (*preparedReviewPanel, error) {
+	sectionMaxBytes := opts.sectionMaxBytes
+	if err := evidence.ValidateSectionMaxBytes(sectionMaxBytes); err != nil {
+		return nil, err
+	}
+
 	var maxReviewersVal, maxConcurrencyVal int
 	if opts.maxReviewers != nil {
 		maxReviewersVal = *opts.maxReviewers
@@ -579,6 +594,12 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 	})
 	if err != nil {
 		return nil, err
+	}
+	if sectionMaxBytes > 0 && loaded.targetKind != charter.TargetCopy {
+		return nil, fmt.Errorf(
+			"%w: section_bytes is only supported for target kind %q (resolved kind %q)",
+			secerr.ErrValidation, charter.TargetCopy, loaded.targetKind,
+		)
 	}
 
 	provCfg, err := resolveProviderConfig(loaded.cfg, opts.pp, loaded.getenv)
@@ -822,7 +843,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		}
 	}
 
-	return &preparedReviewPanel{
+	panel := &preparedReviewPanel{
 		loaded:           loaded,
 		provCfg:          provCfg,
 		prov:             prov,
@@ -837,7 +858,115 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		repoCharterIDs:   repoCharterIDs,
 		estimate:         estRes,
 		selectedCharters: selectedCharters,
-	}, nil
+	}
+
+	// Large-manuscript sectioned orchestration (TargetCopy only).
+	// Exact activation order: single-pass eligibility check BEFORE MaxManuscriptBytes
+	// so existing M15 read-only multi-file copy reviews up to 16 MiB never regress.
+	if loaded.targetKind == charter.TargetCopy {
+		maxFileBytes := loaded.cfg.StagingCaps.MaxFileBytes
+		if maxFileBytes <= 0 {
+			maxFileBytes = evidence.DefaultCaps().MaxFileBytes
+		}
+		maxInlineBytes := loaded.cfg.StagingCaps.MaxInlineBytes
+		if maxInlineBytes <= 0 {
+			maxInlineBytes = evidence.DefaultCaps().MaxInlineBytes
+		}
+
+		anyTargetOverMaxFile := false
+		for _, sf := range ws.Manifest.StagedFiles {
+			if sf.Role == evidence.RoleTarget && sf.Bytes > maxFileBytes {
+				anyTargetOverMaxFile = true
+				break
+			}
+		}
+
+		baseAccess := panel.resolvedAccessSummary()
+		inlineOverflows := baseAccess != "read-only" && ws.CheckPrimaryInlineBudget(maxInlineBytes) != nil
+		singlePassEligible := sectionMaxBytes == 0 && !anyTargetOverMaxFile && !inlineOverflows
+
+		if !singlePassEligible {
+			var targetInputs []evidence.SectionInput
+			var totalTargetBytes int64
+			for _, sf := range ws.Manifest.StagedFiles {
+				if sf.Role != evidence.RoleTarget {
+					continue
+				}
+				data, readErr := os.ReadFile(filepath.Join(ws.Dir, filepath.FromSlash(sf.RelPath)))
+				if readErr != nil {
+					_ = ws.Close()
+					return nil, fmt.Errorf("read staged copy target %q: %w", sf.RelPath, readErr)
+				}
+				totalTargetBytes += int64(len(data))
+				targetInputs = append(targetInputs, evidence.SectionInput{
+					RelPath: sf.RelPath,
+					Content: data,
+				})
+			}
+
+			if totalTargetBytes > evidence.MaxManuscriptBytes {
+				_ = ws.Close()
+				return nil, fmt.Errorf(
+					"%w: total copy manuscript size %d bytes exceeds max_manuscript_bytes (%d bytes)",
+					secerr.ErrValidation, totalTargetBytes, evidence.MaxManuscriptBytes,
+				)
+			}
+
+			framingBytes, taskBytes, rulesBytes, measErr := ws.MeasureTaskAndRulesInlineBytes()
+			if measErr != nil {
+				_ = ws.Close()
+				return nil, measErr
+			}
+			availablePerSection := maxInlineBytes - (framingBytes + taskBytes + rulesBytes)
+
+			sections, effectiveSectionMaxBytes, splitErr := evidence.SplitCopySections(targetInputs, availablePerSection, sectionMaxBytes)
+			if splitErr != nil {
+				_ = ws.Close()
+				return nil, splitErr
+			}
+
+			if len(sections) >= 2 {
+				stagedSections, stageErr := evidence.StageSections(ws, sections)
+				if stageErr != nil {
+					_ = ws.Close()
+					return nil, stageErr
+				}
+				var activationReasons []string
+				if anyTargetOverMaxFile {
+					activationReasons = append(activationReasons, fmt.Sprintf("oversized target file > %d bytes", maxFileBytes))
+				}
+				if inlineOverflows {
+					activationReasons = append(activationReasons, fmt.Sprintf("combined primary inline payload > %d bytes", maxInlineBytes))
+				}
+				if sectionMaxBytes > 0 {
+					activationReasons = append(activationReasons, fmt.Sprintf("explicit section_bytes=%d override", sectionMaxBytes))
+				}
+				plan, planErr := estimator.BuildSectionedPlan(estimator.SectionedPlanOptions{
+					Sections:             stagedSections,
+					SectionMaxBytes:      effectiveSectionMaxBytes,
+					TotalManuscriptBytes: totalTargetBytes,
+					SelectedCharters:     selectedCharters,
+					TaskBytes:            taskBytes,
+					RulesBytes:           rulesBytes,
+					MaxInlineBytes:       maxInlineBytes,
+					MaxTimeoutRetries:    -1, // default 1
+					MaxRepairRetries:     loaded.cfg.MaxRepairRetries,
+					ActivationReason:     strings.Join(activationReasons, "; "),
+				})
+				if planErr != nil {
+					_ = ws.Close()
+					return nil, planErr
+				}
+				panel.sectionedPlan = plan
+				if opts.accessPolicy == review.AccessReadOnly {
+					addTimeoutWarning("access policy \"read-only\" was requested, but sectioned copy mode executes inline-only (toolsEnabled = false) to isolate per-section packs")
+					panel.timeoutWarnings = timeoutWarnings
+				}
+			}
+		}
+	}
+
+	return panel, nil
 }
 
 func toEstimateSummary(panel *preparedReviewPanel) *review.EstimateSummary {

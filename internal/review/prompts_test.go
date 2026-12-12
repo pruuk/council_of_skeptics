@@ -955,3 +955,47 @@ func TestTargetCopyPrompts_EditorialRubricAndNoEngineeringLeakage(t *testing.T) 
 		}
 	}
 }
+
+func TestSectionedPromptsAndSchemas_Under24KiBBudget(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	ledgerSchema := Stage2SectionLedgerSchema()
+	if len(ledgerSchema) == 0 {
+		t.Fatalf("Stage2SectionLedgerSchema returned empty schema")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(ledgerSchema, &parsed); err != nil {
+		t.Fatalf("Stage2SectionLedgerSchema invalid JSON: %v", err)
+	}
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	for _, c := range builtins {
+		if c.Targets != charter.TargetCopy {
+			continue
+		}
+		for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+			pLedger := BuildStage2SectionLedgerSystemPrompt(c, mode, "S24")
+			if total := len(pLedger) + len(ledgerSchema); total > provider.MaxClaudeFlagBytes {
+				t.Errorf("Stage 2A ledger prompt+schema for %s (%s) = %d > %d", c.ID, mode, total, provider.MaxClaudeFlagBytes)
+			}
+			pSynth := BuildStage2BSynthesisSystemPrompt(c, mode, evidence.MaxSections)
+			if total := len(pSynth) + len(s2Schema); total > provider.MaxClaudeFlagBytes {
+				t.Errorf("Stage 2B synthesis prompt+schema for %s (%s) = %d > %d", c.ID, mode, total, provider.MaxClaudeFlagBytes)
+			}
+			p3Sec := BuildStage3SectionedSystemPrompt(c, mode)
+			if total := len(p3Sec) + len(s3Schema); total > provider.MaxClaudeFlagBytes {
+				t.Errorf("Stage 3 sectioned prompt+schema for %s (%s) = %d > %d", c.ID, mode, total, provider.MaxClaudeFlagBytes)
+			}
+		}
+	}
+	for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+		p4Sec := BuildStage4SectionedSystemPrompt(mode)
+		if total := len(p4Sec) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
+			t.Errorf("Stage 4 sectioned prompt+schema (%s) = %d > %d", mode, total, provider.MaxClaudeFlagBytes)
+		}
+	}
+}
