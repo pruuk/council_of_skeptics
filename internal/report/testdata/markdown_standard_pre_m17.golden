@@ -1,0 +1,65 @@
+# Skeptics' Council Review Report
+
+## Run Metadata
+- **Mode:** `bar`
+- **Target:** `docs/spec.md`
+- **Provider:** `claude` (`opus`)
+- **Charters:** intent-requirements, hostile-generalist
+- **Target Kind:** `spec`
+- **Scope Tier:** `standard`
+- **Panel Cap:** 6
+- **Matched Signals:** auth
+- **Duration:** 2.5s
+- **Completed At:** `2026-12-15T20:00:00Z`
+- **Summary:** 1 Findings (Actionable), 0 Concerns (Investigate), 0 Observations (Informational), 0 Dismissed
+
+## Triage Summary
+
+| ID | Tier | Severity | Confidence | Basis | Title | Location |
+| --- | --- | --- | --- | --- | --- | --- |
+| A-001 | Finding | high | high | verified_source | Missing authorization check | docs/spec.md:42 |
+
+## Findings (Actionable)
+
+### A-001: Missing authorization check
+- **Severity:** `high` | **Confidence:** `high` | **Evidence Basis:** `verified_source` | **Category:** `security`
+- **Location:** `docs/spec.md:42`
+- **Verification Hint:** Inspect docs/spec.md:42.
+- **Finding:** Section 3 omits authorization requirement for admin mutations.
+- **Evidence:** Section 3 defines endpoint without role check.
+- **Failure Scenario:** Unauthenticated caller invokes admin mutation.
+- **Impact:** Privilege escalation.
+- **Recommendation:** Require admin RBAC role before handler execution.
+- **Source Findings:** `F-001 (intent-requirements)`
+- **Adjudication Rationale:** Proven directly in staged spec.
+
+## Concerns (Investigate)
+
+_None._
+
+## Observations (Informational)
+
+_None._
+
+## Coverage & Blind-Spot Audit
+
+**Overall Assessment:** All active charters completed.
+
+### Charter Coverage
+
+| Charter | Status | Notes |
+| --- | --- | --- |
+| intent-requirements | covered | Checked requirements. |
+| hostile-generalist | covered | Checked edge cases. |
+
+### Blind Spots
+
+- Runtime load behavior not visible in spec
+
+### Recommended Follow-ups
+
+- Add load test acceptance criteria
+
+## Dismissed Candidates
+
+_None._

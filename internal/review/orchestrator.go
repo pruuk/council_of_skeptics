@@ -339,8 +339,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		runS3: func(validFindingIDs map[string]struct{}) (stage3Outcome, error) {
 			return runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		},
-		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string) (Stage4Output, []string, string, error) {
-			return runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, roleConfigs[adjudicatorRoleID], maxRepairRetries)
+		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, error) {
+			return runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, liteStage3Skipped, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 		},
 	})
 }
@@ -360,7 +360,7 @@ type stage34TailParams struct {
 	adjudicatorToolsEnabled bool
 	extraAuditBlindSpots    []string
 	runS3                   func(validFindingIDs map[string]struct{}) (stage3Outcome, error)
-	runS4                   func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string) (Stage4Output, []string, string, error)
+	runS4                   func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, error)
 }
 
 func finalizeStage34Tail(p stage34TailParams) (Result, error) {
@@ -385,6 +385,7 @@ func finalizeStage34Tail(p stage34TailParams) (Result, error) {
 	var indexedS3 []IndexedFinding
 	var stage3TimedOut []string
 	var allStage3TimedOut bool
+	liteSkipped := false
 	if len(p.indexedFindings) == 0 || len(p.stage3Participants) < 2 {
 		reason := "no Stage 2 findings to challenge"
 		if len(p.indexedFindings) > 0 {
@@ -394,6 +395,17 @@ func finalizeStage34Tail(p stage34TailParams) (Result, error) {
 			Stage:  "stage3",
 			Status: "skipped",
 			Note:   reason,
+		})
+	} else if p.req.Lite {
+		liteSkipped = true
+		p.diag.log(diagEvent{
+			Stage:  "stage3",
+			Status: "skipped",
+			Note:   "lite mode (stage3 skipped)",
+		})
+		emitProgress(p.req.OnProgress, ProgressEvent{
+			Stage:   "stage3",
+			Message: "Stage 3 skipped (lite mode)",
 		})
 	} else {
 		emitProgress(p.req.OnProgress, ProgressEvent{
@@ -447,7 +459,7 @@ func finalizeStage34Tail(p stage34TailParams) (Result, error) {
 		Stage:   "stage4",
 		Message: "Running Stage 4 adjudication and coverage audit",
 	})
-	stage4Out, stage4Warnings, stage4Model, err := p.runS4(indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, stage3TimedOut)
+	stage4Out, stage4Warnings, stage4Model, err := p.runS4(indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, stage3TimedOut, liteSkipped)
 	if err != nil {
 		return Result{}, err
 	}
@@ -462,6 +474,9 @@ func finalizeStage34Tail(p stage34TailParams) (Result, error) {
 	enforceDegradationAudit(&stage4Out.CoverageAudit, p.s2TimedOut, stage3TimedOut)
 	if allStage3TimedOut {
 		appendUniqueString(&stage4Out.CoverageAudit.BlindSpots, "All Stage 3 challengers timed out")
+	}
+	if liteSkipped {
+		appendUniqueString(&stage4Out.CoverageAudit.BlindSpots, "Stage 3 anonymized cross-challenge skipped (lite mode)")
 	}
 	for _, bs := range p.extraAuditBlindSpots {
 		appendUniqueString(&stage4Out.CoverageAudit.BlindSpots, bs)
@@ -483,6 +498,7 @@ func finalizeStage34Tail(p stage34TailParams) (Result, error) {
 
 	res := Result{
 		Mode:              p.req.Mode,
+		Lite:              p.req.Lite,
 		TargetSummary:     p.req.TargetSummary,
 		Provider:          summarizeProviders(activeRoleIDs, p.roleConfigs),
 		Model:             summarizeModels(activeRoleIDs, p.roleConfigs, observedModels),
@@ -1205,6 +1221,7 @@ func runStage4(
 	warnings []string,
 	stage2TimedOut []string,
 	stage3TimedOut []string,
+	liteStage3Skipped bool,
 	rc resolvedRole,
 	maxRepairRetries int,
 ) (Stage4Output, []string, string, error) {
@@ -1224,6 +1241,7 @@ func runStage4(
 		Warnings:          warnings,
 		Stage2TimedOut:    stage2TimedOut,
 		Stage3TimedOut:    stage3TimedOut,
+		LiteStage3Skipped: liteStage3Skipped,
 	})
 	if err != nil {
 		return Stage4Output{}, nil, "", err

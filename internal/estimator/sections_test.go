@@ -403,3 +403,57 @@ func TestBuildSectionedPlan_IsolatedSynthesisAdmissionGuard(t *testing.T) {
 		t.Fatalf("expected error to name %q, got: %v", "synthesis/Stage 3/4 inline budget", err)
 	}
 }
+
+func TestBuildSectionedPlan_SkipStage3ExactWorstCaseAttempts(t *testing.T) {
+	panel := makeCopyCharters(
+		"copy-ai-tells",
+		"copy-prose-craft",
+		"copy-continuity-canon",
+	)
+	sections := makeTestSections(3, 32<<10)
+	const (
+		maxTimeoutRetries = 1
+		maxRepairRetries  = 2
+		retryFactor       = 1 + maxTimeoutRetries + maxRepairRetries // 4
+	)
+
+	stdPlan, err := BuildSectionedPlan(SectionedPlanOptions{
+		Sections:          sections,
+		SectionMaxBytes:   evidence.DefaultSectionMaxBytes,
+		SelectedCharters:  panel,
+		MaxTimeoutRetries: maxTimeoutRetries,
+		MaxRepairRetries:  maxRepairRetries,
+		SkipStage3:        false,
+	})
+	if err != nil {
+		t.Fatalf("BuildSectionedPlan(SkipStage3=false) failed: %v", err)
+	}
+
+	litePlan, err := BuildSectionedPlan(SectionedPlanOptions{
+		Sections:          sections,
+		SectionMaxBytes:   evidence.DefaultSectionMaxBytes,
+		SelectedCharters:  panel,
+		MaxTimeoutRetries: maxTimeoutRetries,
+		MaxRepairRetries:  maxRepairRetries,
+		SkipStage3:        true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSectionedPlan(SkipStage3=true) failed: %v", err)
+	}
+
+	// K=3 with 3 charters (1 synthesis: copy-continuity-canon) => 3*3 + 1 = 10 Stage 2 invocations.
+	const wantStage2 = 10
+	if stdPlan.TotalStage2Invocations != wantStage2 || litePlan.TotalStage2Invocations != wantStage2 {
+		t.Fatalf("TotalStage2Invocations = (std=%d, lite=%d), want %d", stdPlan.TotalStage2Invocations, litePlan.TotalStage2Invocations, wantStage2)
+	}
+
+	wantStd := (wantStage2 + len(panel) + 1) * retryFactor // (10 + 3 + 1) * 4 = 56
+	if stdPlan.WorstCaseAttempts != wantStd {
+		t.Fatalf("SkipStage3=false WorstCaseAttempts = %d, want %d", stdPlan.WorstCaseAttempts, wantStd)
+	}
+
+	wantLite := (wantStage2 + 1) * retryFactor // (10 + 1) * 4 = 44
+	if litePlan.WorstCaseAttempts != wantLite {
+		t.Fatalf("SkipStage3=true WorstCaseAttempts = %d, want %d", litePlan.WorstCaseAttempts, wantLite)
+	}
+}

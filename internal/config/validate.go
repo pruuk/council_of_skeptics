@@ -26,6 +26,13 @@ func ValidateModel(model string) error {
 	return nil
 }
 
+func validateModelName(field, model string) error {
+	if err := ValidateModel(model); err != nil {
+		return fmt.Errorf("%s: %w", field, err)
+	}
+	return nil
+}
+
 // ValidateMode verifies that a trusted mode string is empty, "auto", "bar", or "car".
 func ValidateMode(mode string) error {
 	switch mode {
@@ -187,6 +194,11 @@ func (p Profile) Validate(name string) error {
 			if err := role.Claude.Effort.Validate(); err != nil {
 				return fmt.Errorf("%s.claude.effort: %w", rolePrefix, err)
 			}
+			if role.LiteModel != "" {
+				if err := validateModelName(rolePrefix+".lite_model", role.LiteModel); err != nil {
+					return err
+				}
+			}
 			resolved := p.ResolveRole(rName)
 			if err := resolved.validateSelf(rolePrefix); err != nil {
 				return err
@@ -208,8 +220,13 @@ func (p Profile) validateSelf(prefix string) error {
 		return fmt.Errorf("%w: %s.model is required for ollama provider", secerr.ErrValidation, prefix)
 	}
 	if p.Model != "" {
-		if err := ValidateModel(p.Model); err != nil {
-			return fmt.Errorf("%s.model: %w", prefix, err)
+		if err := validateModelName(prefix+".model", p.Model); err != nil {
+			return err
+		}
+	}
+	if p.LiteModel != "" {
+		if err := validateModelName(prefix+".lite_model", p.LiteModel); err != nil {
+			return err
 		}
 	}
 	if err := p.Claude.Effort.Validate(); err != nil {

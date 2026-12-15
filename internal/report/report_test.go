@@ -3,6 +3,8 @@ package report
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -1689,4 +1691,130 @@ func TestRenderCompletedAtMetadata(t *testing.T) {
 	if _, exists := topZero["completed_at"]; exists {
 		t.Fatalf("expected 'completed_at' key to be omitted from JSON when CompletedAt is zero:\n%s", string(rawZero))
 	}
+}
+
+func canonicalStandardPreM17Result() review.Result {
+	return review.Result{
+		Mode:          evidence.ModeBAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "claude",
+		Model:         "opus",
+		Charters:      []string{"intent-requirements", "hostile-generalist"},
+		Duration:      2500 * time.Millisecond,
+		CompletedAt:   time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC),
+		Estimate: &review.EstimateSummary{
+			RecommendedMode: "bar",
+			EffectiveMode:   "bar",
+			TargetKind:      "spec",
+			ScopeTier:       "standard",
+			MaxReviewers:    6,
+			MatchedSignals:  []string{"auth"},
+		},
+		Findings: []review.AdjudicatedItem{
+			{
+				Title:                 "Missing authorization check",
+				Finding:               "Section 3 omits authorization requirement for admin mutations.",
+				Location:              "docs/spec.md:42",
+				Severity:              review.SeverityHigh,
+				Category:              "security",
+				Evidence:              "Section 3 defines endpoint without role check.",
+				FailureScenario:       "Unauthenticated caller invokes admin mutation.",
+				Impact:                "Privilege escalation.",
+				Recommendation:        "Require admin RBAC role before handler execution.",
+				Confidence:            review.ConfidenceHigh,
+				EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+				VerificationHint:      "Inspect docs/spec.md:42.",
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "Proven directly in staged spec.",
+			},
+		},
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "All active charters completed.",
+			CharterCoverage: []review.CharterCoverage{
+				{CharterID: "intent-requirements", Status: review.CoverageCovered, Notes: "Checked requirements."},
+				{CharterID: "hostile-generalist", Status: review.CoverageCovered, Notes: "Checked edge cases."},
+			},
+			BlindSpots:           []string{"Runtime load behavior not visible in spec"},
+			RecommendedFollowups: []string{"Add load test acceptance criteria"},
+		},
+		SourceCharterByID: map[string]string{"F-001": "intent-requirements"},
+	}
+}
+
+func TestRenderMarkdown_LiteModeAndPreM17Golden(t *testing.T) {
+	base := canonicalStandardPreM17Result()
+
+	t.Run("Lite false is byte-identical to pre-M17 golden", func(t *testing.T) {
+		goldenPath := filepath.Join("testdata", "markdown_standard_pre_m17.golden")
+		wantBytes, err := os.ReadFile(goldenPath)
+		if err != nil {
+			t.Fatalf("read golden %s: %v", goldenPath, err)
+		}
+		got := RenderMarkdown(base)
+		if got != string(wantBytes) {
+			t.Fatalf("RenderMarkdown(Lite:false) drifted from pre-M17 golden %s\n--- GOT ---\n%s\n--- WANT ---\n%s", goldenPath, got, string(wantBytes))
+		}
+		if strings.Contains(got, "Lite Mode") {
+			t.Fatalf("expected Lite Mode line to be omitted when Lite is false:\n%s", got)
+		}
+	})
+
+	t.Run("Lite true renders Lite Mode line under Run Metadata", func(t *testing.T) {
+		liteRes := base
+		liteRes.Lite = true
+		got := RenderMarkdown(liteRes)
+
+		metaStart := strings.Index(got, "## Run Metadata\n")
+		triageStart := strings.Index(got, "\n## Triage Summary")
+		if metaStart < 0 || triageStart < 0 || triageStart <= metaStart {
+			t.Fatalf("missing Run Metadata or Triage Summary section:\n%s", got)
+		}
+		metaBlock := got[metaStart:triageStart]
+		wantLine := "- **Lite Mode:** true (Stage 3 skipped)\n"
+		if !strings.Contains(metaBlock, wantLine) {
+			t.Fatalf("expected Run Metadata to contain %q, got:\n%s", wantLine, metaBlock)
+		}
+	})
+}
+
+func TestRenderJSON_LiteField(t *testing.T) {
+	base := canonicalStandardPreM17Result()
+
+	t.Run("Lite false omits lite key", func(t *testing.T) {
+		raw, err := RenderJSON(base)
+		if err != nil {
+			t.Fatalf("RenderJSON(Lite:false) error: %v", err)
+		}
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &top); err != nil {
+			t.Fatalf("json.Unmarshal error: %v", err)
+		}
+		if _, exists := top["lite"]; exists {
+			t.Fatalf("expected 'lite' key to be omitted when Lite is false:\n%s", string(raw))
+		}
+	})
+
+	t.Run("Lite true emits lite true", func(t *testing.T) {
+		liteRes := base
+		liteRes.Lite = true
+		raw, err := RenderJSON(liteRes)
+		if err != nil {
+			t.Fatalf("RenderJSON(Lite:true) error: %v", err)
+		}
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &top); err != nil {
+			t.Fatalf("json.Unmarshal error: %v", err)
+		}
+		rawLite, exists := top["lite"]
+		if !exists {
+			t.Fatalf("expected 'lite' key when Lite is true:\n%s", string(raw))
+		}
+		var got bool
+		if err := json.Unmarshal(rawLite, &got); err != nil {
+			t.Fatalf("unmarshal lite: %v", err)
+		}
+		if !got {
+			t.Fatalf("JSON lite = false, want true")
+		}
+	})
 }

@@ -144,6 +144,7 @@ func (r *Runner) runReview(ctx context.Context, args []string, stdout, stderr io
 		Charters:       []string(plf.charters),
 		MaxReviewers:   plf.maxReviewersOverride(),
 		MaxConcurrency: maxConcOverride,
+		Lite:           plf.lite,
 		AccessPolicy:   accessPolicy,
 	}, stderr)
 	if err != nil {

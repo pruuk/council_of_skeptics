@@ -1506,6 +1506,287 @@ profiles:
 	})
 }
 
+func TestDefaultLiteModel_AllProviders(t *testing.T) {
+	if DefaultLiteMaxReviewers != 3 {
+		t.Fatalf("DefaultLiteMaxReviewers = %d, want 3", DefaultLiteMaxReviewers)
+	}
+	cases := []struct {
+		provider ProviderType
+		want     string
+	}{
+		{ProviderClaude, "sonnet"},
+		{ProviderGemini, "gemini-2.5-flash"},
+		{ProviderOllama, ""},
+		{ProviderMock, ""},
+		{ProviderCLI, ""},
+		{ProviderType("unknown"), ""},
+		{ProviderType(""), ""},
+	}
+	for _, tc := range cases {
+		if got := DefaultLiteModel(tc.provider); got != tc.want {
+			t.Errorf("DefaultLiteModel(%q) = %q, want %q", tc.provider, got, tc.want)
+		}
+	}
+}
+
+func TestProfileResolveEffectiveModel_Matrix(t *testing.T) {
+	claudeProf := Profile{
+		Provider: ProviderClaude,
+		Model:    "opus",
+		Roles: map[string]RoleOverride{
+			"same-unpinned": {},
+			"same-pinned": {
+				Model: "opus",
+			},
+			"same-pinned-with-lite": {
+				Model:     "opus",
+				LiteModel: "haiku",
+			},
+			"same-lite-only": {
+				LiteModel: "haiku",
+			},
+			"cross-gemini-unpinned": {
+				Provider: ProviderGemini,
+			},
+			"cross-gemini-pinned": {
+				Provider: ProviderGemini,
+				Model:    "gemini-2.5-pro",
+			},
+			"cross-gemini-with-lite": {
+				Provider:  ProviderGemini,
+				Model:     "gemini-2.5-pro",
+				LiteModel: "gemini-2.0-flash",
+			},
+			"cross-ollama": {
+				Provider: ProviderOllama,
+				Model:    "qwen3.5:9b",
+			},
+		},
+	}
+	claudeWithLite := claudeProf
+	claudeWithLite.LiteModel = "haiku"
+
+	geminiProf := Profile{
+		Provider: ProviderGemini,
+		Model:    "gemini-2.5-pro",
+	}
+	ollamaProf := Profile{
+		Provider: ProviderOllama,
+		Model:    "qwen3.5:9b",
+	}
+
+	cases := []struct {
+		name             string
+		prof             Profile
+		roleName         string
+		lite             bool
+		explicitProvider ProviderType
+		explicitModel    string
+		want             string
+	}{
+		// Default profile (roleName == "")
+		{
+			name: "default claude lite=false keeps profile model",
+			prof: claudeProf, lite: false, want: "opus",
+		},
+		{
+			name: "default claude lite=false with explicit model",
+			prof: claudeProf, lite: false, explicitModel: "sonnet", want: "sonnet",
+		},
+		{
+			name: "default claude lite=false with explicit provider switch drops profile model",
+			prof: claudeProf, lite: false, explicitProvider: ProviderGemini, want: "",
+		},
+		{
+			name: "default claude lite=true uses DefaultLiteModel",
+			prof: claudeProf, lite: true, want: "sonnet",
+		},
+		{
+			name: "default claude lite=true prefers profile.LiteModel",
+			prof: claudeWithLite, lite: true, want: "haiku",
+		},
+		{
+			name: "default claude lite=true explicit model beats profile.LiteModel",
+			prof: claudeWithLite, lite: true, explicitModel: "opus", want: "opus",
+		},
+		{
+			name: "default gemini lite=true uses DefaultLiteModel",
+			prof: geminiProf, lite: true, want: "gemini-2.5-flash",
+		},
+		{
+			name: "default ollama lite=true keeps local model",
+			prof: ollamaProf, lite: true, want: "qwen3.5:9b",
+		},
+		{
+			name: "provider override gemini on claude profile with p.LiteModel never leaks haiku",
+			prof: claudeWithLite, lite: true, explicitProvider: ProviderGemini, want: "gemini-2.5-flash",
+		},
+		{
+			name: "provider override ollama on claude profile with p.LiteModel returns empty",
+			prof: claudeWithLite, lite: true, explicitProvider: ProviderOllama, want: "",
+		},
+
+		// Per-role overrides (roleName != "")
+		{
+			name: "unconfigured role falls back to default profile lite resolution",
+			prof: claudeWithLite, roleName: "unconfigured", lite: true, want: "haiku",
+		},
+		{
+			name: "same-provider unpinned role uses DefaultLiteModel when p.LiteModel empty",
+			prof: claudeProf, roleName: "same-unpinned", lite: true, want: "sonnet",
+		},
+		{
+			name: "same-provider unpinned role uses p.LiteModel",
+			prof: claudeWithLite, roleName: "same-unpinned", lite: true, want: "haiku",
+		},
+		{
+			name: "same-provider unpinned role uses explicitModel over p.LiteModel",
+			prof: claudeWithLite, roleName: "same-unpinned", lite: true, explicitModel: "opus", want: "opus",
+		},
+		{
+			name: "same-provider role with role.LiteModel only",
+			prof: claudeProf, roleName: "same-lite-only", lite: true, want: "haiku",
+		},
+		{
+			name: "same-provider role with role.LiteModel only uses explicitModel over role.LiteModel",
+			prof: claudeProf, roleName: "same-lite-only", lite: true, explicitModel: "sonnet", want: "sonnet",
+		},
+		{
+			name: "same-provider role with deliberate role.Model preserves opus under lite (no explicitModel)",
+			prof: claudeWithLite, roleName: "same-pinned", lite: true, want: "opus",
+		},
+		{
+			name: "same-provider role with deliberate role.Model preserves opus under lite (with explicitModel)",
+			prof: claudeWithLite, roleName: "same-pinned", lite: true, explicitModel: "sonnet", want: "opus",
+		},
+		{
+			name: "same-provider role with role.Model and role.LiteModel uses role.LiteModel (no explicitModel)",
+			prof: claudeProf, roleName: "same-pinned-with-lite", lite: true, want: "haiku",
+		},
+		{
+			name: "same-provider role with role.Model and role.LiteModel uses role.LiteModel (with explicitModel)",
+			prof: claudeProf, roleName: "same-pinned-with-lite", lite: true, explicitModel: "sonnet", want: "haiku",
+		},
+		{
+			name: "cross-provider gemini role never leaks explicitModel or p.LiteModel",
+			prof: claudeWithLite, roleName: "cross-gemini-unpinned", lite: true, explicitModel: "opus", want: "gemini-2.5-flash",
+		},
+		{
+			name: "cross-provider gemini role pinned to gemini-2.5-pro preserves pin under lite",
+			prof: claudeWithLite, roleName: "cross-gemini-pinned", lite: true, explicitModel: "opus", want: "gemini-2.5-pro",
+		},
+		{
+			name: "cross-provider gemini role with role.LiteModel uses role.LiteModel",
+			prof: claudeWithLite, roleName: "cross-gemini-with-lite", lite: true, explicitModel: "opus", want: "gemini-2.0-flash",
+		},
+		{
+			name: "cross-provider ollama role preserves its pinned model under lite",
+			prof: claudeWithLite, roleName: "cross-ollama", lite: true, explicitModel: "opus", want: "qwen3.5:9b",
+		},
+		{
+			name: "provider override gemini does not leak claude same-pinned role.Model",
+			prof: claudeWithLite, roleName: "same-pinned", lite: true, explicitProvider: ProviderGemini, want: "gemini-2.5-flash",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.prof.ResolveEffectiveModel(tc.roleName, tc.lite, tc.explicitProvider, tc.explicitModel)
+			if got != tc.want {
+				t.Errorf("ResolveEffectiveModel(%q, lite=%t, explicitProv=%q, explicitModel=%q) = %q, want %q",
+					tc.roleName, tc.lite, tc.explicitProvider, tc.explicitModel, got, tc.want)
+			}
+		})
+	}
+
+	// Verify !lite per-role parity with ResolveRole across all configured & unconfigured roles.
+	for _, roleName := range []string{
+		"same-unpinned", "same-pinned", "same-pinned-with-lite", "same-lite-only",
+		"cross-gemini-unpinned", "cross-gemini-pinned", "cross-gemini-with-lite",
+		"cross-ollama", "unconfigured",
+	} {
+		got := claudeWithLite.ResolveEffectiveModel(roleName, false, "", "ignored-by-non-lite-role")
+		want := claudeWithLite.ResolveRole(roleName).Model
+		if got != want {
+			t.Errorf("non-lite parity ResolveEffectiveModel(%q, false) = %q, want ResolveRole().Model = %q", roleName, got, want)
+		}
+	}
+}
+
+func TestLiteModelYAMLLoadingAndValidation(t *testing.T) {
+	t.Run("loads valid profile and role lite_model from trusted config", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		writeTestFile(t, cfgPath, `
+default_profile: daytime
+profiles:
+  daytime:
+    provider: claude
+    model: opus
+    lite_model: haiku
+    roles:
+      adjudicator:
+        provider: gemini
+        model: gemini-2.5-pro
+        lite_model: gemini-2.5-flash
+`)
+		cfg, err := Load(LoadOptions{
+			DisableUserConfig:  true,
+			ExplicitConfigPath: cfgPath,
+			Getenv:             emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("Load unexpected error: %v", err)
+		}
+		p := cfg.Profiles["daytime"]
+		if p.LiteModel != "haiku" {
+			t.Errorf("daytime.LiteModel = %q, want haiku", p.LiteModel)
+		}
+		if got := p.Roles["adjudicator"].LiteModel; got != "gemini-2.5-flash" {
+			t.Errorf("daytime.Roles[adjudicator].LiteModel = %q, want gemini-2.5-flash", got)
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "whitespace-only profile lite_model",
+			yaml: "profiles:\n  daytime:\n    provider: claude\n    lite_model: \"   \"\n",
+		},
+		{
+			name: "leading-dash profile lite_model",
+			yaml: "profiles:\n  daytime:\n    provider: claude\n    lite_model: \"--bare\"\n",
+		},
+		{
+			name: "control-char profile lite_model",
+			yaml: "profiles:\n  daytime:\n    provider: claude\n    lite_model: \"sonnet\\n--evil\"\n",
+		},
+		{
+			name: "whitespace-only role lite_model",
+			yaml: "profiles:\n  daytime:\n    provider: claude\n    roles:\n      adjudicator:\n        lite_model: \"  \\t \"\n",
+		},
+		{
+			name: "leading-dash role lite_model",
+			yaml: "profiles:\n  daytime:\n    provider: claude\n    roles:\n      adjudicator:\n        lite_model: \"-flag\"\n",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			writeTestFile(t, cfgPath, tc.yaml)
+			_, err := Load(LoadOptions{
+				DisableUserConfig:  true,
+				ExplicitConfigPath: cfgPath,
+				Getenv:             emptyGetenv,
+			})
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("Load(%s) err = %v, want secerr.ErrValidation", tc.name, err)
+			}
+		})
+	}
+}
+
 func emptyGetenv(string) string { return "" }
 
 func writeTestFile(t *testing.T, path, content string) {

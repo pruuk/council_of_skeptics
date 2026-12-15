@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
@@ -85,6 +86,7 @@ func (r *Runner) runEstimate(ctx context.Context, args []string, stdout, stderr 
 		MaxRetries:     pf.maxRetriesOverride(),
 		Charters:       []string(plf.charters),
 		MaxReviewers:   plf.maxReviewersOverride(),
+		Lite:           plf.lite,
 		AccessPolicy:   accessPolicy,
 	}, stderr)
 	if err != nil {
@@ -128,7 +130,22 @@ func writeEstimateText(w io.Writer, e EstimateJSON) {
 		fmt.Fprintf(w, "Mode: %s\n", e.Mode)
 	}
 	fmt.Fprintf(w, "Target Kind: %s\n", e.TargetKind)
+	if e.Lite {
+		fmt.Fprintln(w, "Lite Mode: true (Stage 3 skipped)")
+	}
 	fmt.Fprintf(w, "Resolved Access: %s (provider=%s)\n", e.ResolvedAccess, e.Provider)
+	if len(e.RoleModels) > 0 {
+		keys := make([]string, 0, len(e.RoleModels))
+		for k := range e.RoleModels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, e.RoleModels[k]))
+		}
+		fmt.Fprintf(w, "Role Models: %s\n", strings.Join(parts, ", "))
+	}
 	fmt.Fprintf(w, "Scope Tier: %s (files=%d, target_files=%d, diff_files=%d, bytes=%d, rules=%t, diff=%t)\n",
 		e.ScopeTier, e.Metrics.TotalFiles, e.Metrics.TargetFiles, e.Metrics.DiffFiles,
 		e.Metrics.TotalBytes, e.Metrics.HasRules, e.Metrics.HasDiff)

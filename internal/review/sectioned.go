@@ -778,10 +778,10 @@ func runSectioned(ctx context.Context, req Request, start time.Time) (Result, er
 		runS3: func(validFindingIDs map[string]struct{}) (stage3Outcome, error) {
 			return runSectionedStage3(ctx, req, diag, stage3Participants, ledgerText, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		},
-		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string) (Stage4Output, []string, string, error) {
+		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, error) {
 			return runSectionedStage4(
 				ctx, req, diag, selectedCharterIDs, ledgerText, indexedFindings, indexedS3, validFindingIDs,
-				stage3Challenges, flagged, warnings, s2FullyTimedOut, stage3TimedOut,
+				stage3Challenges, flagged, warnings, s2FullyTimedOut, stage3TimedOut, liteStage3Skipped,
 				roleConfigs[adjudicatorRoleID], maxRepairRetries,
 			)
 		},
@@ -964,6 +964,7 @@ func runSectionedStage4(
 	warnings []string,
 	stage2TimedOut []string,
 	stage3TimedOut []string,
+	liteStage3Skipped bool,
 	rc resolvedRole,
 	maxRepairRetries int,
 ) (Stage4Output, []string, string, error) {
@@ -986,6 +987,7 @@ func runSectionedStage4(
 		Warnings:          boundedWarnings,
 		Stage2TimedOut:    stage2TimedOut,
 		Stage3TimedOut:    stage3TimedOut,
+		LiteStage3Skipped: liteStage3Skipped,
 	})
 	if err != nil {
 		return Stage4Output{}, nil, "", err

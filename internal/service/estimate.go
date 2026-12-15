@@ -80,6 +80,10 @@ type EstimateJSON struct {
 	TargetKind         string                  `json:"target_kind"`
 	ResolvedAccess     string                  `json:"resolved_access"`
 	Provider           string                  `json:"provider"`
+	Model              string                  `json:"model,omitempty"`
+	Lite               bool                    `json:"lite,omitempty"`
+	SkipStage3         bool                    `json:"skip_stage3,omitempty"`
+	RoleModels         map[string]string       `json:"role_models,omitempty"`
 	ScopeTier          string                  `json:"scope_tier"`
 	EffectiveTimeout   string                  `json:"effective_timeout,omitempty"`
 	Warnings           []string                `json:"warnings,omitempty"`
@@ -116,6 +120,7 @@ type EstimateRequest struct {
 	MaxRetries      *int
 	Charters        []string
 	MaxReviewers    *int
+	Lite            bool
 	AccessPolicy    review.AccessPolicy
 	RootPolicy      evidence.RootPolicy
 }
@@ -168,6 +173,7 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 		charters:        req.Charters,
 		maxReviewers:    req.MaxReviewers,
 		sectionMaxBytes: req.SectionMaxBytes,
+		lite:            req.Lite,
 		accessPolicy:    accessPolicy,
 		stderr:          syncStderr,
 	})
@@ -269,12 +275,39 @@ func buildEstimateJSON(panel *preparedReviewPanel, resolvedAccess string) Estima
 		sectionedJSON = buildSectionedEstimateJSON(panel.sectionedPlan)
 	}
 
+	var roleModels map[string]string
+	if panel.lite {
+		defaultModel := panel.provCfg.Model
+		addRoleModel := func(roleID string) {
+			_, m, _ := panel.resolveRoleInfo(roleID)
+			if m != "" && m != defaultModel {
+				if roleModels == nil {
+					roleModels = make(map[string]string)
+				}
+				roleModels[roleID] = m
+			}
+		}
+		for _, s := range est.Selected {
+			addRoleModel(s.CharterID)
+		}
+		addRoleModel(adjudicatorRoleID)
+	}
+
+	var model string
+	if panel.lite {
+		model = panel.provCfg.Model
+	}
+
 	return EstimateJSON{
 		Mode:             string(est.EffectiveMode),
 		RecommendedMode:  string(est.RecommendedMode),
 		TargetKind:       string(est.TargetKind),
 		ResolvedAccess:   resolvedAccess,
 		Provider:         panel.aggregateProviderSummary(),
+		Model:            model,
+		Lite:             panel.lite,
+		SkipStage3:       panel.lite,
+		RoleModels:       roleModels,
 		ScopeTier:        string(est.ScopeTier),
 		EffectiveTimeout: effTimeout,
 		Warnings:         warnings,

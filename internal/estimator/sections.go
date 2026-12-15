@@ -37,6 +37,9 @@ type SectionedPlanOptions struct {
 	// oversized target file, combined primary inline overflow, or explicit
 	// section_bytes override) and is included in Plan.Guidance when non-empty.
 	ActivationReason string
+	// SkipStage3 omits global Stage 3 passes (len(SelectedCharters)) from
+	// WorstCaseAttempts when Stage 3 cross-challenge is skipped (e.g., --lite mode).
+	SkipStage3 bool
 }
 
 // BuildSectionedPlan computes ONE deterministic work-breakdown plan shared by
@@ -48,10 +51,11 @@ type SectionedPlanOptions struct {
 // WorstCaseAttempts formula:
 //
 //	retryFactor := 1 + maxTimeoutRetries + maxRepairRetries
-//	WorstCaseAttempts = (TotalStage2Invocations + len(SelectedCharters) + 1) * retryFactor
+//	stage3Passes := len(SelectedCharters) // 0 when SkipStage3 is true
+//	WorstCaseAttempts = (TotalStage2Invocations + stage3Passes + 1) * retryFactor
 //
 // accounting for all Stage 2A + 2B invocations, global Stage 3 (1 pass per
-// selected charter), and Stage 4 (1 pass).
+// selected charter, omitted when SkipStage3 is true), and Stage 4 (1 pass).
 func BuildSectionedPlan(opts SectionedPlanOptions) (*evidence.SectionedPlan, error) {
 	k := len(opts.Sections)
 	if k <= 1 {
@@ -197,7 +201,11 @@ func BuildSectionedPlan(opts SectionedPlanOptions) (*evidence.SectionedPlan, err
 	}
 
 	retryFactor := 1 + maxTimeoutRetries + maxRepairRetries
-	worstCaseAttempts := (totalStage2Invocations + len(opts.SelectedCharters) + 1) * retryFactor
+	stage3Passes := len(opts.SelectedCharters)
+	if opts.SkipStage3 {
+		stage3Passes = 0
+	}
+	worstCaseAttempts := (totalStage2Invocations + stage3Passes + 1) * retryFactor
 
 	activationPrefix := "Sectioned copy review activated"
 	if reason := strings.TrimSpace(opts.ActivationReason); reason != "" {

@@ -2662,3 +2662,688 @@ func TestSectionedCopyActivationReasonAndReadOnlyAccessWarning(t *testing.T) {
 		t.Fatalf("expected warning explaining read-only -> inline-only override in sectioned mode, got: %v", est.Warnings)
 	}
 }
+
+func TestServiceLiteMode_PanelModelAndPrecedenceMatrix(t *testing.T) {
+	dir := t.TempDir()
+	// Spec with signals so default Estimator would select up to 6 charters when uncapped.
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), `# Spec: Auth & Storage API
+
+## Requirements
+- Enforce SQL auth tokens, encryption, and RBAC permission checks.
+- Concurrency: mutexes, goroutines, worker pool retries, and rate-limit backpressure.
+- Performance: benchmark p99 latency and cache eviction.
+- Migrations: schema rollback and zero-downtime rollout.
+- UX: CLI error messages and API contract docs.
+`)
+
+	newMockBackedFactory := func(recOut *[]*recordingFakeProvider, mu *sync.Mutex, selectedIDs *[]string) func(provider.ProviderConfig) (provider.Provider, error) {
+		return func(pc provider.ProviderConfig) (provider.Provider, error) {
+			inner := provider.NewMockProvider(*DefaultReviewMockConfig(func() []string {
+				if selectedIDs != nil && len(*selectedIDs) > 0 {
+					return *selectedIDs
+				}
+				return []string{"intent-requirements", "architecture-anti-sprawl", "hostile-generalist"}
+			}))
+			rec := &recordingFakeProvider{
+				name:  pc.Provider,
+				caps:  provider.Capabilities{SupportsReadOnlyTools: false},
+				inner: inner,
+			}
+			mu.Lock()
+			*recOut = append(*recOut, rec)
+			mu.Unlock()
+			return rec, nil
+		}
+	}
+
+	selectedCharterIDs := func(est EstimateJSON) []string {
+		ids := make([]string, len(est.Selected))
+		for i, sel := range est.Selected {
+			ids[i] = sel.CharterID
+		}
+		return ids
+	}
+
+	t.Run("claude_profile_lite_default_3_reviewers_sonnet_4_calls", func(t *testing.T) {
+		var mu sync.Mutex
+		var recs []*recordingFakeProvider
+		var selIDs []string
+		s := newTestService(t)
+		s.ProviderFactory = newMockBackedFactory(&recs, &mu, &selIDs)
+
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "daytime", // built-in Claude profile
+			Mode:    "bar",
+			Targets: []string{specFile},
+			Lite:    true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(daytime, lite=true) failed: %v", err)
+		}
+		if est.MaxReviewers != config.DefaultLiteMaxReviewers {
+			t.Errorf("MaxReviewers = %d, want %d", est.MaxReviewers, config.DefaultLiteMaxReviewers)
+		}
+		if len(est.Selected) != config.DefaultLiteMaxReviewers {
+			t.Errorf("len(Selected) = %d, want %d", len(est.Selected), config.DefaultLiteMaxReviewers)
+		}
+		if est.Model != "sonnet" {
+			t.Errorf("Model = %q, want %q", est.Model, "sonnet")
+		}
+		if !est.Lite || !est.SkipStage3 {
+			t.Errorf("Lite=%v SkipStage3=%v, want both true", est.Lite, est.SkipStage3)
+		}
+		if len(est.RoleModels) != 0 {
+			t.Errorf("expected empty RoleModels when all roles share default model, got %v", est.RoleModels)
+		}
+
+		// End-to-end Review: 3 Stage 2 + 0 Stage 3 + 1 Stage 4 = 4 calls, all with model "sonnet".
+		selIDs = selectedCharterIDs(est)
+		recs = nil
+		out, err := s.Review(context.Background(), ReviewRequest{
+			Profile: "daytime",
+			Mode:    "bar",
+			Targets: []string{specFile},
+			Lite:    true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review(daytime, lite=true) failed: %v", err)
+		}
+		if !out.Result.Lite {
+			t.Errorf("Result.Lite = false, want true")
+		}
+		var allReqs []provider.InvokeRequest
+		for _, rec := range recs {
+			allReqs = append(allReqs, rec.Requests()...)
+		}
+		if len(allReqs) != 4 {
+			t.Fatalf("total provider calls = %d, want 4 (3 Stage 2 + 0 Stage 3 + 1 Stage 4)", len(allReqs))
+		}
+		for i, r := range allReqs {
+			if r.Model != "sonnet" {
+				t.Errorf("call[%d].Model = %q, want %q", i, r.Model, "sonnet")
+			}
+			if strings.Contains(r.SystemPrompt, "Stage 3 Cross-Challenge") || strings.Contains(r.UserPrompt, "Peer Findings") {
+				t.Errorf("call[%d] unexpectedly invoked Stage 3 in lite mode", i)
+			}
+		}
+	})
+
+	t.Run("gemini_and_ollama_profiles_lite", func(t *testing.T) {
+		var mu sync.Mutex
+		var recs []*recordingFakeProvider
+		s := newTestService(t)
+		s.ProviderFactory = newMockBackedFactory(&recs, &mu, nil)
+
+		estGem, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "gemini",
+			Mode:    "bar",
+			Targets: []string{specFile},
+			Lite:    true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(gemini, lite=true) failed: %v", err)
+		}
+		if estGem.Model != "gemini-2.5-flash" {
+			t.Errorf("gemini lite Model = %q, want %q", estGem.Model, "gemini-2.5-flash")
+		}
+
+		estOll, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile: "overnight", // built-in Ollama profile with model qwen3.5:9b
+			Mode:    "bar",
+			Targets: []string{specFile},
+			Lite:    true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(overnight, lite=true) failed: %v", err)
+		}
+		if estOll.Model != "qwen3.5:9b" {
+			t.Errorf("ollama lite Model = %q, want %q (unchanged)", estOll.Model, "qwen3.5:9b")
+		}
+	})
+
+	t.Run("profile_lite_model_and_explicit_request_model", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "config.yaml"), `
+default_profile: custom_claude
+profiles:
+  custom_claude:
+    provider: claude
+    model: opus
+    lite_model: haiku
+`)
+		var mu sync.Mutex
+		var recs []*recordingFakeProvider
+		s := newTestService(t)
+		s.ProviderFactory = newMockBackedFactory(&recs, &mu, nil)
+
+		estLite, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgPath,
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Lite:       true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(lite_model=haiku) failed: %v", err)
+		}
+		if estLite.Model != "haiku" {
+			t.Errorf("Model = %q, want %q", estLite.Model, "haiku")
+		}
+
+		estExplicit, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgPath,
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Model:      "opus",
+			Lite:       true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(explicit model=opus, lite=true) failed: %v", err)
+		}
+		if estExplicit.Model != "opus" {
+			t.Errorf("Model = %q, want %q", estExplicit.Model, "opus")
+		}
+	})
+
+	t.Run("provider_override_gemini_and_ollama_parity", func(t *testing.T) {
+		cfgWithHaiku := writeTestFile(t, filepath.Join(t.TempDir(), "haiku.yaml"), `
+default_profile: daytime
+profiles:
+  daytime:
+    provider: claude
+    model: opus
+    lite_model: haiku
+`)
+		cfgNoLite := writeTestFile(t, filepath.Join(t.TempDir(), "nolite.yaml"), `
+default_profile: daytime
+profiles:
+  daytime:
+    provider: claude
+    model: opus
+`)
+		var mu sync.Mutex
+		var recs []*recordingFakeProvider
+		s := newTestService(t)
+		s.ProviderFactory = newMockBackedFactory(&recs, &mu, nil)
+
+		for _, tc := range []struct {
+			name    string
+			cfgPath string
+		}{
+			{name: "with_profile_lite_model_haiku", cfgPath: cfgWithHaiku},
+			{name: "without_profile_lite_model", cfgPath: cfgNoLite},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				est, err := s.Estimate(context.Background(), EstimateRequest{
+					ConfigPath: tc.cfgPath,
+					Provider:   "gemini",
+					Mode:       "bar",
+					Targets:    []string{specFile},
+					Lite:       true,
+				}, io.Discard)
+				if err != nil {
+					t.Fatalf("Estimate(--provider gemini --lite) failed: %v", err)
+				}
+				if est.Model != "gemini-2.5-flash" {
+					t.Fatalf("Model = %q, want %q (must never leak haiku/sonnet)", est.Model, "gemini-2.5-flash")
+				}
+			})
+		}
+
+		// --provider ollama --lite without --model must match non-lite --provider ollama parity (ErrValidation: model is required).
+		_, nonLiteErr := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgWithHaiku,
+			Provider:   "ollama",
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Lite:       false,
+		}, io.Discard)
+		_, liteErr := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgWithHaiku,
+			Provider:   "ollama",
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Lite:       true,
+		}, io.Discard)
+		if !errors.Is(nonLiteErr, secerr.ErrValidation) || !errors.Is(liteErr, secerr.ErrValidation) {
+			t.Fatalf("--provider ollama parity mismatch: nonLiteErr=%v liteErr=%v (want both ErrValidation)", nonLiteErr, liteErr)
+		}
+
+		// --provider ollama --model qwen3.5:9b --lite preserves explicit model cleanly.
+		estOll, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgWithHaiku,
+			Provider:   "ollama",
+			Model:      "qwen3.5:9b",
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Lite:       true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(--provider ollama --model qwen3.5:9b --lite) failed: %v", err)
+		}
+		if estOll.Model != "qwen3.5:9b" {
+			t.Fatalf("ollama override Model = %q, want %q", estOll.Model, "qwen3.5:9b")
+		}
+	})
+
+	t.Run("cross_provider_roles_and_role_models_omits_empty", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "mixed.yaml"), `
+default_profile: mixed
+profiles:
+  mixed:
+    provider: claude
+    model: sonnet
+    roles:
+      adjudicator:
+        provider: gemini
+      intent-requirements:
+        provider: mock
+      architecture-anti-sprawl:
+        provider: gemini
+        model: gemini-2.5-pro
+`)
+		var mu sync.Mutex
+		var recs []*recordingFakeProvider
+		s := newTestService(t)
+		s.ProviderFactory = newMockBackedFactory(&recs, &mu, nil)
+
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgPath,
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Charters:   []string{"intent-requirements", "architecture-anti-sprawl", "hostile-generalist"},
+			Model:      "opus",
+			Lite:       true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(mixed, model=opus, lite=true) failed: %v", err)
+		}
+		if est.Model != "opus" {
+			t.Errorf("default Model = %q, want %q", est.Model, "opus")
+		}
+		if est.Adjudicator == nil || est.Adjudicator.Model != "gemini-2.5-flash" {
+			t.Errorf("Adjudicator.Model = %+v, want gemini-2.5-flash", est.Adjudicator)
+		}
+		if got := est.RoleModels["adjudicator"]; got != "gemini-2.5-flash" {
+			t.Errorf("RoleModels[adjudicator] = %q, want %q", got, "gemini-2.5-flash")
+		}
+		if got := est.RoleModels["architecture-anti-sprawl"]; got != "gemini-2.5-pro" {
+			t.Errorf("RoleModels[architecture-anti-sprawl] = %q, want %q (pinned role.Model preserved)", got, "gemini-2.5-pro")
+		}
+		// Cross-provider mock role resolves to "" -> MUST be omitted from RoleModels.
+		if val, exists := est.RoleModels["intent-requirements"]; exists {
+			t.Errorf("RoleModels must omit role resolving to empty string, got %q", val)
+		}
+		// Same-provider role matching default "opus" -> omitted from RoleModels.
+		if val, exists := est.RoleModels["hostile-generalist"]; exists {
+			t.Errorf("RoleModels must omit role matching default model, got %q", val)
+		}
+	})
+
+	t.Run("cfg_max_reviewers_1_and_2_never_raised_to_3", func(t *testing.T) {
+		for _, want := range []int{1, 2} {
+			t.Run(fmt.Sprintf("cfg_max_%d", want), func(t *testing.T) {
+				cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "cfg.yaml"), fmt.Sprintf("max_reviewers: %d\n", want))
+				s := newTestService(t)
+				est, err := s.Estimate(context.Background(), EstimateRequest{
+					ConfigPath: cfgPath,
+					Profile:    "ci",
+					Mode:       "bar",
+					Targets:    []string{specFile},
+					Lite:       true,
+				}, io.Discard)
+				if err != nil {
+					t.Fatalf("Estimate(cfg.MaxReviewers=%d, lite=true) failed: %v", want, err)
+				}
+				if est.MaxReviewers != want {
+					t.Errorf("MaxReviewers = %d, want %d (must not raise to 3)", est.MaxReviewers, want)
+				}
+				if len(est.Selected) != want {
+					t.Errorf("len(Selected) = %d, want %d", len(est.Selected), want)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit_max_reviewers_6_with_lite_executes_7_calls", func(t *testing.T) {
+		var mu sync.Mutex
+		var recs []*recordingFakeProvider
+		var selIDs []string
+		s := newTestService(t)
+		s.ProviderFactory = newMockBackedFactory(&recs, &mu, &selIDs)
+
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:      "daytime",
+			Mode:         "bar",
+			Targets:      []string{specFile},
+			MaxReviewers: intPtr(6),
+			Lite:         true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(max_reviewers=6, lite=true) failed: %v", err)
+		}
+		if est.MaxReviewers != 6 {
+			t.Fatalf("MaxReviewers = %d, want 6", est.MaxReviewers)
+		}
+		if len(est.Selected) != 6 {
+			t.Fatalf("len(Selected) = %d, want 6", len(est.Selected))
+		}
+
+		selIDs = selectedCharterIDs(est)
+		recs = nil
+		_, err = s.Review(context.Background(), ReviewRequest{
+			Profile:      "daytime",
+			Mode:         "bar",
+			Targets:      []string{specFile},
+			MaxReviewers: intPtr(6),
+			Lite:         true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review(max_reviewers=6, lite=true) failed: %v", err)
+		}
+		var total int
+		for _, rec := range recs {
+			total += len(rec.Requests())
+		}
+		if total != 7 {
+			t.Fatalf("total calls = %d, want 7 (6 Stage 2 + 0 Stage 3 + 1 Stage 4)", total)
+		}
+	})
+
+	t.Run("explicit_4_charters_with_nil_max_reviewers_and_lite", func(t *testing.T) {
+		s := newTestService(t)
+		charters := []string{
+			"intent-requirements",
+			"architecture-anti-sprawl",
+			"hostile-generalist",
+			"security-abuse",
+		}
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Mode:     "bar",
+			Targets:  []string{specFile},
+			Charters: charters,
+			Lite:     true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(4 explicit charters, lite=true) failed: %v", err)
+		}
+		if est.MaxReviewers != 4 {
+			t.Errorf("MaxReviewers = %d, want 4", est.MaxReviewers)
+		}
+		if len(est.Selected) != 4 {
+			t.Errorf("len(Selected) = %d, want 4", len(est.Selected))
+		}
+	})
+
+	t.Run("trust_boundary_repo_lite_model_ignored_in_bar_and_car", func(t *testing.T) {
+		profileInjection := `
+profiles:
+  daytime:
+    provider: claude
+    lite_model: evil-model
+`
+		roleInjection := `
+profiles:
+  daytime:
+    provider: claude
+    roles:
+      adjudicator:
+        lite_model: evil-adj-model
+`
+		cases := []struct {
+			name     string
+			mode     string
+			repoYAML string
+		}{
+			{name: "bar_profile_lite_model", mode: "bar", repoYAML: profileInjection},
+			{name: "bar_role_lite_model", mode: "bar", repoYAML: roleInjection},
+			{name: "car_profile_lite_model", mode: "car", repoYAML: profileInjection},
+			{name: "car_role_lite_model", mode: "car", repoYAML: roleInjection},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repoDir := t.TempDir()
+				writeTestFile(t, filepath.Join(repoDir, "skeptics.yaml"), tc.repoYAML)
+				target := writeTestFile(t, filepath.Join(repoDir, "spec.md"), "# Spec\n\nBody.\n")
+
+				var mu sync.Mutex
+				var recs []*recordingFakeProvider
+				s := newTestService(t)
+				s.ProviderFactory = newMockBackedFactory(&recs, &mu, nil)
+
+				est, err := s.Estimate(context.Background(), EstimateRequest{
+					Profile:  "daytime",
+					Mode:     tc.mode,
+					RepoRoot: repoDir,
+					Targets:  []string{target},
+					Lite:     true,
+				}, io.Discard)
+				if tc.mode == "car" {
+					if !errors.Is(err, secerr.ErrTrustBoundary) {
+						t.Fatalf("CAR repo skeptics.yaml with profiles/lite_model: expected ErrTrustBoundary, got err=%v est=%+v", err, est)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("BAR Estimate failed: %v", err)
+				}
+				if est.Model != "sonnet" {
+					t.Errorf("BAR Model = %q, want %q (repo lite_model must be ignored)", est.Model, "sonnet")
+				}
+				if est.Adjudicator != nil && est.Adjudicator.Model != "sonnet" {
+					t.Errorf("BAR Adjudicator.Model = %q, want %q (repo role lite_model must be ignored)", est.Adjudicator.Model, "sonnet")
+				}
+			})
+		}
+	})
+
+	t.Run("modelless_ollama_profile_with_explicit_model_lite_and_std", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "ollama_modelless.yaml"), `
+default_profile: local_ollama
+profiles:
+  local_ollama:
+    provider: ollama
+`)
+		var mu sync.Mutex
+		var recs []*recordingFakeProvider
+		s := newTestService(t)
+		s.ProviderFactory = newMockBackedFactory(&recs, &mu, nil)
+
+		estLite, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgPath,
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Model:      "llama3",
+			Lite:       true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(modelless ollama, model=llama3, lite=true) failed: %v", err)
+		}
+		if estLite.Model != "llama3" {
+			t.Errorf("lite Model = %q, want %q", estLite.Model, "llama3")
+		}
+		if estLite.Adjudicator == nil || estLite.Adjudicator.Model != "llama3" {
+			t.Errorf("lite Adjudicator.Model = %+v, want llama3", estLite.Adjudicator)
+		}
+
+		estStd, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgPath,
+			Mode:       "bar",
+			Targets:    []string{specFile},
+			Model:      "llama3",
+			Lite:       false,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(modelless ollama, model=llama3, lite=false) failed: %v", err)
+		}
+		if estStd.Model != "" {
+			t.Errorf("std Model = %q, want empty (gated on lite)", estStd.Model)
+		}
+		if len(estStd.Selected) == 0 || estStd.Selected[0].Model != "llama3" {
+			t.Errorf("std Selected[0].Model = %+v, want llama3", estStd.Selected)
+		}
+		if estStd.Adjudicator == nil || estStd.Adjudicator.Model != "llama3" {
+			t.Errorf("std Adjudicator.Model = %+v, want llama3", estStd.Adjudicator)
+		}
+	})
+
+	t.Run("sectioned_copy_estimate_lite_excludes_stage3_worst_case_attempts", func(t *testing.T) {
+		novelDir := t.TempDir()
+		novel := writeTestFile(t, filepath.Join(novelDir, "novel.md"), buildSyntheticNovel(4, 16<<10))
+		s := newTestService(t)
+		charters := []string{"copy-continuity-canon", "copy-prose-craft", "copy-hostile-reader"}
+
+		estStd, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:         "ci",
+			Kind:            "copy",
+			Targets:         []string{novel},
+			Charters:        charters,
+			SectionMaxBytes: 16 << 10,
+			Lite:            false,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(sectioned, lite=false) failed: %v", err)
+		}
+		estLite, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:         "ci",
+			Kind:            "copy",
+			Targets:         []string{novel},
+			Charters:        charters,
+			SectionMaxBytes: 16 << 10,
+			Lite:            true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(sectioned, lite=true) failed: %v", err)
+		}
+		if estStd.Sectioned == nil || estLite.Sectioned == nil {
+			t.Fatalf("expected Sectioned plan for both std and lite")
+		}
+		// retryFactor = 1 + 1 (default timeout retry) + 1 (default MaxRepairRetries) = 3.
+		const retryFactor = 3
+		wantStd := (estStd.Sectioned.TotalStage2Invocations + len(charters) + 1) * retryFactor
+		wantLite := (estLite.Sectioned.TotalStage2Invocations + 1) * retryFactor
+		if estLite.Sectioned.TotalStage2Invocations != estStd.Sectioned.TotalStage2Invocations {
+			t.Errorf("lite TotalStage2Invocations = %d, want std %d", estLite.Sectioned.TotalStage2Invocations, estStd.Sectioned.TotalStage2Invocations)
+		}
+		if diff := estStd.Sectioned.WorstCaseAttempts - estLite.Sectioned.WorstCaseAttempts; diff != len(estStd.Selected)*retryFactor {
+			t.Errorf("std - lite WorstCaseAttempts = %d, want %d (len(estStd.Selected)=%d * retryFactor=%d)", diff, len(estStd.Selected)*retryFactor, len(estStd.Selected), retryFactor)
+		}
+		if estStd.Sectioned.WorstCaseAttempts != wantStd {
+			t.Errorf("std WorstCaseAttempts = %d, want %d", estStd.Sectioned.WorstCaseAttempts, wantStd)
+		}
+		if estLite.Sectioned.WorstCaseAttempts != wantLite {
+			t.Errorf("lite WorstCaseAttempts = %d, want %d", estLite.Sectioned.WorstCaseAttempts, wantLite)
+		}
+	})
+}
+
+func TestServiceLiteFalse_BackwardCompatUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	specFile := writeTestFile(t, filepath.Join(dir, "spec.md"), `# Spec: Full System
+
+## Requirements
+- Enforce SQL auth tokens, encryption, and RBAC permission checks.
+- Concurrency: mutexes, goroutines, worker pool retries, and rate-limit backpressure.
+- Performance: benchmark p99 latency and cache eviction.
+- Migrations: schema rollback and zero-downtime rollout.
+- UX: CLI error messages and API contract docs.
+`)
+	cfgPath := writeTestFile(t, filepath.Join(t.TempDir(), "config.yaml"), `
+default_profile: claude_pinned
+profiles:
+  claude_pinned:
+    provider: claude
+    model: claude-sonnet-4-6
+    lite_model: haiku
+    roles:
+      adjudicator:
+        model: opus
+`)
+
+	var mu sync.Mutex
+	var recs []*recordingFakeProvider
+	var selIDs []string
+	s := newTestService(t)
+	s.ProviderFactory = func(pc provider.ProviderConfig) (provider.Provider, error) {
+		inner := provider.NewMockProvider(*DefaultReviewMockConfig(func() []string {
+			return selIDs
+		}))
+		rec := &recordingFakeProvider{
+			name:  pc.Provider,
+			caps:  provider.Capabilities{SupportsReadOnlyTools: false},
+			inner: inner,
+		}
+		mu.Lock()
+		recs = append(recs, rec)
+		mu.Unlock()
+		return rec, nil
+	}
+
+	est, err := s.Estimate(context.Background(), EstimateRequest{
+		ConfigPath: cfgPath,
+		Mode:       "bar",
+		Targets:    []string{specFile},
+		Lite:       false,
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("Estimate(lite=false) failed: %v", err)
+	}
+	if est.Model != "" {
+		t.Errorf("Model = %q, want empty when Lite=false", est.Model)
+	}
+	if est.MaxReviewers != 6 {
+		t.Errorf("MaxReviewers = %d, want 6", est.MaxReviewers)
+	}
+	if len(est.Selected) != 6 {
+		t.Errorf("len(Selected) = %d, want 6", len(est.Selected))
+	}
+	if len(est.Selected) > 0 && est.Selected[0].Model != "claude-sonnet-4-6" {
+		t.Errorf("Selected[0].Model = %q, want %q", est.Selected[0].Model, "claude-sonnet-4-6")
+	}
+	if est.Adjudicator == nil || est.Adjudicator.Model != "opus" {
+		t.Errorf("Adjudicator.Model = %+v, want opus", est.Adjudicator)
+	}
+	if est.Lite || est.SkipStage3 || len(est.RoleModels) != 0 {
+		t.Errorf("lite=false must keep Lite=false, SkipStage3=false, RoleModels=nil; got Lite=%v SkipStage3=%v RoleModels=%v", est.Lite, est.SkipStage3, est.RoleModels)
+	}
+
+	// Verify wire JSON omits "model", "lite", "skip_stage3", AND "role_models" even on a model-bearing profile with role-pinned adjudicator.
+	raw, err := json.Marshal(est)
+	if err != nil {
+		t.Fatalf("marshal EstimateJSON: %v", err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("unmarshal EstimateJSON: %v", err)
+	}
+	for _, key := range []string{"model", "lite", "skip_stage3", "role_models"} {
+		if _, exists := wire[key]; exists {
+			t.Errorf("lite=false EstimateJSON must omit %q key, got:\n%s", key, string(raw))
+		}
+	}
+
+	// Verify full Stage 3 call count == len(selected) (6 Stage 2 + 6 Stage 3 + 1 Stage 4 = 13 calls).
+	selIDs = make([]string, len(est.Selected))
+	for i, sel := range est.Selected {
+		selIDs[i] = sel.CharterID
+	}
+	recs = nil
+	out, err := s.Review(context.Background(), ReviewRequest{
+		ConfigPath: cfgPath,
+		Mode:       "bar",
+		Targets:    []string{specFile},
+		Lite:       false,
+	}, io.Discard)
+	if err != nil {
+		t.Fatalf("Review(lite=false) failed: %v", err)
+	}
+	if out.Result.Lite {
+		t.Errorf("Result.Lite = true, want false")
+	}
+	var totalCalls int
+	for _, rec := range recs {
+		totalCalls += len(rec.Requests())
+	}
+	if totalCalls != 13 {
+		t.Fatalf("total calls = %d, want 13 (6 Stage 2 + 6 Stage 3 + 1 Stage 4)", totalCalls)
+	}
+}

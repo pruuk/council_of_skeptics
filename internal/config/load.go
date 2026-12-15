@@ -24,15 +24,16 @@ const (
 
 // CLIOverrides captures layer-6 CLI flag overrides.
 type CLIOverrides struct {
-	Profile        string
-	Mode           string
-	Model          string
-	Timeout        time.Duration
-	MaxReviewers   int
-	MaxConcurrency int
-	MaxRetries     *int
-	MaxInlineBytes int64
-	Rules          []string
+	Profile               string
+	Mode                  string
+	Model                 string
+	PreserveRoleModelPins bool
+	Timeout               time.Duration
+	MaxReviewers          int
+	MaxConcurrency        int
+	MaxRetries            *int
+	MaxInlineBytes        int64
+	Rules                 []string
 }
 
 // LoadOptions configures the 6-layer config loader.
@@ -101,24 +102,26 @@ type customCLIOptionsRaw struct {
 }
 
 type roleOverrideRaw struct {
-	Provider ProviderType        `yaml:"provider"`
-	Model    string              `yaml:"model"`
-	Timeout  *time.Duration      `yaml:"timeout"`
-	Claude   ClaudeOptions       `yaml:"claude"`
-	Gemini   GeminiOptions       `yaml:"gemini"`
-	Ollama   OllamaOptions       `yaml:"ollama"`
-	CLI      customCLIOptionsRaw `yaml:"cli"`
+	Provider  ProviderType        `yaml:"provider"`
+	Model     string              `yaml:"model"`
+	LiteModel *string             `yaml:"lite_model"`
+	Timeout   *time.Duration      `yaml:"timeout"`
+	Claude    ClaudeOptions       `yaml:"claude"`
+	Gemini    GeminiOptions       `yaml:"gemini"`
+	Ollama    OllamaOptions       `yaml:"ollama"`
+	CLI       customCLIOptionsRaw `yaml:"cli"`
 }
 
 type profileRaw struct {
-	Provider ProviderType               `yaml:"provider"`
-	Model    string                     `yaml:"model"`
-	Timeout  *time.Duration             `yaml:"timeout"`
-	Claude   ClaudeOptions              `yaml:"claude"`
-	Gemini   GeminiOptions              `yaml:"gemini"`
-	Ollama   OllamaOptions              `yaml:"ollama"`
-	CLI      customCLIOptionsRaw        `yaml:"cli"`
-	Roles    map[string]roleOverrideRaw `yaml:"roles"`
+	Provider  ProviderType               `yaml:"provider"`
+	Model     string                     `yaml:"model"`
+	LiteModel *string                    `yaml:"lite_model"`
+	Timeout   *time.Duration             `yaml:"timeout"`
+	Claude    ClaudeOptions              `yaml:"claude"`
+	Gemini    GeminiOptions              `yaml:"gemini"`
+	Ollama    OllamaOptions              `yaml:"ollama"`
+	CLI       customCLIOptionsRaw        `yaml:"cli"`
+	Roles     map[string]roleOverrideRaw `yaml:"roles"`
 }
 
 // Load merges all 6 configuration layers in strict precedence order and validates the result:
@@ -313,6 +316,9 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 		if pr.Model != "" {
 			merged.Model = pr.Model
 		}
+		if pr.LiteModel != nil {
+			merged.LiteModel = *pr.LiteModel
+		}
 		if pr.Timeout != nil {
 			merged.Timeout = *pr.Timeout
 			merged.timeoutSet = true
@@ -363,6 +369,9 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 				}
 				if rr.Model != "" {
 					mergedRole.Model = rr.Model
+				}
+				if rr.LiteModel != nil {
+					mergedRole.LiteModel = *rr.LiteModel
 				}
 				if rr.Timeout != nil {
 					mergedRole.Timeout = *rr.Timeout
@@ -529,7 +538,7 @@ func applyCLIOverrides(cfg *Config, cli CLIOverrides) {
 						role.Timeout = cli.Timeout
 						role.timeoutSet = true
 					}
-					if cli.Model != "" && effProvider == p.Provider {
+					if cli.Model != "" && effProvider == p.Provider && !cli.PreserveRoleModelPins {
 						role.Model = cli.Model
 					}
 					roles[rName] = role

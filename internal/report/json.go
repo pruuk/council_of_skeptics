@@ -18,6 +18,7 @@ type JSONReport struct {
 	TargetSummary  string                   `json:"target_summary"`
 	Provider       string                   `json:"provider"`
 	Model          string                   `json:"model"`
+	Lite           bool                     `json:"lite,omitempty"`
 	Charters       []string                 `json:"charters"`
 	Estimate       *review.EstimateSummary  `json:"estimate,omitempty"`
 	DurationMs     int64                    `json:"duration_ms"`
@@ -46,6 +47,7 @@ func RenderJSON(res review.Result) ([]byte, error) {
 		TargetSummary:  norm.TargetSummary,
 		Provider:       norm.Provider,
 		Model:          norm.Model,
+		Lite:           norm.Lite,
 		Charters:       norm.Charters,
 		Estimate:       norm.Estimate,
 		DurationMs:     norm.Duration.Milliseconds(),

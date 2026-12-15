@@ -1723,6 +1723,7 @@ func TestPreparedReviewToEstimateRequestParity(t *testing.T) {
 			Charters:       []string{"adversarial-tester", "security-auditor"},
 			MaxReviewers:   &maxRev,
 			MaxConcurrency: &maxConc,
+			Lite:           true,
 			AccessPolicy:   review.AccessInline,
 			RootPolicy: evidence.RootPolicy{
 				Enforce: true,

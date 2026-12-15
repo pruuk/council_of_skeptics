@@ -73,6 +73,7 @@ func (p preparedReview) toEstimateRequest() service.EstimateRequest {
 		MaxRetries:     p.req.MaxRetries,
 		Charters:       p.req.Charters,
 		MaxReviewers:   p.req.MaxReviewers,
+		Lite:           p.req.Lite,
 		AccessPolicy:   p.req.AccessPolicy,
 		RootPolicy:     p.req.RootPolicy,
 	}

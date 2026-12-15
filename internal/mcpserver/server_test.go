@@ -2087,3 +2087,119 @@ func TestMCPProbeSchemaOmitsSectionBytesAndEstimatePopulatedSectionedRoundTrip(t
 		}
 	})
 }
+
+func TestMCPLiteFlagForwardingAndSchemaExclusion(t *testing.T) {
+	t.Run("probeInputSchema_omits_lite_while_review_and_estimate_include_it", func(t *testing.T) {
+		probeProps, _ := probeInputSchema()["properties"].(map[string]any)
+		if _, exists := probeProps["lite"]; exists {
+			t.Fatalf("probeInputSchema must NOT contain lite")
+		}
+		reviewProps, _ := reviewInputSchema()["properties"].(map[string]any)
+		liteRev, ok := reviewProps["lite"].(map[string]any)
+		if !ok || liteRev["type"] != "boolean" {
+			t.Fatalf("reviewInputSchema must contain boolean lite property, got %#v", reviewProps["lite"])
+		}
+		estimateProps, _ := estimateInputSchema()["properties"].(map[string]any)
+		liteEst, ok := estimateProps["lite"].(map[string]any)
+		if !ok || liteEst["type"] != "boolean" {
+			t.Fatalf("estimateInputSchema must contain boolean lite property, got %#v", estimateProps["lite"])
+		}
+	})
+
+	t.Run("lite_true_forwards_identically_across_start_review_review_and_estimate", func(t *testing.T) {
+		var (
+			mu                  sync.Mutex
+			gotSyncReviewLite   bool
+			gotStartEstLite     bool
+			gotStartRevLite     bool
+			gotEstimateLite     bool
+			asyncDone           = make(chan struct{}, 1)
+		)
+		fb := &fakeBackend{
+			reviewFn: func(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+				mu.Lock()
+				gotSyncReviewLite = req.Lite
+				gotStartRevLite = req.Lite
+				mu.Unlock()
+				select {
+				case asyncDone <- struct{}{}:
+				default:
+				}
+				return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeBAR, Provider: "mock", Lite: req.Lite}}, nil
+			},
+			estimateFn: func(_ context.Context, req service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
+				mu.Lock()
+				gotStartEstLite = req.Lite
+				gotEstimateLite = req.Lite
+				mu.Unlock()
+				return service.EstimateJSON{Mode: "bar", Provider: "mock", Lite: req.Lite, SkipStage3: req.Lite}, nil
+			},
+		}
+		env := startInMemoryTestServer(t, Config{}, fb)
+		ctx := context.Background()
+
+		// 1. skeptics_review
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"mode": "bar", "lite": true},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_review(lite=true) failed: err=%v res=%+v", err, res)
+		}
+		mu.Lock()
+		syncLite := gotSyncReviewLite
+		mu.Unlock()
+		if !syncLite {
+			t.Fatalf("skeptics_review did not forward Lite=true")
+		}
+		// Drain asyncDone signal from sync review.
+		select {
+		case <-asyncDone:
+		default:
+		}
+
+		// 2. skeptics_start_review (both preflight Estimate and async Review)
+		mu.Lock()
+		gotStartEstLite = false
+		gotStartRevLite = false
+		mu.Unlock()
+		started := mustStartAsyncReview(t, env.clientSession, map[string]any{"mode": "bar", "lite": true})
+		select {
+		case <-asyncDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("async review did not complete")
+		}
+		_, _ = env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_get_review",
+			Arguments: map[string]any{"job_id": started.JobID, "wait_seconds": 5},
+		})
+		mu.Lock()
+		startEstLite := gotStartEstLite
+		startRevLite := gotStartRevLite
+		mu.Unlock()
+		if !startEstLite {
+			t.Fatalf("skeptics_start_review preflight Estimate did not receive Lite=true")
+		}
+		if !startRevLite {
+			t.Fatalf("skeptics_start_review Review did not receive Lite=true")
+		}
+
+		// 3. skeptics_estimate
+		mu.Lock()
+		gotEstimateLite = false
+		mu.Unlock()
+		estRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_estimate",
+			Arguments: map[string]any{"mode": "bar", "lite": true},
+		})
+		if err != nil || estRes.IsError {
+			t.Fatalf("skeptics_estimate(lite=true) failed: err=%v res=%+v", err, estRes)
+		}
+		mu.Lock()
+		estLite := gotEstimateLite
+		mu.Unlock()
+		if !estLite {
+			t.Fatalf("skeptics_estimate did not forward Lite=true")
+		}
+	})
+}

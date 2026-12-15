@@ -398,8 +398,9 @@ type Request struct {
 	Timeout          time.Duration
 	RoleProviders    map[string]RoleProvider
 	Charters         []charter.Charter
-	Estimate         *EstimateSummary
-	SectionedPlan    *evidence.SectionedPlan
+	Estimate          *EstimateSummary
+	SectionedPlan     *evidence.SectionedPlan
+	Lite              bool
 	MaxConcurrency    int  // 0 = all selected charters
 	MaxRepairRetries  *int // nil defaults to 1; valid range [0, 3]
 	MaxTimeoutRetries *int // nil defaults to 1; valid range [0, 1] (Stage 2/3 single-reviewer timeout retry)
@@ -414,6 +415,7 @@ type Request struct {
 // Result is the canonical normalized output of a completed review run.
 type Result struct {
 	Mode          evidence.Mode
+	Lite          bool `json:"lite,omitempty"`
 	TargetSummary string
 	Provider      string
 	Model         string

@@ -201,6 +201,9 @@ func RenderMarkdown(res review.Result) string {
 	b.WriteString("# Skeptics' Council Review Report\n\n")
 	b.WriteString("## Run Metadata\n")
 	fmt.Fprintf(&b, "- **Mode:** `%s`\n", norm.Mode)
+	if norm.Lite {
+		b.WriteString("- **Lite Mode:** true (Stage 3 skipped)\n")
+	}
 	if norm.TargetSummary != "" {
 		fmt.Fprintf(&b, "- **Target:** `%s`\n", norm.TargetSummary)
 	}

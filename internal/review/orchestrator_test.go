@@ -5258,3 +5258,269 @@ func TestRun_TargetCopyPromptPropagationAndMismatchGuard(t *testing.T) {
 		}
 	})
 }
+
+const wantStage4LiteSkipNote = "Note: Stage 3 cross-challenge was intentionally skipped (lite mode); evaluate Stage 2 findings directly without assuming peer validation."
+const wantLiteSkipBlindSpot = "Stage 3 anonymized cross-challenge skipped (lite mode)"
+
+func TestRun_LiteModeSkipsStage3WithSeededFindings(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance", "hostile-generalist")
+	charterIDs := []string{"intent-requirements", "ruleset-compliance", "hostile-generalist"}
+
+	runCase := func(t *testing.T, lite bool) (Result, int32, int32, int32, string, string, []ProgressEvent) {
+		t.Helper()
+		ws := stageBARWorkspace(t)
+		var stderr bytes.Buffer
+		var s2Calls, s3Calls, s4Calls atomic.Int32
+		var mu sync.Mutex
+		var stage4UserPrompt string
+		var progressEvents []ProgressEvent
+
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					s2Calls.Add(1)
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Seeded defect from "+cid, "spec.md:10", SeverityHigh, ConfidenceHigh, "correctness"),
+						},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					s3Calls.Add(1)
+					return mustJSONString(t, Stage3Output{
+						Challenges:  []Challenge{},
+						NewFindings: []Finding{},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					s4Calls.Add(1)
+					mu.Lock()
+					stage4UserPrompt = req.UserPrompt
+					mu.Unlock()
+					return mustJSONString(t, Stage4Output{
+						Findings: []AdjudicatedItem{
+							makeAdjudicatedItem("Upheld defect 1", "spec.md:10", SeverityHigh, ConfidenceHigh, []string{"F-001"}),
+							makeAdjudicatedItem("Upheld defect 2", "spec.md:10", SeverityHigh, ConfidenceHigh, []string{"F-002"}),
+							makeAdjudicatedItem("Upheld defect 3", "spec.md:10", SeverityHigh, ConfidenceHigh, []string{"F-003"}),
+						},
+						Concerns:      []AdjudicatedItem{},
+						Observations:  []AdjudicatedItem{},
+						Dismissed:     []DismissedItem{},
+						CoverageAudit: makeCoverageAudit(charterIDs, nil),
+					}), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:          evidence.ModeBAR,
+			TargetSummary: "spec.md",
+			Workspace:     ws,
+			Provider:      prov,
+			Charters:      charters,
+			Lite:          lite,
+			Stderr:        &stderr,
+			OnProgress: func(ev ProgressEvent) {
+				mu.Lock()
+				progressEvents = append(progressEvents, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run(lite=%v) failed: %v", lite, err)
+		}
+		return res, s2Calls.Load(), s3Calls.Load(), s4Calls.Load(), stage4UserPrompt, stderr.String(), progressEvents
+	}
+
+	t.Run("Lite true skips Stage 3 with 4 total calls", func(t *testing.T) {
+		res, s2, s3, s4, s4Prompt, stderrStr, progress := runCase(t, true)
+		total := s2 + s3 + s4
+		if s2 != 3 || s3 != 0 || s4 != 1 || total != 4 {
+			t.Fatalf("lite=true call counts = (s2=%d, s3=%d, s4=%d, total=%d), want (3, 0, 1, 4)", s2, s3, s4, total)
+		}
+		if !res.Lite {
+			t.Fatalf("expected Result.Lite == true")
+		}
+		if !strings.Contains(s4Prompt, wantStage4LiteSkipNote) {
+			t.Fatalf("expected Stage 4 user prompt to contain lite-skip note %q", wantStage4LiteSkipNote)
+		}
+		wantDiag := `stage=stage3 status=skipped note="lite mode (stage3 skipped)"`
+		if !strings.Contains(stderrStr, wantDiag) {
+			t.Fatalf("expected stderr to contain %q, got:\n%s", wantDiag, stderrStr)
+		}
+		foundProgress := false
+		for _, ev := range progress {
+			if ev.Stage == "stage3" && ev.Message == "Stage 3 skipped (lite mode)" {
+				foundProgress = true
+				break
+			}
+		}
+		if !foundProgress {
+			t.Fatalf("expected progress event {Stage: stage3, Message: %q}, got %+v", "Stage 3 skipped (lite mode)", progress)
+		}
+		foundBlindSpot := false
+		for _, bs := range res.CoverageAudit.BlindSpots {
+			if bs == wantLiteSkipBlindSpot {
+				foundBlindSpot = true
+				break
+			}
+		}
+		if !foundBlindSpot {
+			t.Fatalf("expected CoverageAudit.BlindSpots to contain %q, got %v", wantLiteSkipBlindSpot, res.CoverageAudit.BlindSpots)
+		}
+	})
+
+	t.Run("Lite false control runs Stage 3 with 7 total calls", func(t *testing.T) {
+		res, s2, s3, s4, s4Prompt, stderrStr, _ := runCase(t, false)
+		total := s2 + s3 + s4
+		if s2 != 3 || s3 != 3 || s4 != 1 || total != 7 {
+			t.Fatalf("lite=false control call counts = (s2=%d, s3=%d, s4=%d, total=%d), want (3, 3, 1, 7)", s2, s3, s4, total)
+		}
+		if res.Lite {
+			t.Fatalf("expected Result.Lite == false")
+		}
+		if strings.Contains(s4Prompt, wantStage4LiteSkipNote) {
+			t.Fatalf("expected Stage 4 user prompt to omit lite-skip note when Lite is false")
+		}
+		if strings.Contains(stderrStr, "lite mode (stage3 skipped)") {
+			t.Fatalf("unexpected lite skip diag in standard mode:\n%s", stderrStr)
+		}
+		for _, bs := range res.CoverageAudit.BlindSpots {
+			if bs == wantLiteSkipBlindSpot {
+				t.Fatalf("unexpected lite skip blind spot in standard mode: %v", res.CoverageAudit.BlindSpots)
+			}
+		}
+	})
+}
+
+func TestRun_LiteSkipAttributionPrecedence(t *testing.T) {
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	cases := []struct {
+		name           string
+		charterIDs     []string
+		seedFindings   bool
+		wantDiagReason string
+	}{
+		{
+			name:           "1_participant_with_findings",
+			charterIDs:     []string{"intent-requirements"},
+			seedFindings:   true,
+			wantDiagReason: "fewer than 2 valid Stage 2 reviewers (1)",
+		},
+		{
+			name:           "3_participants_with_0_findings",
+			charterIDs:     []string{"intent-requirements", "ruleset-compliance", "hostile-generalist"},
+			seedFindings:   false,
+			wantDiagReason: "no Stage 2 findings to challenge",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := stageBARWorkspace(t)
+			charters := testCharters(t, tc.charterIDs...)
+			var stderr bytes.Buffer
+			var s3Calls atomic.Int32
+			var mu sync.Mutex
+			var stage4UserPrompt string
+			var progressEvents []ProgressEvent
+
+			prov := provider.NewMockProvider(provider.MockConfig{
+				ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+					switch {
+					case bytes.Equal(req.JSONSchema, s2Schema):
+						if tc.seedFindings {
+							cid := charterIDFromSystemPrompt(req.SystemPrompt)
+							return mustJSONString(t, Stage2Output{
+								NoFindings: false,
+								Findings: []Finding{
+									makeValidFinding("Seeded defect from "+cid, "spec.md:10", SeverityHigh, ConfidenceHigh, "correctness"),
+								},
+							}), nil
+						}
+						return mustJSONString(t, Stage2Output{
+							NoFindings:          true,
+							NoFindingsRationale: "Verified spec.md; no defects found.",
+							Findings:            []Finding{},
+						}), nil
+					case bytes.Equal(req.JSONSchema, s3Schema):
+						s3Calls.Add(1)
+						return "", fmt.Errorf("stage3 must not be invoked")
+					case bytes.Equal(req.JSONSchema, s4Schema):
+						mu.Lock()
+						stage4UserPrompt = req.UserPrompt
+						mu.Unlock()
+						var findings []AdjudicatedItem
+						if tc.seedFindings {
+							findings = []AdjudicatedItem{
+								makeAdjudicatedItem("Upheld defect 1", "spec.md:10", SeverityHigh, ConfidenceHigh, []string{"F-001"}),
+							}
+						} else {
+							findings = []AdjudicatedItem{}
+						}
+						return mustJSONString(t, Stage4Output{
+							Findings:      findings,
+							Concerns:      []AdjudicatedItem{},
+							Observations:  []AdjudicatedItem{},
+							Dismissed:     []DismissedItem{},
+							CoverageAudit: makeCoverageAudit(tc.charterIDs, nil),
+						}), nil
+					default:
+						return "", fmt.Errorf("unexpected schema")
+					}
+				},
+			})
+
+			res, err := Run(context.Background(), Request{
+				Mode:          evidence.ModeBAR,
+				TargetSummary: "spec.md",
+				Workspace:     ws,
+				Provider:      prov,
+				Charters:      charters,
+				Lite:          true,
+				Stderr:        &stderr,
+				OnProgress: func(ev ProgressEvent) {
+					mu.Lock()
+					progressEvents = append(progressEvents, ev)
+					mu.Unlock()
+				},
+			})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if s3Calls.Load() != 0 {
+				t.Fatalf("expected 0 Stage 3 calls, got %d", s3Calls.Load())
+			}
+			stderrStr := stderr.String()
+			wantDiag := fmt.Sprintf(`stage=stage3 status=skipped note=%q`, tc.wantDiagReason)
+			if !strings.Contains(stderrStr, wantDiag) {
+				t.Fatalf("expected natural skip diag %q, got:\n%s", wantDiag, stderrStr)
+			}
+			if strings.Contains(stderrStr, "lite mode (stage3 skipped)") {
+				t.Fatalf("natural skip must take precedence over lite skip diag:\n%s", stderrStr)
+			}
+			for _, ev := range progressEvents {
+				if ev.Stage == "stage3" {
+					t.Fatalf("expected no stage3 progress event on natural skip, got %+v", ev)
+				}
+			}
+			for _, bs := range res.CoverageAudit.BlindSpots {
+				if bs == wantLiteSkipBlindSpot {
+					t.Fatalf("natural skip must NOT append lite skip blind spot: %v", res.CoverageAudit.BlindSpots)
+				}
+			}
+			if strings.Contains(stage4UserPrompt, wantStage4LiteSkipNote) {
+				t.Fatalf("natural skip must NOT inject Stage 4 lite-skip note")
+			}
+		})
+	}
+}

@@ -42,6 +42,7 @@ type Stage4PromptInput struct {
 	Warnings          []string
 	Stage2TimedOut    []string
 	Stage3TimedOut    []string
+	LiteStage3Skipped bool
 }
 
 // formatStagingTruncations formats the neutral staging-truncation notice
@@ -411,6 +412,9 @@ func BuildStage4UserPrompt(in Stage4PromptInput) (string, error) {
 
 	var b strings.Builder
 	b.WriteString("Adjudicate the Stage 2 findings and Stage 3 challenges below and produce the Stage 4 JSON verdict and coverage audit.\n\n")
+	if in.LiteStage3Skipped {
+		b.WriteString("Note: Stage 3 cross-challenge was intentionally skipped (lite mode); evaluate Stage 2 findings directly without assuming peer validation.\n\n")
+	}
 	b.WriteString(in.EvidenceContext)
 	b.WriteString("\n")
 	b.WriteString(framedPacket)

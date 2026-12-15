@@ -112,13 +112,14 @@ func DefaultRetryConfig() RetryConfig {
 
 // RoleOverride defines an optional per-charter/role provider override.
 type RoleOverride struct {
-	Provider ProviderType     `yaml:"provider,omitempty"`
-	Model    string           `yaml:"model,omitempty"`
-	Timeout  time.Duration    `yaml:"timeout,omitempty"`
-	Claude   ClaudeOptions    `yaml:"claude,omitempty"`
-	Gemini   GeminiOptions    `yaml:"gemini,omitempty"`
-	Ollama   OllamaOptions    `yaml:"ollama,omitempty"`
-	CLI      CustomCLIOptions `yaml:"cli,omitempty"`
+	Provider  ProviderType     `yaml:"provider,omitempty"`
+	Model     string           `yaml:"model,omitempty"`
+	LiteModel string           `yaml:"lite_model,omitempty"`
+	Timeout   time.Duration    `yaml:"timeout,omitempty"`
+	Claude    ClaudeOptions    `yaml:"claude,omitempty"`
+	Gemini    GeminiOptions    `yaml:"gemini,omitempty"`
+	Ollama    OllamaOptions    `yaml:"ollama,omitempty"`
+	CLI       CustomCLIOptions `yaml:"cli,omitempty"`
 
 	// cliSupportsReadOnlyToolsSet tracks whether SupportsReadOnlyTools was explicitly
 	// set in YAML so explicit false overrides parent true while unset inherits parent.
@@ -134,14 +135,15 @@ func (r RoleOverride) TimeoutExplicitlySet() bool {
 
 // Profile defines a named provider configuration.
 type Profile struct {
-	Provider ProviderType            `yaml:"provider"`
-	Model    string                  `yaml:"model,omitempty"`
-	Timeout  time.Duration           `yaml:"timeout,omitempty"`
-	Claude   ClaudeOptions           `yaml:"claude,omitempty"`
-	Gemini   GeminiOptions           `yaml:"gemini,omitempty"`
-	Ollama   OllamaOptions           `yaml:"ollama,omitempty"`
-	CLI      CustomCLIOptions        `yaml:"cli,omitempty"`
-	Roles    map[string]RoleOverride `yaml:"roles,omitempty"`
+	Provider  ProviderType            `yaml:"provider"`
+	Model     string                  `yaml:"model,omitempty"`
+	LiteModel string                  `yaml:"lite_model,omitempty"`
+	Timeout   time.Duration           `yaml:"timeout,omitempty"`
+	Claude    ClaudeOptions           `yaml:"claude,omitempty"`
+	Gemini    GeminiOptions           `yaml:"gemini,omitempty"`
+	Ollama    OllamaOptions           `yaml:"ollama,omitempty"`
+	CLI       CustomCLIOptions        `yaml:"cli,omitempty"`
+	Roles     map[string]RoleOverride `yaml:"roles,omitempty"`
 
 	// timeoutSet tracks whether Timeout was explicitly configured via YAML or CLI override.
 	timeoutSet bool `yaml:"-"`
@@ -185,6 +187,23 @@ type Config struct {
 	Rules               []string           `yaml:"rules,omitempty"`
 	ExtraExcludeGlobs   []string           `yaml:"extra_exclude_globs,omitempty"`
 	RepoDowngradedToBAR bool               `yaml:"-"`
+}
+
+// DefaultLiteMaxReviewers is the default panel size cap in --lite mode when
+// max_reviewers and explicit charters are omitted.
+const DefaultLiteMaxReviewers = 3
+
+// DefaultLiteModel returns the built-in cheaper default model for a provider in
+// --lite mode, or "" when the provider's configured model should remain unchanged.
+func DefaultLiteModel(provider ProviderType) string {
+	switch provider {
+	case ProviderClaude:
+		return "sonnet"
+	case ProviderGemini:
+		return "gemini-2.5-flash"
+	default:
+		return ""
+	}
 }
 
 const (
@@ -282,6 +301,7 @@ func (p Profile) ResolveRole(role string) Profile {
 		return Profile{
 			Provider:   p.Provider,
 			Model:      p.Model,
+			LiteModel:  p.LiteModel,
 			Timeout:    p.Timeout,
 			Claude:     p.Claude,
 			Gemini:     p.Gemini,
@@ -306,6 +326,7 @@ func (p Profile) ResolveRole(role string) Profile {
 		return Profile{
 			Provider:   effProvider,
 			Model:      ov.Model,
+			LiteModel:  ov.LiteModel,
 			Timeout:    timeout,
 			Claude:     ov.Claude,
 			Gemini:     ov.Gemini,
@@ -325,6 +346,7 @@ func (p Profile) ResolveRole(role string) Profile {
 	resolved := Profile{
 		Provider:   effProvider,
 		Model:      p.Model,
+		LiteModel:  p.LiteModel,
 		Timeout:    timeout,
 		Claude:     p.Claude,
 		Gemini:     p.Gemini,
@@ -334,6 +356,9 @@ func (p Profile) ResolveRole(role string) Profile {
 	}
 	if ov.Model != "" {
 		resolved.Model = ov.Model
+	}
+	if ov.LiteModel != "" {
+		resolved.LiteModel = ov.LiteModel
 	}
 	if ov.Claude.Binary != "" {
 		resolved.Claude.Binary = ov.Claude.Binary
@@ -369,4 +394,73 @@ func (p Profile) ResolveRole(role string) Profile {
 		resolved.CLI.EnvAllowlist = slices.Clone(ov.CLI.EnvAllowlist)
 	}
 	return resolved
+}
+
+// ResolveEffectiveModel is the single role-aware model resolver for both standard
+// and --lite mode, guarding against cross-provider model/lite_model leaks and
+// preserving deliberate per-role model pins when role.LiteModel is unset.
+func (p Profile) ResolveEffectiveModel(roleName string, lite bool, explicitProvider ProviderType, explicitModel string) string {
+	baseProv := p.Provider
+	if explicitProvider != "" {
+		baseProv = explicitProvider
+	}
+	providerOverridden := explicitProvider != "" && explicitProvider != p.Provider
+
+	if roleName == "" {
+		if explicitModel != "" {
+			return explicitModel
+		}
+		if !lite {
+			if providerOverridden {
+				return ""
+			}
+			return p.Model
+		}
+		if !providerOverridden && p.LiteModel != "" {
+			return p.LiteModel
+		}
+		if d := DefaultLiteModel(baseProv); d != "" {
+			return d
+		}
+		if !providerOverridden {
+			return p.Model
+		}
+		return ""
+	}
+
+	if !lite {
+		return p.ResolveRole(roleName).Model
+	}
+
+	role, ok := p.Roles[roleName]
+	if !ok {
+		return p.ResolveEffectiveModel("", true, explicitProvider, explicitModel)
+	}
+
+	effProv := role.Provider
+	if effProv == "" {
+		effProv = baseProv
+	}
+	sameProv := effProv == baseProv
+	roleInheritsProfileProv := role.Provider == "" || role.Provider == p.Provider
+
+	if explicitModel != "" && sameProv && role.Model == "" {
+		return explicitModel
+	}
+	if role.LiteModel != "" && (role.Provider != "" || !providerOverridden) {
+		return role.LiteModel
+	}
+	if role.Model != "" && (role.Provider != "" || !providerOverridden) {
+		return role.Model
+	}
+	if sameProv && !providerOverridden && roleInheritsProfileProv && p.LiteModel != "" {
+		return p.LiteModel
+	}
+	if d := DefaultLiteModel(effProv); d != "" {
+		return d
+	}
+	if sameProv && !providerOverridden {
+		return p.Model
+	}
+	return ""
 }

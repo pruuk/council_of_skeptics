@@ -33,6 +33,7 @@ type ReviewRequest struct {
 	Charters       []string
 	MaxReviewers   *int
 	MaxConcurrency *int
+	Lite           bool
 	AccessPolicy   review.AccessPolicy
 	RootPolicy     evidence.RootPolicy
 	OnProgress     func(review.ProgressEvent)
@@ -91,6 +92,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 		maxReviewers:    req.MaxReviewers,
 		maxConcurrency:  req.MaxConcurrency,
 		sectionMaxBytes: req.SectionMaxBytes,
+		lite:            req.Lite,
 		accessPolicy:    accessPolicy,
 		stderr:          syncStderr,
 	})
@@ -126,6 +128,7 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 		SectionedPlan:    panel.sectionedPlan,
 		MaxConcurrency:   panel.maxConcurrency,
 		MaxRepairRetries: &maxRepairRetries,
+		Lite:             panel.lite,
 		InitialWarnings:  panel.timeoutWarnings,
 		Stderr:           syncStderr,
 		OnProgress:       req.OnProgress,

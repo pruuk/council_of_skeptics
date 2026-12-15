@@ -2051,3 +2051,96 @@ func TestCLISectionBytesFlagForwardingAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestCLILiteFlagForwardingAndEstimateOutput(t *testing.T) {
+	t.Run("review_forwards_lite_flag", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--lite",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli review --lite failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.reviewCalled {
+			t.Fatal("expected service.Review to be called")
+		}
+		if !capSvc.gotReviewReq.Lite {
+			t.Fatalf("ReviewRequest.Lite = false, want true")
+		}
+	})
+
+	t.Run("estimate_forwards_lite_and_renders_text", func(t *testing.T) {
+		capSvc := &capturingCLIService{
+			estimateResp: &service.EstimateJSON{
+				Mode:         "bar",
+				TargetKind:   "spec",
+				Provider:     "claude",
+				Model:        "sonnet",
+				Lite:         true,
+				SkipStage3:   true,
+				MaxReviewers: 3,
+				RoleModels:   map[string]string{"adjudicator": "gemini-2.5-flash"},
+			},
+		}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--lite",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate --lite failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.estimateCalled {
+			t.Fatal("expected service.Estimate to be called")
+		}
+		if !capSvc.gotEstimateReq.Lite {
+			t.Fatalf("EstimateRequest.Lite = false, want true")
+		}
+		text := stdout.String()
+		if !strings.Contains(text, "Lite Mode: true (Stage 3 skipped)") {
+			t.Fatalf("estimate --lite text output missing Lite Mode line:\n%s", text)
+		}
+		if !strings.Contains(text, "Role Models: adjudicator=gemini-2.5-flash") {
+			t.Fatalf("estimate --lite text output missing Role Models line:\n%s", text)
+		}
+	})
+
+	t.Run("estimate_json_without_lite_omits_lite_keys", func(t *testing.T) {
+		capSvc := &capturingCLIService{
+			estimateResp: &service.EstimateJSON{
+				Mode:         "bar",
+				TargetKind:   "spec",
+				Provider:     "claude",
+				MaxReviewers: 6,
+			},
+		}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate --json failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if capSvc.gotEstimateReq.Lite {
+			t.Fatalf("EstimateRequest.Lite = true, want false")
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &wire); err != nil {
+			t.Fatalf("unmarshal estimate --json: %v", err)
+		}
+		for _, key := range []string{"lite", "skip_stage3", "role_models"} {
+			if _, exists := wire[key]; exists {
+				t.Fatalf("estimate --json without --lite must omit %q, got:\n%s", key, stdout.String())
+			}
+		}
+	})
+}

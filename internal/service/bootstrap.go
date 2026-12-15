@@ -157,6 +157,7 @@ type twoPhaseConfigOptions struct {
 	targets        []string
 	diffSpec       string
 	kind           string
+	lite           bool
 }
 
 type loadedConfig struct {
@@ -212,8 +213,11 @@ func loadTwoPhaseConfig(s *Service, opts twoPhaseConfigOptions) (loadedConfig, e
 	}
 	// When provider is explicitly passed, do NOT pass Model/Timeout into
 	// config.CLIOverrides so config.Load never mutates cfg.Profiles[cfg.DefaultProfile].
+	// In lite mode, set PreserveRoleModelPins so p.Model still populates before
+	// cfg.Validate() (e.g. modelless Ollama profiles) while keeping per-role model pins intact.
 	if opts.providerName == "" {
 		cliOverrides.Model = opts.modelFlag
+		cliOverrides.PreserveRoleModelPins = opts.lite
 		cliOverrides.Timeout = opts.timeoutFlag
 	}
 
@@ -390,7 +394,7 @@ func profileToProviderConfig(p config.Profile) provider.ProviderConfig {
 // resolveProviderConfig builds a provider.ProviderConfig from either direct
 // provider params (using defaults from config.DefaultConfig().Profiles) or a
 // resolved profile in cfg.
-func resolveProviderConfig(cfg config.Config, pp providerParams, getenv func(string) string) (provider.ProviderConfig, error) {
+func resolveProviderConfig(cfg config.Config, pp providerParams, lite bool, getenv func(string) string) (provider.ProviderConfig, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -403,10 +407,11 @@ func resolveProviderConfig(cfg config.Config, pp providerParams, getenv func(str
 		if err := pt.Validate(); err != nil {
 			return provider.ProviderConfig{}, err
 		}
+		resolvedModel := config.Profile{Provider: pt}.ResolveEffectiveModel("", lite, pt, pp.model)
 		defaults := config.DefaultConfig().Profiles
 		provCfg := provider.ProviderConfig{
 			Provider: string(pt),
-			Model:    pp.model,
+			Model:    resolvedModel,
 			Timeout:  pp.timeout,
 		}
 		switch pt {
@@ -443,6 +448,7 @@ func resolveProviderConfig(cfg config.Config, pp providerParams, getenv func(str
 	if err != nil {
 		return provider.ProviderConfig{}, err
 	}
+	prof.Model = prof.ResolveEffectiveModel("", lite, "", pp.model)
 	return profileToProviderConfig(prof), nil
 }
 
@@ -455,6 +461,7 @@ type reviewPanelOptions struct {
 	maxReviewers    *int
 	maxConcurrency  *int
 	sectionMaxBytes int64
+	lite            bool
 	accessPolicy    review.AccessPolicy
 	stderr          io.Writer
 }
@@ -467,6 +474,7 @@ type preparedReviewPanel struct {
 	roleProviders    map[string]review.RoleProvider
 	timeoutWarnings  []string
 	maxConcurrency   int
+	lite             bool
 	accessPolicy     review.AccessPolicy
 	toolPolicy       provider.ToolPolicy
 	ws               *evidence.StagedWorkspace
@@ -591,6 +599,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		targets:        opts.sp.targets,
 		diffSpec:       opts.sp.diffSpec,
 		kind:           opts.kind,
+		lite:           opts.lite,
 	})
 	if err != nil {
 		return nil, err
@@ -602,7 +611,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		)
 	}
 
-	provCfg, err := resolveProviderConfig(loaded.cfg, opts.pp, loaded.getenv)
+	provCfg, err := resolveProviderConfig(loaded.cfg, opts.pp, opts.lite, loaded.getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -651,6 +660,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 			sort.Strings(roleNames)
 			for _, rn := range roleNames {
 				resolvedRoleProf := prof.ResolveRole(rn)
+				resolvedRoleProf.Model = prof.ResolveEffectiveModel(rn, opts.lite, config.ProviderType(opts.pp.provider), opts.pp.model)
 				roleTimeoutExplicit[rn] = resolvedRoleProf.TimeoutExplicitlySet()
 				rc := profileToProviderConfig(resolvedRoleProf)
 				attachReviewMock(&rc)
@@ -714,11 +724,13 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 
 	// Validate explicit charters, max_reviewers conflict, and Point 1
 	// per-role access read-only for explicit charters strictly before staging.
+	var explicitSelectedCount int
 	if len(opts.charters) > 0 {
 		explicitSelected, err := charter.SelectForTarget(catalog, string(loaded.effectiveMode), loaded.targetKind, opts.charters)
 		if err != nil {
 			return nil, err
 		}
+		explicitSelectedCount = len(explicitSelected)
 		if opts.maxReviewers != nil && len(explicitSelected) > *opts.maxReviewers {
 			return nil, fmt.Errorf(
 				"%w: charters selects %d unique charters, exceeding explicit max_reviewers %d",
@@ -730,6 +742,18 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 			if _, err := review.ResolveToolPolicy(loaded.effectiveMode, opts.accessPolicy, rp.Capabilities().SupportsReadOnlyTools); err != nil {
 				return nil, err
 			}
+		}
+	}
+
+	effectiveMaxReviewers := loaded.cfg.MaxReviewers
+	if opts.lite {
+		switch {
+		case opts.maxReviewers != nil:
+			effectiveMaxReviewers = *opts.maxReviewers
+		case len(opts.charters) > 0:
+			effectiveMaxReviewers = explicitSelectedCount
+		default:
+			effectiveMaxReviewers = min(loaded.cfg.MaxReviewers, config.DefaultLiteMaxReviewers)
 		}
 	}
 
@@ -746,7 +770,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		RecommendedMode:  loaded.recommendedMode,
 		TargetKind:       loaded.targetKind,
 		Catalog:          catalog,
-		MaxReviewers:     loaded.cfg.MaxReviewers,
+		MaxReviewers:     effectiveMaxReviewers,
 		ExplicitCharters: opts.charters,
 	})
 	if err != nil {
@@ -851,6 +875,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		roleProviders:    roleProviders,
 		timeoutWarnings:  timeoutWarnings,
 		maxConcurrency:   maxConcurrency,
+		lite:             opts.lite,
 		accessPolicy:     opts.accessPolicy,
 		toolPolicy:       toolPolicy,
 		ws:               ws,
@@ -951,6 +976,7 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 					MaxInlineBytes:       maxInlineBytes,
 					MaxTimeoutRetries:    -1, // default 1
 					MaxRepairRetries:     loaded.cfg.MaxRepairRetries,
+					SkipStage3:           opts.lite,
 					ActivationReason:     strings.Join(activationReasons, "; "),
 				})
 				if planErr != nil {

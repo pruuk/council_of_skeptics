@@ -1663,3 +1663,204 @@ func TestValidateRequest_SectionedPromptBudgetsEnforcedBeforeStage2A(t *testing.
 		t.Fatalf("expected 0 provider calls, got %d", len(prov.recorded()))
 	}
 }
+
+func TestSectionedRun_LiteSkipsStage3PreservingInventoryAndProvenance(t *testing.T) {
+	sectionTexts := []string{
+		"# Chapter 1\nMara stepped onto the pier — the wind bit hard — and checked her brass compass.\n",
+		"# Chapter 2\nCorin crossed the stone bridge — silent as dusk — carrying a sealed letter.\n",
+		"# Chapter 3\nMara opened the wooden gate — her hands steady — though she had lost the compass in Chapter 1.\n",
+	}
+	charters := copyTestCharters(t, "copy-continuity-canon", "copy-narrative-coherence", "copy-ai-tells")
+
+	runSectionedCase := func(t *testing.T, lite bool) (Result, int, string, map[string]string) {
+		t.Helper()
+		ws, sections := stageSectionedCopyWorkspace(t, sectionTexts)
+		plan := buildSimpleSectionedPlan(sections, charters)
+
+		var mu sync.Mutex
+		s3Count := 0
+		var stage4UserPrompt string
+
+		prov := &sectionedFakeProvider{
+			name: "fake-sectioned-lite",
+			handler: func(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+				switch {
+				case isStage4Prompt(req.SystemPrompt):
+					mu.Lock()
+					stage4UserPrompt = req.UserPrompt
+					mu.Unlock()
+					// Parse all stage2_findings from the Stage 4 packet and preserve their exact locations/evidence/titles.
+					var packet struct {
+						Stage2Findings []IndexedFinding `json:"stage2_findings"`
+					}
+					startIdx := strings.Index(req.UserPrompt, `{"selected_charters":`)
+					if startIdx < 0 {
+						return provider.InvokeResponse{}, fmt.Errorf("missing Stage 4 packet JSON")
+					}
+					endIdx := strings.Index(req.UserPrompt[startIdx:], "\n<<<END_UNTRUSTED_")
+					if endIdx < 0 {
+						return provider.InvokeResponse{}, fmt.Errorf("missing Stage 4 packet end delimiter")
+					}
+					if err := json.Unmarshal([]byte(req.UserPrompt[startIdx:startIdx+endIdx]), &packet); err != nil {
+						return provider.InvokeResponse{}, fmt.Errorf("unmarshal Stage 4 packet: %w", err)
+					}
+					findings := make([]AdjudicatedItem, 0, len(packet.Stage2Findings))
+					for _, f := range packet.Stage2Findings {
+						findings = append(findings, AdjudicatedItem{
+							Title:                 f.Finding.Finding,
+							Finding:               f.Finding.Finding,
+							Location:              f.Location,
+							Severity:              f.Severity,
+							Category:              f.Category,
+							Evidence:              f.Evidence,
+							FailureScenario:       f.FailureScenario,
+							Impact:                f.Impact,
+							Recommendation:        f.Recommendation,
+							Confidence:            f.Confidence,
+							EvidenceBasis:         f.EvidenceBasis,
+							VerificationHint:      f.VerificationHint,
+							SourceFindingIDs:      []string{f.ID},
+							AdjudicationRationale: "Upheld based on grounded section evidence.",
+						})
+					}
+					cIDs := make([]string, len(charters))
+					for i, c := range charters {
+						cIDs[i] = c.ID
+					}
+					return provider.InvokeResponse{
+						Content: mustJSONString(t, Stage4Output{
+							Findings:      findings,
+							Concerns:      []AdjudicatedItem{},
+							Observations:  []AdjudicatedItem{},
+							Dismissed:     []DismissedItem{},
+							CoverageAudit: makeCoverageAudit(cIDs, nil),
+						}),
+					}, nil
+
+				case isStage3Prompt(req.SystemPrompt):
+					mu.Lock()
+					s3Count++
+					mu.Unlock()
+					return provider.InvokeResponse{Content: `{"challenges":[],"new_findings":[]}`}, nil
+
+				case isStage2BPrompt(req.SystemPrompt):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == "copy-continuity-canon" {
+						return provider.InvokeResponse{
+							Content: mustJSONString(t, Stage2Output{
+								NoFindings: false,
+								Findings: []Finding{
+									makeValidFinding("Compass continuity contradiction across chapters", "[S1 vs S3] Chapter 1 vs Chapter 3", SeverityHigh, ConfidenceMedium, "continuity"),
+								},
+							}),
+						}, nil
+					}
+					return provider.InvokeResponse{Content: `{"no_findings":true,"no_findings_rationale":"No cross-section defects.","findings":[]}`}, nil
+
+				default:
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					secID := extractSectionIDFromPrompt(req.UserPrompt)
+					if cid == "copy-ai-tells" {
+						emDashFinding := Finding{
+							Finding:          "Em-dash usage inventory for " + secID,
+							Location:         "Chapter line 2",
+							Severity:         SeverityLow,
+							Category:         "ai-tells",
+							Evidence:         "Counted 2 em-dashes in " + secID + " prose.",
+							FailureScenario:  "Overuse of em-dashes flattens cadence.",
+							Impact:           "Repetitive rhythm.",
+							Recommendation:   "Vary punctuation where appropriate.",
+							Confidence:       ConfidenceHigh,
+							EvidenceBasis:    EvidenceBasisVerifiedSource,
+							VerificationHint: "Inspect em-dashes in " + secID + ".",
+						}
+						return provider.InvokeResponse{
+							Content: mustJSONString(t, Stage2Output{
+								NoFindings: false,
+								Findings:   []Finding{emDashFinding},
+							}),
+						}, nil
+					}
+					return provider.InvokeResponse{
+						Content: mustJSONString(t, Stage2SectionLedgerOutput{
+							NoFindings:          true,
+							NoFindingsRationale: "No section defects.",
+							Findings:            []Finding{},
+							SectionLedger:       emptyLedger(secID, "Mara"),
+						}),
+					}, nil
+				}
+			},
+		}
+
+		res, err := Run(context.Background(), Request{
+			Mode:          evidence.ModeBAR,
+			TargetKind:    charter.TargetCopy,
+			AccessPolicy:  AccessInline,
+			TargetSummary: "novel.md",
+			Workspace:     ws,
+			Provider:      prov,
+			Charters:      charters,
+			SectionedPlan: plan,
+			Lite:          lite,
+		})
+		if err != nil {
+			t.Fatalf("Run(sectioned, lite=%v) failed: %v", lite, err)
+		}
+		locByTitle := make(map[string]string, len(res.Findings))
+		for _, f := range res.Findings {
+			locByTitle[f.Title] = f.Location
+		}
+		return res, s3Count, stage4UserPrompt, locByTitle
+	}
+
+	stdRes, stdS3, stdS4Prompt, stdLocByTitle := runSectionedCase(t, false)
+	if stdS3 != len(charters) {
+		t.Fatalf("standard control: expected exactly %d Stage 3 calls, got %d", len(charters), stdS3)
+	}
+	if stdRes.Lite {
+		t.Fatalf("standard control: expected Result.Lite == false")
+	}
+	if strings.Contains(stdS4Prompt, wantStage4LiteSkipNote) {
+		t.Fatalf("standard control: unexpected lite-skip note in Stage 4 user prompt")
+	}
+
+	liteRes, liteS3, liteS4Prompt, liteLocByTitle := runSectionedCase(t, true)
+	if liteS3 != 0 {
+		t.Fatalf("lite sectioned run: expected 0 Stage 3 calls, got %d", liteS3)
+	}
+	if !liteRes.Lite {
+		t.Fatalf("lite sectioned run: expected Result.Lite == true")
+	}
+	if !strings.Contains(liteS4Prompt, wantStage4LiteSkipNote) {
+		t.Fatalf("lite sectioned run: expected Stage 4 user prompt to contain lite-skip note")
+	}
+	foundBlindSpot := false
+	for _, bs := range liteRes.CoverageAudit.BlindSpots {
+		if bs == wantLiteSkipBlindSpot {
+			foundBlindSpot = true
+			break
+		}
+	}
+	if !foundBlindSpot {
+		t.Fatalf("lite sectioned run: expected CoverageAudit.BlindSpots to contain %q, got %v", wantLiteSkipBlindSpot, liteRes.CoverageAudit.BlindSpots)
+	}
+
+	// Em-dash inventory findings + section provenance must match standard mode identically.
+	if !reflect.DeepEqual(liteLocByTitle, stdLocByTitle) {
+		t.Fatalf("lite sectioned locations/inventories diverged from standard:\nlite=%v\nstd =%v", liteLocByTitle, stdLocByTitle)
+	}
+	for _, secID := range []string{"S1", "S2", "S3"} {
+		title := "Em-dash usage inventory for " + secID
+		loc, ok := liteLocByTitle[title]
+		if !ok || !strings.HasPrefix(loc, "["+secID+"] ") {
+			t.Fatalf("missing or untagged em-dash inventory for %s: ok=%v loc=%q", secID, ok, loc)
+		}
+	}
+	if loc := liteLocByTitle["Compass continuity contradiction across chapters"]; !strings.HasPrefix(loc, "[S1 vs S3] ") {
+		t.Fatalf("missing or untagged Stage 2B cross-section finding: loc=%q", loc)
+	}
+	if !reflect.DeepEqual(liteRes.SourceCharterByID, stdRes.SourceCharterByID) {
+		t.Fatalf("lite SourceCharterByID diverged from standard:\nlite=%v\nstd =%v", liteRes.SourceCharterByID, stdRes.SourceCharterByID)
+	}
+}

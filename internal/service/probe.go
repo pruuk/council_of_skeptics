@@ -100,7 +100,7 @@ func (s *Service) Probe(ctx context.Context, req ProbeRequest, stderr io.Writer)
 		timeout:    req.Timeout,
 		maxRetries: req.MaxRetries,
 	}
-	provCfg, err := resolveProviderConfig(loaded.cfg, pp, loaded.getenv)
+	provCfg, err := resolveProviderConfig(loaded.cfg, pp, false, loaded.getenv)
 	if err != nil {
 		return ProbeResult{}, err
 	}

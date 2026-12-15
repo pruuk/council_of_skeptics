@@ -177,6 +177,7 @@ type reviewInput struct {
 	Charters       []string `json:"charters,omitempty"`
 	MaxReviewers   *int     `json:"max_reviewers,omitempty"`
 	MaxConcurrency *int     `json:"max_concurrency,omitempty"`
+	Lite           bool     `json:"lite,omitempty"`
 	Timeout        string   `json:"timeout,omitempty"`
 	MaxRetries     *int     `json:"max_retries,omitempty"`
 	SectionBytes   int64    `json:"section_bytes,omitempty"`
@@ -199,6 +200,7 @@ type estimateInput struct {
 	Model        string   `json:"model,omitempty"`
 	Charters     []string `json:"charters,omitempty"`
 	MaxReviewers *int     `json:"max_reviewers,omitempty"`
+	Lite         bool     `json:"lite,omitempty"`
 	Timeout      string   `json:"timeout,omitempty"`
 	MaxRetries   *int     `json:"max_retries,omitempty"`
 	SectionBytes int64    `json:"section_bytes,omitempty"`
@@ -324,6 +326,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 			Charters:        in.Charters,
 			MaxReviewers:    in.MaxReviewers,
 			MaxConcurrency:  in.MaxConcurrency,
+			Lite:            in.Lite,
 			AccessPolicy:    review.AccessPolicy(in.Access),
 			RootPolicy:      s.allowlist.RootPolicy(),
 		},
@@ -456,6 +459,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 		MaxRetries:      in.MaxRetries,
 		Charters:        in.Charters,
 		MaxReviewers:    in.MaxReviewers,
+		Lite:            in.Lite,
 		AccessPolicy:    review.AccessPolicy(in.Access),
 		RootPolicy:      s.allowlist.RootPolicy(),
 	}, s.stderr)
@@ -788,6 +792,10 @@ func reviewInputSchema() map[string]any {
 				"type":        "integer",
 				"description": "Maximum concurrent reviewer calls within this review (1..16).",
 			},
+			"lite": map[string]any{
+				"type":        "boolean",
+				"description": "Low-token mode: caps default max_reviewers to min(cfg.max_reviewers, 3) when max_reviewers and charters are omitted, skips Stage 3 cross-challenge (N+1 vs 2N+1 single-pass calls; 4 vs 13 at defaults), and selects cheaper provider defaults (claude -> sonnet, gemini -> gemini-2.5-flash, or profile lite_model).",
+			},
 			"timeout": map[string]any{
 				"type":        "string",
 				"description": "Optional per-provider-call timeout (applies per reviewer per stage, Go duration e.g. '5m', '10m'; max 30m; default scales by scope tier: 3m small, 5m standard, 10m large)",
@@ -874,6 +882,10 @@ func estimateInputSchema() map[string]any {
 			"max_reviewers": map[string]any{
 				"type":        "integer",
 				"description": "Maximum number of reviewers (1..20).",
+			},
+			"lite": map[string]any{
+				"type":        "boolean",
+				"description": "Low-token mode preview: caps default max_reviewers to min(cfg.max_reviewers, 3) when max_reviewers and charters are omitted, omits Stage 3 cross-challenge, and resolves cheaper provider defaults (claude -> sonnet, gemini -> gemini-2.5-flash, or profile lite_model).",
 			},
 			"timeout": map[string]any{
 				"type":        "string",
