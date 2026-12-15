@@ -13,6 +13,11 @@
 - **Completed At:** `2026-12-15T20:00:00Z`
 - **Summary:** 1 Findings (Actionable), 0 Concerns (Investigate), 0 Observations (Informational), 0 Dismissed
 
+## Panel Snapshot
+
+- **intent-requirements** (`covered`): Checked requirements.
+- **hostile-generalist** (`covered`): Checked edge cases.
+
 ## Triage Summary
 
 | ID | Tier | Severity | Confidence | Basis | Title | Location |

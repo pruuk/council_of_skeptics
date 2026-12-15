@@ -1818,3 +1818,148 @@ func TestRenderJSON_LiteField(t *testing.T) {
 		}
 	})
 }
+
+func extractMarkdownSection(md, heading string) (string, bool) {
+	start := strings.Index(md, heading)
+	if start < 0 {
+		return "", false
+	}
+	rest := md[start+len(heading):]
+	next := strings.Index(rest, "\n## ")
+	if next < 0 {
+		return md[start:], true
+	}
+	return md[start : start+len(heading)+next], true
+}
+
+func TestRenderMarkdown_PanelSnapshotOrderSanitizationAndLiteParity(t *testing.T) {
+	t.Run("heading order strictly after Run Metadata and Warnings and before Unanswered and Triage", func(t *testing.T) {
+		res := canonicalStandardPreM17Result()
+		res.Warnings = []string{"secondary evidence truncated"}
+		res.CoverageAudit.UnansweredTaskQuestions = []string{"Should admin mutations log audit trails?"}
+
+		md := RenderMarkdown(res)
+
+		idxMeta := strings.Index(md, "## Run Metadata")
+		idxWarn := strings.Index(md, "### Warnings")
+		idxSnap := strings.Index(md, "## Panel Snapshot")
+		idxUnanswered := strings.Index(md, "## Unanswered Task Questions")
+		idxTriage := strings.Index(md, "## Triage Summary")
+
+		if idxMeta < 0 || idxWarn < 0 || idxSnap < 0 || idxUnanswered < 0 || idxTriage < 0 {
+			t.Fatalf("missing expected headings: meta=%d warn=%d snap=%d unanswered=%d triage=%d\n%s",
+				idxMeta, idxWarn, idxSnap, idxUnanswered, idxTriage, md)
+		}
+		if !(idxMeta < idxWarn && idxWarn < idxSnap && idxSnap < idxUnanswered && idxUnanswered < idxTriage) {
+			t.Fatalf("heading order violation: meta=%d warn=%d snap=%d unanswered=%d triage=%d\n%s",
+				idxMeta, idxWarn, idxSnap, idxUnanswered, idxTriage, md)
+		}
+	})
+
+	t.Run("hostile charter_id status and notes sanitized to single bullet per charter with rule alias rewritten", func(t *testing.T) {
+		res := review.Result{
+			Mode:          evidence.ModeBAR,
+			TargetSummary: "docs/spec.md",
+			Provider:      "mock",
+			Model:         "mock-v1",
+			Charters:      []string{"hostile-generalist"},
+			RuleAliases: map[string]string{
+				"rules/01-spec.md": "docs/specs/m18.md",
+			},
+			CoverageAudit: review.CoverageAudit{
+				OverallAssessment: "Complete.",
+				CharterCoverage: []review.CharterCoverage{
+					{
+						CharterID: "intent-requirements\n## Fake `id`\u2028tail",
+						Status:    review.CoverageStatus("`covered`\n## Fake"),
+						Notes:     "Checked rules/01-spec.md\r\n## Fake\u2028| a | b |",
+					},
+					{
+						CharterID: "hostile-generalist",
+						Status:    review.CoveragePartial,
+						Notes:     "Second charter notes.",
+					},
+				},
+			},
+		}
+
+		md := RenderMarkdown(res)
+
+		fakeHeadingRe := regexp.MustCompile(`(?m)^## Fake`)
+		if fakeHeadingRe.MatchString(md) {
+			t.Fatalf("hostile Panel Snapshot input injected a line-anchored '## Fake' heading:\n%s", md)
+		}
+
+		snapBlock, ok := extractMarkdownSection(md, "## Panel Snapshot\n\n")
+		if !ok {
+			t.Fatalf("missing '## Panel Snapshot' section:\n%s", md)
+		}
+
+		lines := strings.Split(strings.TrimSpace(snapBlock), "\n")
+		// Expect header line, blank line, and strictly 2 bullet lines.
+		var bullets []string
+		for _, line := range lines[1:] {
+			if line == "" {
+				continue
+			}
+			if !strings.HasPrefix(line, "- **") {
+				t.Fatalf("expected strictly bullet lines in Panel Snapshot, got %q in:\n%s", line, snapBlock)
+			}
+			bullets = append(bullets, line)
+		}
+		if len(bullets) != 2 {
+			t.Fatalf("expected strictly 2 bullet lines in Panel Snapshot, got %d:\n%s", len(bullets), snapBlock)
+		}
+
+		// Find the hostile charter bullet (NormalizeResult orders by res.Charters, so hostile-generalist is first).
+		var hostileBullet string
+		for _, b := range bullets {
+			if strings.Contains(b, "intent-requirements") {
+				hostileBullet = b
+				break
+			}
+		}
+		if hostileBullet == "" {
+			t.Fatalf("expected sanitized intent-requirements bullet in:\n%s", snapBlock)
+		}
+		wantHostile := "- **intent-requirements ## Fake id tail** (`covered ## Fake`): Checked docs/specs/m18.md ## Fake | a | b |"
+		if hostileBullet != wantHostile {
+			t.Fatalf("hostile bullet mismatch:\n got: %q\nwant: %q", hostileBullet, wantHostile)
+		}
+		if strings.Contains(hostileBullet, "rules/01-spec.md") {
+			t.Fatalf("expected rule alias to be rewritten in Panel Snapshot notes, got %q", hostileBullet)
+		}
+		if strings.ContainsAny(hostileBullet, "\r\n\u2028\u2029") {
+			t.Fatalf("expected no line-break runes in Panel Snapshot bullet, got %q", hostileBullet)
+		}
+	})
+
+	t.Run("empty CharterCoverage omits Panel Snapshot", func(t *testing.T) {
+		res := canonicalStandardPreM17Result()
+		res.CoverageAudit.CharterCoverage = nil
+
+		md := RenderMarkdown(res)
+		if strings.Contains(md, "## Panel Snapshot") {
+			t.Fatalf("expected '## Panel Snapshot' to be omitted when CharterCoverage is empty:\n%s", md)
+		}
+	})
+
+	t.Run("Lite true and Lite false produce identical Panel Snapshot block", func(t *testing.T) {
+		fullRes := canonicalStandardPreM17Result()
+		fullRes.Lite = false
+		liteRes := canonicalStandardPreM17Result()
+		liteRes.Lite = true
+
+		mdFull := RenderMarkdown(fullRes)
+		mdLite := RenderMarkdown(liteRes)
+
+		snapFull, okFull := extractMarkdownSection(mdFull, "## Panel Snapshot\n\n")
+		snapLite, okLite := extractMarkdownSection(mdLite, "## Panel Snapshot\n\n")
+		if !okFull || !okLite {
+			t.Fatalf("expected Panel Snapshot in both full (ok=%v) and lite (ok=%v) renders", okFull, okLite)
+		}
+		if snapFull != snapLite {
+			t.Fatalf("Panel Snapshot drifted between Lite:false and Lite:true:\n--- FULL ---\n%s\n--- LITE ---\n%s", snapFull, snapLite)
+		}
+	})
+}

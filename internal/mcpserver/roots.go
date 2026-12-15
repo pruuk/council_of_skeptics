@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/pruuk/council_of_skeptics/internal/evidence"
+	"github.com/pruuk/council_of_skeptics/internal/review"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -71,6 +74,52 @@ func ParseRoots(raw []string) (*RootAllowlist, error) {
 // Active reports whether at least one --root directory is configured.
 func (a *RootAllowlist) Active() bool {
 	return a != nil && len(a.roots) > 0
+}
+
+const maxAllowedRootsHint = 5
+
+// AllowedRootsHint returns a deterministic, single-line remediation hint
+// listing up to 5 sorted, deduplicated, sanitized, %q-quoted canonical --root
+// directories (plus " (+N more)" when more than 5 are configured).
+func (a *RootAllowlist) AllowedRootsHint() string {
+	const baseHint = "move or reference files inside an allowed --root directory (or ask the server operator to add the directory to --root)"
+	if !a.Active() {
+		return baseHint
+	}
+	seen := make(map[string]struct{}, len(a.roots))
+	roots := make([]string, 0, len(a.roots))
+	for _, r := range a.roots {
+		p := r.canonRoot
+		if p == "" {
+			p = r.absRoot
+		}
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		roots = append(roots, p)
+	}
+	if len(roots) == 0 {
+		return baseHint
+	}
+	sort.Strings(roots)
+
+	limit := len(roots)
+	if limit > maxAllowedRootsHint {
+		limit = maxAllowedRootsHint
+	}
+	quoted := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		quoted[i] = strconv.Quote(review.SanitizeSingleLineRunes(roots[i], len(roots[i])))
+	}
+	list := strings.Join(quoted, ", ")
+	if extra := len(roots) - limit; extra > 0 {
+		list += fmt.Sprintf(" (+%d more)", extra)
+	}
+	return baseHint + "; allowed roots: " + list
 }
 
 // matchLexicalContainment checks whether absCand is lexically contained in

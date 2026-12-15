@@ -1729,6 +1729,7 @@ func TestPreparedReviewToEstimateRequestParity(t *testing.T) {
 				Enforce: true,
 				Roots:   []string{"/workspace"},
 			},
+			InitialWarnings: []string{"targets[0] fell back to current working directory"},
 		},
 		includeJSON:  true,
 		reportRoot:   "/workspace",

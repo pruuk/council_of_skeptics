@@ -463,7 +463,32 @@ type reviewPanelOptions struct {
 	sectionMaxBytes int64
 	lite            bool
 	accessPolicy    review.AccessPolicy
+	initialWarnings []string
 	stderr          io.Writer
+}
+
+func resolveRepoRelativeStagePaths(repoRoot string, targets, rules []string) (resolvedTargets, resolvedRules, warnings []string) {
+	if len(targets) > 0 {
+		resolvedTargets = make([]string, len(targets))
+		for i, t := range targets {
+			resolved, usedFallback := evidence.ResolveRepoRelativePath(repoRoot, t)
+			resolvedTargets[i] = resolved
+			if usedFallback {
+				warnings = append(warnings, evidence.FormatCWDFallbackWarning(fmt.Sprintf("targets[%d]", i), t, repoRoot))
+			}
+		}
+	}
+	if len(rules) > 0 {
+		resolvedRules = make([]string, len(rules))
+		for i, r := range rules {
+			resolved, usedFallback := evidence.ResolveRepoRelativePath(repoRoot, r)
+			resolvedRules[i] = resolved
+			if usedFallback {
+				warnings = append(warnings, evidence.FormatCWDFallbackWarning(fmt.Sprintf("rules[%d]", i), r, repoRoot))
+			}
+		}
+	}
+	return resolvedTargets, resolvedRules, warnings
 }
 
 type preparedReviewPanel struct {
@@ -571,6 +596,11 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 	sectionMaxBytes := opts.sectionMaxBytes
 	if err := evidence.ValidateSectionMaxBytes(sectionMaxBytes); err != nil {
 		return nil, err
+	}
+
+	var pathFallbackWarnings []string
+	if opts.sp.repoRoot != "" {
+		opts.sp.targets, opts.sp.rules, pathFallbackWarnings = resolveRepoRelativeStagePaths(opts.sp.repoRoot, opts.sp.targets, opts.sp.rules)
 	}
 
 	var maxReviewersVal, maxConcurrencyVal int
@@ -818,6 +848,12 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 		}
 		seenWarnings[w] = struct{}{}
 		timeoutWarnings = append(timeoutWarnings, w)
+	}
+	for _, w := range opts.initialWarnings {
+		addTimeoutWarning(w)
+	}
+	for _, w := range pathFallbackWarnings {
+		addTimeoutWarning(w)
 	}
 
 	// Per-request InvokeRequest.Timeout (populated from panel.provCfg.Timeout and

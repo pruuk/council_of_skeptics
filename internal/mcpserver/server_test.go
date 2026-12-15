@@ -2203,3 +2203,203 @@ func TestMCPLiteFlagForwardingAndSchemaExclusion(t *testing.T) {
 		}
 	})
 }
+
+// TestMCP_RepoRelativeCollisionAndCWDFallbackWarning verifies end-to-end through
+// real service staging that:
+//   1. When a relative target and rule exist in both CWD and repo worktree under --root,
+//      the worktree copy wins (verified by reading staged files via OnWorkspace).
+//   2. When a relative target exists ONLY in CWD (inside --root) and not in repo worktree,
+//      MCP falls back to CWD and propagates the CWD-fallback warning into both
+//      skeptics_estimate warnings and skeptics_review Markdown warnings.
+//
+// Runs serially (no t.Parallel) because it mutates process CWD.
+func TestMCP_RepoRelativeCollisionAndCWDFallbackWarning(t *testing.T) {
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "allowed")
+	cwdDir := filepath.Join(allowedRoot, "cwd")
+	worktree := filepath.Join(allowedRoot, "worktree")
+	for _, d := range []string{
+		filepath.Join(cwdDir, "docs"),
+		filepath.Join(worktree, "docs"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write := func(p, content string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Distinct sentinels in CWD vs worktree for collision testing.
+	write(filepath.Join(cwdDir, "docs", "plan.md"), "# Plan\nSENTINEL_FROM_CWD_TARGET\n")
+	write(filepath.Join(worktree, "docs", "plan.md"), "# Plan\nSENTINEL_FROM_WORKTREE_TARGET\n")
+	write(filepath.Join(cwdDir, "docs", "rules.md"), "# Rules\nSENTINEL_FROM_CWD_RULE\n")
+	write(filepath.Join(worktree, "docs", "rules.md"), "# Rules\nSENTINEL_FROM_WORKTREE_RULE\n")
+	// CWD-only target for fallback warning test.
+	write(filepath.Join(cwdDir, "docs", "cwd-only.md"), "# CWD Only\nSENTINEL_CWD_ONLY\n")
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Run("cwd_vs_worktree_collision_worktree_wins_in_staging", func(t *testing.T) {
+		var mu sync.Mutex
+		var stagedTargetBody, stagedRuleBody string
+
+		svc := isolatedService()
+		svc.OnWorkspace = func(dir string) {
+			var tBody, rBody string
+			_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+				if werr != nil || d.IsDir() {
+					return nil
+				}
+				rel, rerr := filepath.Rel(dir, p)
+				if rerr != nil {
+					return nil
+				}
+				relSlash := filepath.ToSlash(rel)
+				data, derr := os.ReadFile(p)
+				if derr != nil {
+					return nil
+				}
+				switch {
+				case strings.HasPrefix(relSlash, "targets/") && strings.HasSuffix(relSlash, "plan.md"):
+					tBody = string(data)
+				case strings.HasPrefix(relSlash, "rules/") && strings.HasSuffix(relSlash, "rules.md"):
+					rBody = string(data)
+				}
+				return nil
+			})
+			mu.Lock()
+			stagedTargetBody = tBody
+			stagedRuleBody = rBody
+			mu.Unlock()
+		}
+
+		env := startInMemoryTestServer(t, Config{Roots: []string{allowedRoot}, SaveReports: false}, svc)
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"repo":     worktree,
+				"targets":  []string{"docs/plan.md"},
+				"rules":    []string{"docs/rules.md"},
+				"mode":     "car",
+				"provider": "mock",
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_estimate failed: err=%v res=%+v", err, res)
+		}
+
+		mu.Lock()
+		gotTarget := stagedTargetBody
+		gotRule := stagedRuleBody
+		mu.Unlock()
+
+		if !strings.Contains(gotTarget, "SENTINEL_FROM_WORKTREE_TARGET") || strings.Contains(gotTarget, "SENTINEL_FROM_CWD_TARGET") {
+			t.Fatalf("staged target content should come from worktree, got:\n%s", gotTarget)
+		}
+		if !strings.Contains(gotRule, "SENTINEL_FROM_WORKTREE_RULE") || strings.Contains(gotRule, "SENTINEL_FROM_CWD_RULE") {
+			t.Fatalf("staged rule content should come from worktree, got:\n%s", gotRule)
+		}
+	})
+
+	t.Run("cwd_fallback_propagates_warning_to_estimate_and_review", func(t *testing.T) {
+		svc := isolatedService()
+		env := startInMemoryTestServer(t, Config{Roots: []string{allowedRoot}, SaveReports: false}, svc)
+		ctx := context.Background()
+
+		// 1. skeptics_estimate
+		estRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"repo":     worktree,
+				"targets":  []string{"docs/cwd-only.md"},
+				"mode":     "car",
+				"provider": "mock",
+			},
+		})
+		if err != nil || estRes.IsError {
+			t.Fatalf("skeptics_estimate(cwd fallback) failed: err=%v res=%+v", err, estRes)
+		}
+		var est service.EstimateJSON
+		if err := json.Unmarshal([]byte(firstText(t, estRes)), &est); err != nil {
+			t.Fatalf("unmarshal EstimateJSON: %v", err)
+		}
+		foundEstWarn := false
+		for _, w := range est.Warnings {
+			if strings.Contains(w, "fell back to current working directory") && strings.Contains(w, "docs/cwd-only.md") {
+				foundEstWarn = true
+				break
+			}
+		}
+		if !foundEstWarn {
+			t.Fatalf("EstimateJSON.Warnings missing CWD-fallback warning; got: %v", est.Warnings)
+		}
+
+		// 2. skeptics_review
+		revRes, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_review",
+			Arguments: map[string]any{
+				"repo":          worktree,
+				"targets":       []string{"docs/cwd-only.md"},
+				"mode":          "car",
+				"provider":      "mock",
+				"max_reviewers": 1,
+				"lite":          true,
+			},
+		})
+		if err != nil || revRes.IsError {
+			t.Fatalf("skeptics_review(cwd fallback) failed: err=%v res=%+v", err, revRes)
+		}
+		md := firstText(t, revRes)
+		if !strings.Contains(md, "fell back to current working directory") {
+			t.Fatalf("skeptics_review Markdown missing CWD-fallback warning:\n%s", md)
+		}
+	})
+
+	t.Run("no_root_save_reports_resolves_relative_target_to_repo", func(t *testing.T) {
+		// Create a target present ONLY in worktree (not in CWD).
+		repoOnlyTarget := filepath.Join(worktree, "docs", "repo-only-spec.md")
+		if err := os.WriteFile(repoOnlyTarget, []byte("# Spec\nREPO_ONLY_SPEC\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		svc := isolatedService()
+		env := startInMemoryTestServer(t, Config{Roots: nil, SaveReports: true}, svc)
+		revRes, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_review",
+			Arguments: map[string]any{
+				"repo":          worktree,
+				"targets":       []string{"docs/repo-only-spec.md"},
+				"mode":          "car",
+				"provider":      "mock",
+				"max_reviewers": 1,
+				"lite":          true,
+			},
+		})
+		if err != nil || revRes.IsError {
+			t.Fatalf("skeptics_review(Roots=nil, SaveReports=true) failed: err=%v res=%+v", err, revRes)
+		}
+
+		// Report MUST be saved inside <worktree>/docs/skeptics-reviews/ (NOT under CWD!).
+		repoReportsDir := filepath.Join(worktree, "docs", "skeptics-reviews")
+		entries, err := os.ReadDir(repoReportsDir)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("expected auto-saved report inside %q, err=%v entries=%v", repoReportsDir, err, entries)
+		}
+		cwdReportsDir := filepath.Join(cwdDir, "docs", "skeptics-reviews")
+		if _, err := os.Stat(cwdReportsDir); !os.IsNotExist(err) {
+			t.Fatalf("report must NOT be saved in CWD %q, stat err=%v", cwdReportsDir, err)
+		}
+	})
+}

@@ -3,11 +3,14 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -300,7 +303,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{outsideFile}, nil, "", "auto", "")
+		_, _, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{outsideFile}, nil, "", "auto", "")
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf("expected ErrTrustBoundary, got: %v", err)
 		}
@@ -316,7 +319,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "")
+		_, _, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "")
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf("expected ErrTrustBoundary for implicit CWD in CAR mode, got: %v", err)
 		}
@@ -337,7 +340,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "HEAD~1..HEAD", "auto", "")
+		_, _, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "HEAD~1..HEAD", "auto", "")
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf("expected ErrTrustBoundary for implicit CWD with diff, got: %v", err)
 		}
@@ -355,7 +358,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, resolvedTargets, _, resolvedMode, err := srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "", "auto", "")
+		_, resolvedTargets, _, resolvedMode, _, err := srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "", "auto", "")
 		if err != nil {
 			t.Fatalf("expected BAR auto spec review to succeed when CWD is outside --root, got: %v", err)
 		}
@@ -375,7 +378,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "   \t  ", "auto", "")
+		_, _, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{specFile}, nil, "   \t  ", "auto", "")
 		if err != nil {
 			t.Fatalf("expected whitespace-only diff not to trigger implicit-CWD guard, got: %v", err)
 		}
@@ -395,7 +398,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, _, _, resolvedMode, err := srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "code")
+		_, _, _, resolvedMode, _, err := srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "code")
 		if err != nil {
 			t.Fatalf("kind=code with .go target inside allowlist and no repo expected no error, got: %v", err)
 		}
@@ -403,7 +406,7 @@ func TestResolveAndCheckStagePathsOrderingAndImplicitCWD(t *testing.T) {
 			t.Fatalf("kind=code resolvedMode = %q, want %q", resolvedMode, evidence.ModeBAR)
 		}
 
-		_, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "auto")
+		_, _, _, _, _, err = srv.resolveAndCheckStagePaths("", []string{codeFile}, nil, "", "auto", "auto")
 		if !errors.Is(err, secerr.ErrTrustBoundary) {
 			t.Fatalf("kind=auto with .go target inside allowlist, no repo, and CWD outside allowlist expected ErrTrustBoundary, got: %v", err)
 		}
@@ -463,4 +466,292 @@ func TestRootAllowlistRootPolicy(t *testing.T) {
 	if pol2.Roots[0] != c1 {
 		t.Fatalf("RootPolicy() did not clone Roots: got %q, want %q", pol2.Roots[0], c1)
 	}
+}
+
+func TestRootAllowlistAllowedRootsHint_SevenRootsCapAndSanitization(t *testing.T) {
+	base := t.TempDir()
+	rawDirs := make([]string, 7)
+	canonDirs := make([]string, 7)
+	// Create in unsorted order to verify deterministic lexicographical sorting.
+	names := []string{"root-g", "root-b", "root-f", "root-a", "root-e", "root-c", "root-d"}
+	for i, name := range names {
+		d := filepath.Join(base, name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rawDirs[i] = d
+		c, err := evidence.CanonicalizePath(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonDirs[i] = c
+	}
+
+	al, err := ParseRoots(rawDirs)
+	if err != nil {
+		t.Fatalf("ParseRoots failed: %v", err)
+	}
+
+	hint := al.AllowedRootsHint()
+	sort.Strings(canonDirs)
+
+	if !strings.Contains(hint, "move or reference files inside an allowed --root directory") {
+		t.Fatalf("hint missing base guidance: %q", hint)
+	}
+	if !strings.Contains(hint, "allowed roots: ") {
+		t.Fatalf("hint missing allowed roots prefix: %q", hint)
+	}
+	if !strings.Contains(hint, "(+2 more)") {
+		t.Fatalf("hint missing (+2 more) suffix for 7 roots: %q", hint)
+	}
+
+	// First 5 sorted roots must appear in order, quoted with %q; 6th and 7th must NOT appear.
+	prevIdx := -1
+	for i := 0; i < 5; i++ {
+		q := strconv.Quote(canonDirs[i])
+		idx := strings.Index(hint, q)
+		if idx < 0 {
+			t.Fatalf("hint missing sorted root[%d] %s: %q", i, q, hint)
+		}
+		if idx <= prevIdx {
+			t.Fatalf("hint roots not sorted lexicographically: %s appeared before previous root in %q", q, hint)
+		}
+		prevIdx = idx
+	}
+	for i := 5; i < 7; i++ {
+		if strings.Contains(hint, canonDirs[i]) {
+			t.Fatalf("hint must cap at 5 roots, but included root[%d] %q in %q", i, canonDirs[i], hint)
+		}
+	}
+
+	// Newline / control / U+2028 sanitization in root entry.
+	hostileAL := &RootAllowlist{
+		roots: []rootEntry{
+			{canonRoot: "/tmp/evil\n## Injected\r\u2028root"},
+		},
+	}
+	sanitized := hostileAL.AllowedRootsHint()
+	if strings.ContainsAny(sanitized, "\r\n\u2028\u2029") {
+		t.Fatalf("AllowedRootsHint must be single-line sanitized, got %q", sanitized)
+	}
+	if strings.Contains(sanitized, `\n`) || strings.Contains(sanitized, `\r`) {
+		t.Fatalf("AllowedRootsHint should strip control/newline runes before quoting, got %q", sanitized)
+	}
+}
+
+// TestResolveAndCheckStagePaths_RepoRelativeTargetsRulesTraversalSymlinkAndHint
+// runs serially (no t.Parallel) because it mutates process CWD.
+func TestResolveAndCheckStagePaths_RepoRelativeTargetsRulesTraversalSymlinkAndHint(t *testing.T) {
+	base := t.TempDir()
+	allowedRoot := filepath.Join(base, "allowed")
+	worktree := filepath.Join(allowedRoot, "worktree")
+	cwdDir := filepath.Join(base, "outside-cwd")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{
+		filepath.Join(worktree, "docs"),
+		cwdDir,
+		outsideDir,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	targetFile := filepath.Join(worktree, "docs", "plan.md")
+	ruleFile := filepath.Join(worktree, "docs", "rulings.md")
+	outsideSecret := filepath.Join(outsideDir, "secret.md")
+	outsideCWDOnly := filepath.Join(cwdDir, "cwd-secret.md")
+	for p, body := range map[string]string{
+		targetFile:     "# Plan\nWORKTREE_PLAN\n",
+		ruleFile:       "# Rulings\nWORKTREE_RULE\n",
+		outsideSecret:  "TOP_SECRET\n",
+		outsideCWDOnly: "CWD_OUTSIDE_SECRET\n",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	fb := &modeTrackingBackend{modeToReturn: evidence.ModeCAR}
+	srv, err := NewServer(Config{Roots: []string{allowedRoot}}, fb, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canonRoot, err := evidence.CanonicalizePath(allowedRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonWorktree, err := evidence.CanonicalizePath(worktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonTarget, err := evidence.CanonicalizePath(targetFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonRule, err := evidence.CanonicalizePath(ruleFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Repo-relative targets AND rules resolve cleanly and forward canonical absolute paths.
+	t.Run("repo_relative_targets_and_rules_resolve_canonical", func(t *testing.T) {
+		gotRepo, gotTargets, gotRules, _, gotWarns, err := srv.resolveAndCheckStagePaths(
+			worktree,
+			[]string{"docs/plan.md"},
+			[]string{"docs/rulings.md"},
+			"", "car", "",
+		)
+		if err != nil {
+			t.Fatalf("resolveAndCheckStagePaths failed: %v", err)
+		}
+		if gotRepo != canonWorktree {
+			t.Fatalf("resolvedRepo = %q, want %q", gotRepo, canonWorktree)
+		}
+		if len(gotTargets) != 1 || gotTargets[0] != canonTarget {
+			t.Fatalf("resolvedTargets = %v, want [%q]", gotTargets, canonTarget)
+		}
+		if len(gotRules) != 1 || gotRules[0] != canonRule {
+			t.Fatalf("resolvedRules = %v, want [%q]", gotRules, canonRule)
+		}
+		if len(gotWarns) != 0 {
+			t.Fatalf("unexpected fallback warnings: %v", gotWarns)
+		}
+	})
+
+	// 2. Lexical traversal in targets AND rules fails closed with ErrTrustBoundary + allowed roots hint + raw -> repoJoined.
+	t.Run("lexical_traversal_targets_and_rules_blocked_with_hint", func(t *testing.T) {
+		_, _, _, _, _, err := srv.resolveAndCheckStagePaths(
+			worktree,
+			[]string{"../../outside/secret.md"},
+			[]string{"../../outside/secret.md"},
+			"", "car", "",
+		)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("expected ErrTrustBoundary, got: %v", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, strconv.Quote(canonRoot)) {
+			t.Fatalf("ErrTrustBoundary missing quoted allowed root %s: %s", strconv.Quote(canonRoot), msg)
+		}
+		if !strings.Contains(msg, "->") {
+			t.Fatalf("ErrTrustBoundary missing raw -> repoJoined detail: %s", msg)
+		}
+		if !strings.Contains(msg, "rules[0]") || !strings.Contains(msg, "targets[0]") {
+			t.Fatalf("ErrTrustBoundary should report both targets[0] and rules[0]: %s", msg)
+		}
+	})
+
+	// 3. Real symlink escape <worktree>/docs/evil.md -> <outside>/secret.md fails closed with ErrTrustBoundary.
+	// NEVER skipped on Linux; only skip on Windows if os.Symlink fails due to privilege restrictions.
+	t.Run("symlink_escape_target_and_rule_blocked", func(t *testing.T) {
+		evilLink := filepath.Join(worktree, "docs", "evil.md")
+		if err := os.Symlink(outsideSecret, evilLink); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("skipping file symlink test on Windows without symlink privilege: %v", err)
+			}
+			t.Fatalf("os.Symlink failed on %s: %v", runtime.GOOS, err)
+		}
+		t.Cleanup(func() { _ = os.Remove(evilLink) })
+
+		for _, tc := range []struct {
+			name    string
+			targets []string
+			rules   []string
+		}{
+			{"target_symlink", []string{"docs/evil.md"}, nil},
+			{"rule_symlink", []string{"docs/plan.md"}, []string{"docs/evil.md"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, _, _, _, err := srv.resolveAndCheckStagePaths(worktree, tc.targets, tc.rules, "", "car", "")
+				if !errors.Is(err, secerr.ErrTrustBoundary) {
+					t.Fatalf("%s: expected ErrTrustBoundary, got: %v", tc.name, err)
+				}
+				if strings.Contains(err.Error(), outsideDir) {
+					t.Fatalf("%s: error leaked outside symlink target %q: %v", tc.name, outsideDir, err)
+				}
+			})
+		}
+	})
+
+	// 4. Outside-root rules path emits ErrTrustBoundary with %q-quoted allowed roots hint.
+	t.Run("outside_root_rule_includes_allowed_roots_hint", func(t *testing.T) {
+		_, _, _, _, _, err := srv.resolveAndCheckStagePaths(
+			worktree,
+			[]string{"docs/plan.md"},
+			[]string{outsideSecret},
+			"", "car", "",
+		)
+		if !errors.Is(err, secerr.ErrTrustBoundary) {
+			t.Fatalf("expected ErrTrustBoundary, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("allowed roots: %s", strconv.Quote(canonRoot))) {
+			t.Fatalf("expected allowed roots hint with %s, got: %v", strconv.Quote(canonRoot), err)
+		}
+	})
+
+	// 5. No outside-root CWD existence oracle (A-014 & A-004):
+	// When CWD is outside --root, an existing CWD-only file and a missing file must NOT
+	// leak whether the CWD-only file exists outside --root.
+	t.Run("no_outside_root_cwd_existence_oracle", func(t *testing.T) {
+		_, _, _, _, _, errExisting := srv.resolveAndCheckStagePaths(worktree, []string{"cwd-secret.md"}, nil, "", "car", "")
+		_, _, _, _, _, errMissing := srv.resolveAndCheckStagePaths(worktree, []string{"cwd-nonexistent.md"}, nil, "", "car", "")
+		if !errors.Is(errExisting, secerr.ErrValidation) || !errors.Is(errMissing, secerr.ErrValidation) {
+			t.Fatalf("expected both to fail uniformly with ErrValidation (repo-joined missing), got existing=%v missing=%v", errExisting, errMissing)
+		}
+		if strings.Contains(errExisting.Error(), cwdDir) {
+			t.Fatalf("error leaked outside CWD path %q: %v", cwdDir, errExisting)
+		}
+		normExisting := strings.ReplaceAll(errExisting.Error(), "cwd-secret.md", "<FILE>")
+		normMissing := strings.ReplaceAll(errMissing.Error(), "cwd-nonexistent.md", "<FILE>")
+		if normExisting != normMissing {
+			t.Fatalf("outside-root CWD existence oracle: errors differ after normalizing filename:\n existing: %s\n  missing: %s", normExisting, normMissing)
+		}
+
+		// A-004: When CWD is INSIDE --root and contains a matching relative file,
+		// a repoJoined path that lexically escapes --root MUST still fail closed with
+		// ErrTrustBoundary BEFORE os.Lstat or CWD fallback, regardless of whether the
+		// outside-root target exists.
+		inRootCWD := filepath.Join(allowedRoot, "deep", "nested", "cwd")
+		inRootFallbackDir := filepath.Join(allowedRoot, "deep", "outside")
+		for _, d := range []string{inRootCWD, inRootFallbackDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, name := range []string{"secret.md", "absent.md"} {
+			if err := os.WriteFile(filepath.Join(inRootFallbackDir, name), []byte("IN_ROOT_CWD_FALLBACK\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prevWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(inRootCWD); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(prevWD) })
+
+		_, _, _, _, _, errOutExist := srv.resolveAndCheckStagePaths(worktree, []string{"../../outside/secret.md"}, nil, "", "car", "")
+		_, _, _, _, _, errOutMissing := srv.resolveAndCheckStagePaths(worktree, []string{"../../outside/absent.md"}, nil, "", "car", "")
+		if !errors.Is(errOutExist, secerr.ErrTrustBoundary) || !errors.Is(errOutMissing, secerr.ErrTrustBoundary) {
+			t.Fatalf("expected both outside-root repoJoined paths to fail with ErrTrustBoundary (even with in-root CWD fallback), got existing=%v missing=%v", errOutExist, errOutMissing)
+		}
+		normOutExist := strings.ReplaceAll(errOutExist.Error(), "secret.md", "<FILE>")
+		normOutMissing := strings.ReplaceAll(errOutMissing.Error(), "absent.md", "<FILE>")
+		if normOutExist != normOutMissing {
+			t.Fatalf("in-root CWD fallback existence oracle: errors differ after normalizing filename:\n existing: %s\n  missing: %s", normOutExist, normOutMissing)
+		}
+	})
 }

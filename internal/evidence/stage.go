@@ -519,32 +519,50 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 		}
 	}
 
-	matchedDirs := make(map[string]struct{})
-	tier1Set := make(map[string]struct{})
+	matchedTouchedDirs := make(map[string]struct{})
+	focusDirMatchedDirs := make(map[string]struct{})
+	diffSet := make(map[string]struct{})
+	focusExactSet := make(map[string]struct{})
+	focusDirCandidateSet := make(map[string]struct{})
 	tier2Set := make(map[string]struct{})
 	pass1Handled := make(map[string]struct{})
 	citedMatchedCount := 0
 	hitMatchedCap := false
 
-	// Pass 1: Tier 1 (diff + explicit focus_paths) and exact target-cited file matches
-	// so exact file citations are never starved by a broad cited directory expansion.
+	// Pass 1: Role-based pre-classification for Tier 1a (diff), Tier 1b (exact focus_paths),
+	// exact target-cited file matches (Tier 2), and directory-prefix focus_paths candidates
+	// (Tier 1c, assigned after Tier 2 and Tier 4a so cited files & same-package tests inside
+	// a broad focus dir are never absorbed into Tier 1c).
 	for _, relSlash := range walked {
 		isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
 		_, isDiff := s.touchedFiles[relSlash]
 
-		isFocus := false
+		isFocusExact := false
 		if len(s.focusKeys) > 0 {
+			_, isFocusExact = s.focusKeys[relSlash]
 			if _, ok := matchesKeyOrAncestor(relSlash, s.focusKeys); ok {
-				isFocus = true
 				markMatchedFocus(relSlash)
+				if !isFocusExact {
+					focusDirMatchedDirs[path.Dir(relSlash)] = struct{}{}
+					if !isContextFile {
+						focusDirCandidateSet[relSlash] = struct{}{}
+					}
+				}
 			}
 		}
 
-		if isDiff || isFocus {
+		if isDiff {
 			pass1Handled[relSlash] = struct{}{}
-			matchedDirs[path.Dir(relSlash)] = struct{}{}
+			matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
+			diffSet[relSlash] = struct{}{}
+			continue
+		}
+
+		if isFocusExact {
+			pass1Handled[relSlash] = struct{}{}
+			matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
 			if !isContextFile {
-				tier1Set[relSlash] = struct{}{}
+				focusExactSet[relSlash] = struct{}{}
 			}
 			continue
 		}
@@ -553,12 +571,12 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			if _, ok := s.citedFileKeys[relSlash]; ok {
 				pass1Handled[relSlash] = struct{}{}
 				if isContextFile {
-					matchedDirs[path.Dir(relSlash)] = struct{}{}
+					matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
 				} else if !isRepoDocPath(relSlash) {
 					if citedMatchedCount < maxMatchedCitedFiles {
 						tier2Set[relSlash] = struct{}{}
 						citedMatchedCount++
-						matchedDirs[path.Dir(relSlash)] = struct{}{}
+						matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
 					} else {
 						hitMatchedCap = true
 					}
@@ -578,12 +596,12 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			}
 			isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
 			if isContextFile {
-				matchedDirs[path.Dir(relSlash)] = struct{}{}
+				matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
 			} else if !isRepoDocPath(relSlash) {
 				if citedMatchedCount < maxMatchedCitedFiles {
 					tier2Set[relSlash] = struct{}{}
 					citedMatchedCount++
-					matchedDirs[path.Dir(relSlash)] = struct{}{}
+					matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
 				} else {
 					hitMatchedCap = true
 				}
@@ -602,20 +620,21 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 		)
 	}
 
-	// Derive effectiveTouchedDirs and contextPriorityDirs strictly from existing
-	// diff/explicit-target dirs plus post-walk matched files so unmatched keys
-	// never pollute touchedDirs or contextPriorityDirs.
-	effectiveTouchedDirs := make(map[string]struct{}, len(s.touchedDirs)+len(matchedDirs))
+	// Derive effectiveTouchedDirs strictly from diff/explicit-target dirs plus
+	// matched diff/focusExact/cited dirs (NOT broad focusDir dirs, so focusDir
+	// files are not misclassified as touched-dir siblings). Derive
+	// contextPriorityDirs from both effectiveTouchedDirs and focusDirMatchedDirs.
+	effectiveTouchedDirs := make(map[string]struct{}, len(s.touchedDirs)+len(matchedTouchedDirs))
 	for td := range s.touchedDirs {
 		effectiveTouchedDirs[td] = struct{}{}
 	}
-	for md := range matchedDirs {
+	for md := range matchedTouchedDirs {
 		effectiveTouchedDirs[md] = struct{}{}
 	}
 
 	contextPriorityDirs := map[string]struct{}{".": {}}
-	for td := range effectiveTouchedDirs {
-		cur := td
+	addAncestors := func(dir string) {
+		cur := dir
 		for cur != "" && cur != "." && cur != "/" {
 			contextPriorityDirs[cur] = struct{}{}
 			next := path.Dir(cur)
@@ -625,64 +644,81 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			cur = next
 		}
 	}
+	for td := range effectiveTouchedDirs {
+		addAncestors(td)
+	}
+	for fd := range focusDirMatchedDirs {
+		addAncestors(fd)
+	}
 
 	var (
-		diffAndFocusFiles        []string
-		targetCitedFiles         []string
-		priorityContext          []string
-		touchedDirSourceSiblings []string
-		otherContext             []string
-		otherSourceFiles         []string
-		otherDocFiles            []string
+		diffFiles               []string
+		focusExactFiles         []string
+		focusDirFiles           []string
+		targetCitedFiles        []string
+		priorityContext         []string
+		touchedDirCodeSiblings  []string
+		touchedDirAssetSiblings []string
+		otherContext            []string
+		otherSourceFiles        []string
+		otherDocFiles           []string
 	)
 
+	// Role-based deduplicated tier assignment: every file enters at most ONE tier.
+	// Tier 2 (targetCitedFiles) and Tier 4a (touchedDirCodeSiblings) are assigned
+	// BEFORE Tier 1c (focusDirFiles) so cited files and same-package tests/testdata
+	// inside a broad focus_paths directory are never absorbed into Tier 1c.
 	for _, relSlash := range walked {
 		isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
 		dir := path.Dir(relSlash)
-		if isContextFile {
+		_, inTouchedDir := effectiveTouchedDirs[dir]
+
+		switch {
+		case hasKey(diffSet, relSlash):
+			diffFiles = append(diffFiles, relSlash)
+		case isContextFile:
 			if _, ok := contextPriorityDirs[dir]; ok {
 				priorityContext = append(priorityContext, relSlash)
 			} else {
 				otherContext = append(otherContext, relSlash)
 			}
-		} else if _, ok := tier1Set[relSlash]; ok {
-			diffAndFocusFiles = append(diffAndFocusFiles, relSlash)
-		} else if _, ok := tier2Set[relSlash]; ok {
+		case hasKey(focusExactSet, relSlash):
+			focusExactFiles = append(focusExactFiles, relSlash)
+		case hasKey(tier2Set, relSlash):
 			targetCitedFiles = append(targetCitedFiles, relSlash)
-		} else if isRepoDocPath(relSlash) {
+		case isInTouchedDirTestdata(relSlash, effectiveTouchedDirs) || (inTouchedDir && !isRepoDocPath(relSlash) && isTouchedDirCodeOrTestFile(relSlash)):
+			touchedDirCodeSiblings = append(touchedDirCodeSiblings, relSlash)
+		case hasKey(focusDirCandidateSet, relSlash):
+			focusDirFiles = append(focusDirFiles, relSlash)
+		case isRepoDocPath(relSlash):
 			otherDocFiles = append(otherDocFiles, relSlash)
-		} else if _, ok := effectiveTouchedDirs[dir]; ok {
-			touchedDirSourceSiblings = append(touchedDirSourceSiblings, relSlash)
-		} else {
+		case inTouchedDir:
+			touchedDirAssetSiblings = append(touchedDirAssetSiblings, relSlash)
+		default:
 			otherSourceFiles = append(otherSourceFiles, relSlash)
 		}
 	}
 
-	type tier struct {
-		role  string
-		files []string
-	}
-	tiers := []tier{
-		{RoleRepo, diffAndFocusFiles},
-		{RoleRepo, targetCitedFiles},
-		{RoleContext, priorityContext},
-		{RoleRepo, touchedDirSourceSiblings},
-		{RoleContext, otherContext},
-		{RoleRepo, otherSourceFiles},
-		{RoleRepo, otherDocFiles},
-	}
+	stagedSet := make(map[string]struct{}, len(walked))
+	unstageableSet := make(map[string]struct{})
+	capReached := false
 
-	for _, t := range tiers {
-		for _, relSlash := range t.files {
+	stageTier := func(role string, files []string) error {
+		if capReached || len(files) == 0 {
+			return nil
+		}
+		for _, relSlash := range files {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			data, err := ReadContainedFile(repoRootFS, filepath.FromSlash(relSlash), s.caps.MaxFileBytes)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
+					unstageableSet[relSlash] = struct{}{}
 					continue
 				}
 				if errors.Is(err, secerr.ErrValidation) {
+					unstageableSet[relSlash] = struct{}{}
 					s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
 						Path:   relSlash,
 						Reason: "exceeds max_file_bytes",
@@ -690,6 +726,7 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 					continue
 				}
 				if errors.Is(err, secerr.ErrIsolation) {
+					unstageableSet[relSlash] = struct{}{}
 					s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
 						Path:   relSlash,
 						Reason: "containment check failed",
@@ -699,6 +736,7 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 				return err
 			}
 			if IsBinary(data) {
+				unstageableSet[relSlash] = struct{}{}
 				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
 					Path:   relSlash,
 					Reason: "binary file",
@@ -706,14 +744,108 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 				continue
 			}
 
-			_, err = s.writeStagedFile("repo/"+relSlash, t.role, data, false)
+			fileRole := role
+			if fileRole == RoleRepo && strings.EqualFold(path.Base(relSlash), "context.md") {
+				fileRole = RoleContext
+			}
+			written, err := s.writeStagedFile("repo/"+relSlash, fileRole, data, false)
 			if errors.Is(err, errSurroundingCapReached) {
+				capReached = true
 				return nil
 			}
 			if err != nil {
 				return err
 			}
+			if !written {
+				unstageableSet[relSlash] = struct{}{}
+				continue
+			}
+			stagedSet[relSlash] = struct{}{}
 		}
+		return nil
+	}
+
+	// Staging order:
+	// 1a (diffFiles) -> 1b (focusExactFiles) -> 1c (focusDirFiles, with floor-rounded
+	// 60/40 reserve for Tiers 2 & 4a) -> 2 (targetCitedFiles) -> 3 (priorityContext) ->
+	// 4a (touchedDirCodeSiblings) -> backfill leftover focusDirFiles ->
+	// 4b (touchedDirAssetSiblings) -> 5 (otherContext) -> 6 (otherSourceFiles) -> 7 (otherDocFiles).
+	if err := stageTier(RoleRepo, diffFiles); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, focusExactFiles); err != nil {
+		return err
+	}
+
+	initialFocusDir := focusDirFiles
+	var backfillFocusDir []string
+	if !capReached && len(focusDirFiles) > 0 {
+		remainingSlots := s.caps.MaxStagedFiles - len(s.manifest.StagedFiles)
+		hasTier2Or4a := len(targetCitedFiles) > 0 || len(touchedDirCodeSiblings) > 0
+		reserveCandidates := len(targetCitedFiles) + len(priorityContext) + len(touchedDirCodeSiblings)
+		if hasTier2Or4a && remainingSlots > 0 {
+			reserve := remainingSlots - (remainingSlots*60)/100
+			if reserve > reserveCandidates {
+				reserve = reserveCandidates
+			}
+			initialLimit := remainingSlots - reserve
+			if len(focusDirFiles) > initialLimit {
+				initialFocusDir = focusDirFiles[:initialLimit]
+				backfillFocusDir = focusDirFiles[initialLimit:]
+			}
+		}
+	}
+
+	if err := stageTier(RoleRepo, initialFocusDir); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, targetCitedFiles); err != nil {
+		return err
+	}
+	if err := stageTier(RoleContext, priorityContext); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, touchedDirCodeSiblings); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, backfillFocusDir); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, touchedDirAssetSiblings); err != nil {
+		return err
+	}
+	if err := stageTier(RoleContext, otherContext); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, otherSourceFiles); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, otherDocFiles); err != nil {
+		return err
+	}
+
+	// Post-loop bounded dropped-priority warning (covers both file-count and byte caps).
+	collectDropped := func(files []string) []string {
+		var dropped []string
+		for _, f := range files {
+			if _, ok := stagedSet[f]; ok {
+				continue
+			}
+			if _, ok := unstageableSet[f]; ok {
+				continue
+			}
+			dropped = append(dropped, f)
+		}
+		return dropped
+	}
+	if warn := formatDroppedPriorityWarning(droppedPriorityTiers{
+		diff:         collectDropped(diffFiles),
+		focusExact:   collectDropped(focusExactFiles),
+		focusDir:     collectDropped(focusDirFiles),
+		cited:        collectDropped(targetCitedFiles),
+		touchedTests: collectDropped(touchedDirCodeSiblings),
+	}); warn != "" {
+		s.manifest.Warnings = append(s.manifest.Warnings, warn)
 	}
 
 	return nil
@@ -1058,6 +1190,122 @@ func isRepoDocPath(relSlash string) bool {
 	default:
 		return false
 	}
+}
+
+func hasKey(m map[string]struct{}, k string) bool {
+	_, ok := m[k]
+	return ok
+}
+
+// isTouchedDirCodeOrTestFile reports whether relSlash is a source code, build,
+// test, or golden fixture file that belongs in Tier 4a (touchedDirCodeSiblings)
+// when located in a touched directory. Unlisted non-code assets (e.g. .template,
+// .html, .svg, .txt, .yaml, .json, .toml, .tmpl) outside <dir>/testdata/...
+// fall through to Tier 4b (touchedDirAssetSiblings).
+func isTouchedDirCodeOrTestFile(relSlash string) bool {
+	base := strings.ToLower(path.Base(relSlash))
+	switch base {
+	case "makefile", "dockerfile", "justfile", "go.mod", "cargo.toml":
+		return true
+	}
+	ext := strings.ToLower(path.Ext(base))
+	if ext == ".golden" {
+		return true
+	}
+	stem := strings.TrimSuffix(base, ext)
+	if strings.HasSuffix(stem, "_test") && ext != "" {
+		return true
+	}
+	switch ext {
+	case ".go", ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".java",
+		".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".cs", ".rb", ".php",
+		".swift", ".kt", ".kts", ".sh", ".bash", ".zsh", ".ps1", ".lua",
+		".zig", ".ex", ".exs", ".erl", ".hs", ".ml", ".scala", ".dart",
+		".vue", ".svelte", ".proto", ".graphql", ".gql", ".sql":
+		return true
+	default:
+		return false
+	}
+}
+
+// isInTouchedDirTestdata reports whether relSlash is inside <dir>/testdata/...
+// (including nested subdirectories) for any dir in touchedDirs.
+func isInTouchedDirTestdata(relSlash string, touchedDirs map[string]struct{}) bool {
+	if len(touchedDirs) == 0 || relSlash == "" || relSlash == "." {
+		return false
+	}
+	for cur := path.Dir(relSlash); cur != "" && cur != "." && cur != "/"; {
+		if path.Base(cur) == "testdata" {
+			parent := path.Dir(cur)
+			if _, ok := touchedDirs[parent]; ok {
+				return true
+			}
+		}
+		next := path.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return false
+}
+
+type droppedPriorityTiers struct {
+	diff         []string
+	focusExact   []string
+	focusDir     []string
+	cited        []string
+	touchedTests []string
+}
+
+// formatDroppedPriorityWarning formats ONE bounded, single-line warning when
+// staging caps drop prioritized files across diff, focus_exact, focus_dir,
+// cited, and touched_tests tiers.
+func formatDroppedPriorityWarning(d droppedPriorityTiers) string {
+	const maxSamplePaths = 5
+
+	type bucket struct {
+		label string
+		paths []string
+	}
+	buckets := []bucket{
+		{"diff", d.diff},
+		{"focus_exact", d.focusExact},
+		{"focus_dir", d.focusDir},
+		{"cited", d.cited},
+		{"touched_tests", d.touchedTests},
+	}
+
+	total := 0
+	var counts []string
+	samples := make([]string, 0, maxSamplePaths)
+	for _, b := range buckets {
+		if len(b.paths) == 0 {
+			continue
+		}
+		total += len(b.paths)
+		counts = append(counts, fmt.Sprintf("%s=%d", b.label, len(b.paths)))
+		for _, p := range b.paths {
+			if len(samples) < maxSamplePaths {
+				samples = append(samples, strconv.Quote(p))
+			}
+		}
+	}
+	if total == 0 {
+		return ""
+	}
+
+	sampleList := strings.Join(samples, ", ")
+	if extra := total - len(samples); extra > 0 {
+		sampleList += fmt.Sprintf(" (+%d more)", extra)
+	}
+
+	return fmt.Sprintf(
+		"staging caps dropped %d prioritized file(s) (%s): %s; narrow focus_paths or split the diff",
+		total,
+		strings.Join(counts, ", "),
+		sampleList,
+	)
 }
 
 // sanitizeDisplayPath collapses control characters (including \r, \n, ASCII

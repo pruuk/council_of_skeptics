@@ -12,6 +12,14 @@ activation_signals:
   - user experience
   - accessibility
   - a11y
+  - aria
+  - aria-label
+  - button
+  - buttons
+  - menu
+  - menus
+  - ui label
+  - ui labels
   - onboarding
   - error message
   - help text

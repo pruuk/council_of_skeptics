@@ -141,6 +141,13 @@ func itemHeadline(item review.AdjudicatedItem, aliases map[string]string) string
 	return review.SanitizeSingleLineRunes(RewriteRuleAliases(raw, aliases), review.MaxTitleRunes)
 }
 
+func sanitizePanelSnapshotField(s string, stripBackticks bool) string {
+	if stripBackticks {
+		s = strings.ReplaceAll(s, "`", "")
+	}
+	return review.SanitizeSingleLineRunes(s, maxSingleLineDisplayRunes)
+}
+
 func formatSourceIDs(ids []string, charters map[string]string) string {
 	formatted := make([]string, len(ids))
 	for i, id := range ids {
@@ -259,6 +266,16 @@ func RenderMarkdown(res review.Result) string {
 		b.WriteString("\n### Warnings\n")
 		for _, w := range norm.Warnings {
 			fmt.Fprintf(&b, "- %s\n", w)
+		}
+	}
+
+	if len(norm.CoverageAudit.CharterCoverage) > 0 {
+		b.WriteString("\n## Panel Snapshot\n\n")
+		for _, c := range norm.CoverageAudit.CharterCoverage {
+			charterID := sanitizePanelSnapshotField(c.CharterID, true)
+			status := sanitizePanelSnapshotField(string(c.Status), true)
+			notes := review.SanitizeSingleLineRunes(RewriteRuleAliases(c.Notes, norm.RuleAliases), maxSingleLineDisplayRunes)
+			fmt.Fprintf(&b, "- **%s** (`%s`): %s\n", charterID, status, notes)
 		}
 	}
 

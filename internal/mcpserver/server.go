@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -296,7 +297,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 		return preparedReview{}, err
 	}
 
-	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode, in.Kind)
+	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, fallbackWarnings, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode, in.Kind)
 	if err != nil {
 		return preparedReview{}, err
 	}
@@ -329,6 +330,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 			Lite:            in.Lite,
 			AccessPolicy:    review.AccessPolicy(in.Access),
 			RootPolicy:      s.allowlist.RootPolicy(),
+			InitialWarnings: fallbackWarnings,
 		},
 		includeJSON:  in.IncludeJSON,
 		reportRoot:   reportRoot,
@@ -436,7 +438,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 		return toolErrorResult(err)
 	}
 
-	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode, in.Kind)
+	resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, fallbackWarnings, err := s.resolveAndCheckStagePaths(in.Repo, in.Targets, in.Rules, in.Diff, in.Mode, in.Kind)
 	if err != nil {
 		return toolErrorResult(err)
 	}
@@ -462,6 +464,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 		Lite:            in.Lite,
 		AccessPolicy:    review.AccessPolicy(in.Access),
 		RootPolicy:      s.allowlist.RootPolicy(),
+		InitialWarnings: fallbackWarnings,
 	}, s.stderr)
 	if err != nil {
 		return toolErrorResult(err)
@@ -607,17 +610,18 @@ func validateCommonInputs(repo string, targets, rules, charters []string) error 
 	return nil
 }
 
-// resolveAndCheckStagePaths enforces --root allowlist containment and rewrites
-// all explicit host paths (repo, targets, rules) to canonical absolute paths
-// strictly BEFORE calling backend.ResolveEffectiveMode for the implicit-CWD guard.
-func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string, diff, mode, kind string) (string, []string, []string, string, error) {
-	if !s.allowlist.Active() {
-		return repo, targets, rules, mode, nil
-	}
-
+// resolveAndCheckStagePaths resolves repo-relative targets and rules (always,
+// even when --root is unset, so prep.req.Targets matches the repo-resolved path
+// for auto-save and downstream staging) and, when --root is active, enforces
+// allowlist containment and rewrites all explicit host paths to canonical
+// absolute paths strictly BEFORE calling backend.ResolveEffectiveMode for the
+// implicit-CWD guard.
+func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string, diff, mode, kind string) (string, []string, []string, string, []string, error) {
 	resolvedRepo := repo
 	resolvedMode := mode
+	repoValid := false
 	var violations []string
+	var fallbackWarnings []string
 	var firstValidationErr error
 	recordPathErr := func(label string, err error) {
 		if errors.Is(err, secerr.ErrTrustBoundary) {
@@ -631,20 +635,94 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 	}
 
 	if resolvedRepo != "" {
-		var err error
-		resolvedRepo, err = s.allowlist.ResolveAndCheck(resolvedRepo)
-		if err != nil {
-			recordPathErr("repo", err)
+		if s.allowlist.Active() {
+			canonRepo, err := s.allowlist.ResolveAndCheck(resolvedRepo)
+			if err != nil {
+				recordPathErr("repo", err)
+			} else {
+				resolvedRepo = canonRepo
+				repoValid = true
+			}
+		} else {
+			repoValid = true
 		}
+	}
+
+	checkStagePath := func(label, raw string) (string, bool) {
+		candidate := raw
+		usedCWDFallback := false
+		isRepoRel := repoValid && evidence.IsRelativePath(raw)
+		var repoJoined string
+		if isRepoRel {
+			repoJoined = filepath.Join(resolvedRepo, raw)
+			if s.allowlist.Active() {
+				// Pure lexical containment pre-check BEFORE os.Lstat or CWD fallback
+				// so a repo-joined path escaping --root cannot probe outside-root
+				// existence or fall back to an in-root CWD file.
+				if _, _, ok := s.allowlist.MatchContainedRoot(filepath.Clean(repoJoined)); !ok {
+					violations = append(violations, fmt.Sprintf(
+						"%s: path %q -> %q is outside configured --root allowlist",
+						label, raw, repoJoined,
+					))
+					return "", false
+				}
+			}
+			candidate, usedCWDFallback = evidence.ResolveRepoRelativePath(resolvedRepo, raw)
+		}
+
+		if !s.allowlist.Active() {
+			if isRepoRel {
+				if absCand, err := filepath.Abs(candidate); err == nil {
+					candidate = filepath.Clean(absCand)
+				}
+			}
+			if usedCWDFallback {
+				fallbackWarnings = append(fallbackWarnings, evidence.FormatCWDFallbackWarning(label, raw, resolvedRepo))
+			}
+			return candidate, true
+		}
+
+		canon, err := s.allowlist.ResolveAndCheck(candidate)
+		if err != nil {
+			// A-014: When a relative path fell back to a CWD file outside --root,
+			// reject the CWD fallback and check repoJoined instead so an outside-root
+			// CWD file cannot act as an existence oracle.
+			if isRepoRel && usedCWDFallback && errors.Is(err, secerr.ErrTrustBoundary) {
+				_, repoErr := s.allowlist.ResolveAndCheck(repoJoined)
+				if repoErr != nil {
+					if errors.Is(repoErr, secerr.ErrTrustBoundary) {
+						violations = append(violations, fmt.Sprintf(
+							"%s: path %q -> %q is outside configured --root allowlist",
+							label, raw, repoJoined,
+						))
+						return "", false
+					}
+					recordPathErr(label, repoErr)
+					return "", false
+				}
+			}
+			if errors.Is(err, secerr.ErrTrustBoundary) && isRepoRel {
+				violations = append(violations, fmt.Sprintf(
+					"%s: path %q -> %q is outside configured --root allowlist",
+					label, raw, repoJoined,
+				))
+				return "", false
+			}
+			recordPathErr(label, err)
+			return "", false
+		}
+		if usedCWDFallback {
+			fallbackWarnings = append(fallbackWarnings, evidence.FormatCWDFallbackWarning(label, raw, resolvedRepo))
+		}
+		return canon, true
 	}
 
 	var resolvedTargets []string
 	if len(targets) > 0 {
 		resolvedTargets = make([]string, len(targets))
 		for i, t := range targets {
-			canon, err := s.allowlist.ResolveAndCheck(t)
-			if err != nil {
-				recordPathErr(fmt.Sprintf("targets[%d]", i), err)
+			canon, ok := checkStagePath(fmt.Sprintf("targets[%d]", i), t)
+			if !ok {
 				continue
 			}
 			resolvedTargets[i] = canon
@@ -655,24 +733,27 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 	if len(rules) > 0 {
 		resolvedRules = make([]string, len(rules))
 		for i, r := range rules {
-			canon, err := s.allowlist.ResolveAndCheck(r)
-			if err != nil {
-				recordPathErr(fmt.Sprintf("rules[%d]", i), err)
+			canon, ok := checkStagePath(fmt.Sprintf("rules[%d]", i), r)
+			if !ok {
 				continue
 			}
 			resolvedRules[i] = canon
 		}
 	}
 
+	if !s.allowlist.Active() {
+		return resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, fallbackWarnings, nil
+	}
+
 	if len(violations) > 0 {
-		return "", nil, nil, "", secerr.FormatTrustBoundaryViolations(
+		return "", nil, nil, "", nil, secerr.FormatTrustBoundaryViolations(
 			"path(s) outside configured --root allowlist",
 			violations,
-			"add the required directory to --root or move the target/worktree inside an allowed root",
+			s.allowlist.AllowedRootsHint(),
 		)
 	}
 	if firstValidationErr != nil {
-		return "", nil, nil, "", firstValidationErr
+		return "", nil, nil, "", nil, firstValidationErr
 	}
 
 	// Implicit-CWD guard: only after all explicit host paths have passed
@@ -689,7 +770,7 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 				DiffSpec:   diff,
 			})
 			if err != nil {
-				return "", nil, nil, "", err
+				return "", nil, nil, "", nil, err
 			}
 			needsCWD = effectiveMode == evidence.ModeCAR
 			if !needsCWD {
@@ -701,7 +782,7 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 		if needsCWD {
 			canonCWD, err := s.allowlist.ResolveAndCheck(".")
 			if err != nil {
-				return "", nil, nil, "", fmt.Errorf(
+				return "", nil, nil, "", nil, fmt.Errorf(
 					"%w: implicit current working directory is outside configured --root allowlist; pass an explicit repo inside --root (or mode \"bar\" for BAR spec reviews)",
 					secerr.ErrTrustBoundary,
 				)
@@ -710,7 +791,7 @@ func (s *Server) resolveAndCheckStagePaths(repo string, targets, rules []string,
 		}
 	}
 
-	return resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, nil
+	return resolvedRepo, resolvedTargets, resolvedRules, resolvedMode, fallbackWarnings, nil
 }
 
 func sectionBytesSchemaProperty() map[string]any {
@@ -730,7 +811,7 @@ func reviewInputSchema() map[string]any {
 			"targets": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Target file or directory paths to review.",
+				"description": "Target file or directory paths to review (relative paths resolve against repo first, then CWD).",
 			},
 			"repo": map[string]any{
 				"type":        "string",
@@ -743,7 +824,7 @@ func reviewInputSchema() map[string]any {
 			"rules": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Optional rule or convention file paths to include as review context. For CAR reviews of planned work, pass the plan or spec file path here so reviewers can verify intentional-by-plan behavior.",
+				"description": "Optional rule or convention file paths to include as review context (relative paths resolve against repo first, then CWD). For CAR reviews of planned work, pass the plan or spec file path here so reviewers can verify intentional-by-plan behavior.",
 			},
 			"focus_paths": map[string]any{
 				"type":        "array",
@@ -825,7 +906,7 @@ func estimateInputSchema() map[string]any {
 			"targets": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Target file or directory paths to estimate.",
+				"description": "Target file or directory paths to estimate (relative paths resolve against repo first, then CWD).",
 			},
 			"repo": map[string]any{
 				"type":        "string",
@@ -838,7 +919,7 @@ func estimateInputSchema() map[string]any {
 			"rules": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Optional rule or convention file paths.",
+				"description": "Optional rule or convention file paths (relative paths resolve against repo first, then CWD).",
 			},
 			"focus_paths": map[string]any{
 				"type":        "array",

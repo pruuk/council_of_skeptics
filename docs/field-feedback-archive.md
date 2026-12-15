@@ -650,3 +650,93 @@ Archived entries from `docs/field-feedback.md` that were triaged into the v3 roa
 - Suggested change: stage the files the diff's changed functions call (one hop) before
   surrounding repo files; `PlanStoragePull` is called from a changed file.
 **Resolution:** Fixed (M14: optional `report_dir` override; M13 5874810: `focus_paths`); Declined (v5 ruling: no one-hop AST call-graph staging per M13 §5).
+
+
+---
+
+# v7 Archived Entries (M17 & M18 — Dec 9–15, 2026)
+
+Archived entries from `docs/field-feedback.md` triaged into v7 (Epic `#23`: M17 `#24` and M18 `#25`).
+
+### 2026-12-14 · DOGMud · BAR rounds 2 and 3 · spec (follow unification, after round 1 above)
+- Build: 0.1.0-dev @ 54f7759
+- Call: same setup as round 1 (bar, spec, 6 charters, 15m); round 2 8m 37s, round 3 6m 47s.
+- Findings: round 2 15 + 7 concerns (12 accepted, 2 in part, 1 owner question, concerns checked against source); round 3 11 + 2 concerns + 1 observation (all accepted, A-009 in part).
+- Good: round 3 A-002/A-004 found that the step-mark design (added to answer round 1) broke at a round tick inside a one-second deferred move; the author confirmed it in world.go:928-945 and replaced the design. Round 2 A-005 surfaced a real owner question (flee with Followers off). The task line "owner rulings are binding; do not re-argue" worked: no finding re-argued a ruling, and round 3's A-014 adjudication itself rejected a recommendation that broke answer 8.
+- Pushback: round 2 A-008 asked for a repo-wide RemoveMob/AddMob grep guard; 14 non-test files call both today (summons, caravans, ferries), so it cannot be a grep; narrowed to charmed/companion loops. Round 3 A-009's adjacent `go <roomId>` test was wrong: that move is an ordinary walk (mobcommands/go.go:70-80), so followers do follow it.
+- Missed: round 2 missed the real trigger of its own n;n concern (Go's exit-message one-second re-run, usercommands/go.go:252-262) and the real risk in A-019 (schedules clearing a charmed mob's path); both found by the author's source checks.
+- Tool friction: each round reviews a spec that grew (463, 650, 800 lines); a "changes since the last round" mode that weights new text would cut repeat findings. Polling 5-6 calls per round.
+- Suggested change: accept a prior report as input so stage 4 can mark findings as new vs carried over, and say per round whether severity is trending down.
+**Resolution:** Declined (v7 ruling #3: no prior-report diff / "changes since last round" mode; heavy state/UX complexity, and binding-rulings lines in `task` already prevented re-arguing in rounds 2–3).
+
+### 2026-12-14 · DOGMud · BAR · spec (follow unification: one follow engine + a Followers setting)
+- Build: 0.1.0-dev @ 54f7759
+- Call: skeptics_start_review + get_review, mode bar, kind spec, provider claude, 6 charters (intent-requirements, ruleset-compliance, architecture-anti-sprawl, hostile-generalist, test-integrity, state-data-integrity), standard tier, timeout 15m; 8m 23s.
+- Findings: 16 findings + 7 concerns; 17 accepted, 3 accepted in part, 7 became owner questions, 0 pure noise.
+- Tool friction: `rules` refused a file in the session scratchpad (outside --root) with a trust_boundary error; I dropped it since the spec quotes the rulings. Polling took 6 calls.
+- Suggested change: let `rules` accept a file outside --root when it is only read as context (or say in the error which roots are allowed), and for BAR mark findings whose claim depends on code the reviewers could not see as "needs source check" rather than verified_source.
+**Resolution:** Fixed in part (M18: `ErrTrustBoundary` now lists up to 5 deterministically sorted, `%q`-quoted allowed `--root` directories with an actionable hint); Declined (v7 ruling #1: do not allow `rules` outside `--root`, preserving `--root` containment).
+
+### 2026-12-14 · CritBench · CAR · diff (#672 slice 4, `ed03ff26..f65ebee5`, worktree repo)
+- Build: 0.1.0-dev @ 54f7759
+- Call: `skeptics_start_review`, mode car, provider claude, rules = plan + spec + `docs/rulings.md`, 10 focus paths, 6 charters, large tier; 9m 12s. Staging hit the 16 MiB cap at `spells/level_1.rs`, and `candidates/lower.rs` (a central file of the diff) was not staged.
+- Findings: 10 total (4 findings, 5 concerns, 1 observation) / 9 acted on / 0 pushed back / 1 left to the owner.
+- Tool friction: staging truncation dropped exactly the file most findings pointed into (`lower.rs`), so A-010 was graded `target_text_only` from the patch.
+- Suggested change: when a diff is the target, stage the diff's own changed source files before any surrounding repo file, so the cap cuts context, not the target. Give CAR read access to `git log <diff range>` bodies when the task names them as the decision record. When a concern's verification hint is a single assertion, say "cheap to run" so the author runs it before triage.
+**Resolution:** Fixed (M18: Tier 1a `diffFiles` now stages strictly before `focus_paths` and surrounding repo files, with ONE bounded dropped-priority warning); Declined (v7 ruling #2: no CAR read access to `git log <diff range>`; pass decisions via `rules` or `task`).
+
+### 2026-12-12 · DOGMud · BAR · plan (touch 3b-1b: More > Recover and Companions)
+- Build: 0.1.0-dev @ 54f7759
+- Call: `skeptics_start_review` + `skeptics_get_review` (`wait_seconds: 90`, 5 polls), `mode: bar`, target = the plan, rules = the spec, `timeout: 15m`; 5 charters (no product-ux this time), scope tier standard; 7m 30s.
+- Findings: 16 total (9 findings, 7 concerns).
+- Tool friction: product-ux-design was not auto-selected for a plan that adds player-visible labels ("Assist: on", twins "#2"); it ran on the 3b-1a plan.
+- Suggested change: auto-select product-ux-design when a plan or spec proposes player-visible labels or copy (quoted UI strings, "label", "aria"), not only on UX keywords.
+**Resolution:** Fixed (M18: added `aria`, `aria-label`, `button`, `buttons`, `menu`, `menus`, `ui label`, `ui labels` to `product-ux-design.yaml` with negative non-UI collision tests).
+
+### 2026-12-12 · DOGMud · CAR · diff (touch 3b-1a as built, PR #1039, `5e7e7a737..HEAD`)
+- Build: 0.1.0-dev @ 54f7759
+- Call: `skeptics_start_review` + `skeptics_get_review`, `mode: car`, repo = linked worktree, `diff`, rules = plan + spec, 6 charters; 6m 42s.
+- Findings: 12 total (3 findings, 5 concerns, 4 observations) / 10 acted on / 0 refuted / 2 deferred / 0 noise.
+- Tool friction: the 500-file staging cap hit on a 15-file diff because surrounding-repo staging filled it with help templates before reaching the test helpers the diff calls (`voidScene`, `hoodFixture`, the golden file).
+- Suggested change: in CAR staging, rank same-package files of every changed file (including `_test.go` and `testdata/`) above repo-wide non-code assets, so helpers the diff calls are staged before templates.
+**Resolution:** Fixed (M18: Tier 4a `touchedDirCodeSiblings` with positive code/test predicate + nested `<dir>/testdata/...` now stages strictly ahead of Tier 4b `_datafiles` non-code assets, protected by role-based dedup and the 60/40 Tier 1c reserve).
+
+### 2026-12-12 · DOGMud · BAR · plan (touch 3b-1a: More button, Hint shortcut, Look around)
+- Build: 0.1.0-dev @ 54f7759
+- Call: `skeptics_start_review` + `skeptics_get_review`, `mode: bar`, target = the plan, rules = the approved spec, 6 charters; 7m 44s.
+- Findings: 20 total (13 findings, 5 concerns, 2 observations) / 17 acted on / 1 refuted / 2 checked and kept as designed / 0 noise.
+- Tool friction: none new.
+- Suggested change: when a finding's fix is "split the predicate", name the existing symbol when the plan's facts table lists one.
+**Resolution:** Noted (clean BAR run; existing Stage 2/4 prompts already instruct citing existing symbols from staged text/rules).
+
+### 2026-12-11 · Novel (*What the Moons Keep*) · BAR (`kind: copy`) · full 39.8k-word manuscript + `STORY_BIBLE.md`
+- Build: 0.1.0-dev @ 54f7759
+- Call: `skeptics_start_review` + `skeptics_get_review`, `mode: bar`, `kind: copy`, `max_reviewers: 7`, provider `claude`, 5 charters; wall time 11m 48s.
+- Findings: 49 total (33 findings, 10 concerns, 6 observations, 0 dismissed) / 36+ acted on / 1 recommendation modified / 0 noise.
+- Tool friction / report shape: On a 49-item large-manuscript report, the Markdown output jumps straight from Run Metadata into a 49-row Triage Summary table.
+- Suggested change: Add a short "Reviewer Headlines" (or "Panel Snapshot") section near the top of the aggregated Markdown report.
+**Resolution:** Fixed (M18: added sanitized `## Panel Snapshot` section right after `## Run Metadata` / `### Warnings` and before `## Unanswered Task Questions` / `## Triage Summary`, powered by existing `CharterCoverage` with zero extra LLM calls).
+
+### 2026-12-09 · CritBench · BAR · plan (1c data slice: port of a collaborator's 7 generators and tables)
+- Call: skeptics_start_review, mode bar (old pre-M10 version), 7 charters; 7m 54s.
+- Findings: 18 total (7 findings, 9 concerns, 2 observations) / 9 applied / 5 moot / 3 refuted / 1 folded.
+- Suggested change: require owner-escalation findings to state user-visible effect; merge findings differing only in framing on the same artifact.
+**Resolution:** Pre-v3 baseline (worktree CAR fixed in M10; Stage 4 merge hygiene & deduplication tightened in M11–M13).
+
+### 2026-12-09 · DOGMud · Plan CAR on a plan · touch 3b-0a (item buttons, one stacking rule, storage)
+- Call: mode auto (became car), plan target, rules = spec + CLAUDE.md + 6 source files; 6 charters; 11m 08s. Staging still hit the 500-file cap on `world/default/items`.
+- Findings: 11 findings, 4 concerns, 4 observations; applied 18 in some form.
+- Suggested change: snapshot the targets at start and say so in the report header (hash), so mid-run edits are visible.
+**Resolution:** Staging priority fixed (M13 target-cited seeding + M18 Tier 4a code/test priority ahead of `world/default/items` non-code assets); mid-run target-hash header deferred as low priority.
+
+### 2026-12-15 · CritBench · Plan CAR on a plan · #672 slice 5 (the card before the card), revision 1
+- Call: mode auto (became car), repo = worktree, target = plan, rules = spec + gates skill; 6 charters; 9m 23s. Relative target paths were rejected (`path ... does not exist`) even with `repo` set; absolute paths worked.
+- Findings: 7 findings, 10 concerns, 2 observations; accepted 17, declined 1.
+- Suggested change: when the task names a facts table, assign one reviewer to audit it row by row; and accept repo-relative target paths when `repo` is given.
+**Resolution:** Fixed (M18: unified mode-free `ResolveRepoRelativePath` resolves relative `targets` and `rules` against `repo` first in both CLI and MCP, including no-`--root` report auto-save); Declined (v7 ruling #4: no task-prose-driven facts-table reviewer routing).
+
+### 2026-12-15 · CritBench · Plan CAR on a plan · #672 slice 5, revision 2
+- Call: same as revision 1, plus `focus_paths` (8 paths); 10m 20s. Staging still capped at 16 MiB, so `lower.rs` and `reference_builds.rs` were not staged although `content/candidates` was a focus path.
+- Findings: 11 findings, 4 concerns, 2 observations.
+- Suggested change: stage `focus_paths` before anything else and report any focus file dropped.
+**Resolution:** Fixed (M18: strict deduplicated Tier 1a `diffFiles` > Tier 1b `focusExactFiles` > Tier 1c `focusDirFiles` ordering + ONE bounded `Manifest.Warnings` entry listing dropped priority counts and paths on both file-count and byte caps).

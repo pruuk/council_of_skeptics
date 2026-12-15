@@ -123,6 +123,7 @@ type EstimateRequest struct {
 	Lite            bool
 	AccessPolicy    review.AccessPolicy
 	RootPolicy      evidence.RootPolicy
+	InitialWarnings []string
 }
 
 // Estimate previews resolved mode, access policy, scope tier, signals, and panel
@@ -175,6 +176,7 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 		sectionMaxBytes: req.SectionMaxBytes,
 		lite:            req.Lite,
 		accessPolicy:    accessPolicy,
+		initialWarnings: req.InitialWarnings,
 		stderr:          syncStderr,
 	})
 	if err != nil {

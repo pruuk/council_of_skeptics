@@ -2777,3 +2777,141 @@ func TestEstimate_TargetCopySelectionAndIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestProductUXDesign_UISignalsPositiveAndNegative(t *testing.T) {
+	builtins := loadBuiltinsOrFatal(t)
+
+	// Direct assertion that "aria-label" is present in product-ux-design.yaml ActivationSignals.
+	var uxCharter *charter.Charter
+	for i := range builtins {
+		if builtins[i].ID == "product-ux-design" {
+			uxCharter = &builtins[i]
+			break
+		}
+	}
+	if uxCharter == nil {
+		t.Fatalf("product-ux-design builtin charter not found")
+	}
+	if !slices.Contains(uxCharter.ActivationSignals, "aria-label") {
+		t.Fatalf("expected product-ux-design.yaml ActivationSignals to contain %q, got %v", "aria-label", uxCharter.ActivationSignals)
+	}
+
+	positiveCases := []struct {
+		name       string
+		targetKind charter.TargetKind
+		mode       evidence.Mode
+		relPath    string
+		content    string
+		wantSignal string
+	}{
+		{
+			name:       "button",
+			targetKind: charter.TargetCode,
+			mode:       evidence.ModeCAR,
+			relPath:    "targets/01-modal.go",
+			content:    "package modal\n// Add a confirm button to the modal.\n",
+			wantSignal: "button",
+		},
+		{
+			name:       "buttons_and_menus_spec",
+			targetKind: charter.TargetSpec,
+			mode:       evidence.ModeBAR,
+			relPath:    "targets/01-plan.md",
+			content:    "# Plan\nAdd two buttons to the inventory menus.\n",
+			wantSignal: "buttons",
+		},
+		{
+			name:       "aria",
+			targetKind: charter.TargetCode,
+			mode:       evidence.ModeCAR,
+			relPath:    "targets/01-toggle.go",
+			content:    "package toggle\n// Ensure aria attributes reflect the expanded state.\n",
+			wantSignal: "aria",
+		},
+		{
+			name:       "aria-label_spec",
+			targetKind: charter.TargetSpec,
+			mode:       evidence.ModeBAR,
+			relPath:    "targets/01-plan.md",
+			content:    "# Plan\nSet aria-label on icon-only controls.\n",
+			wantSignal: "aria-label",
+		},
+		{
+			name:       "ui_labels",
+			targetKind: charter.TargetCode,
+			mode:       evidence.ModeCAR,
+			relPath:    "targets/01-status.go",
+			content:    "package status\n// Refine the UI labels shown on the status bar.\n",
+			wantSignal: "ui labels",
+		},
+	}
+
+	for _, tc := range positiveCases {
+		t.Run("positive_"+tc.name, func(t *testing.T) {
+			ws := makeSyntheticWorkspace(t, tc.mode, map[string]struct {
+				role    string
+				content []byte
+			}{
+				tc.relPath: {
+					role:    evidence.RoleTarget,
+					content: []byte(tc.content),
+				},
+			})
+			res, err := Estimate(Request{
+				Workspace:    ws,
+				Mode:         tc.mode,
+				TargetKind:   tc.targetKind,
+				Catalog:      builtins,
+				MaxReviewers: 6,
+			})
+			if err != nil {
+				t.Fatalf("Estimate(%s): %v", tc.name, err)
+			}
+			sel, ok := findSelection(res.Selected, "product-ux-design")
+			if !ok {
+				t.Fatalf("expected product-ux-design to activate for %q, selected=%v", tc.content, selectedIDs(res))
+			}
+			if !slices.Contains(sel.MatchedSignals, tc.wantSignal) {
+				t.Fatalf("expected product-ux-design matched signals to contain %q, got %v", tc.wantSignal, sel.MatchedSignals)
+			}
+		})
+	}
+
+	// Negative cases run under TargetCode (strict 1-signal threshold) so even a single
+	// false-positive signal match cannot be masked by the TargetSpec 2-signal threshold.
+	negativeCases := []struct {
+		name    string
+		content string
+	}{
+		{"environment_variable", "package cfg\n// Read the port from an environment variable on startup.\n"},
+		{"enum_variant", "package kind\n// Handle every enum variant exhaustively in the switch.\n"},
+		{"prometheus_metric_labels", "package metrics\n// Attach service name to Prometheus metric labels.\n"},
+	}
+
+	for _, tc := range negativeCases {
+		t.Run("negative_"+tc.name, func(t *testing.T) {
+			ws := makeSyntheticWorkspace(t, evidence.ModeCAR, map[string]struct {
+				role    string
+				content []byte
+			}{
+				"targets/01-code.go": {
+					role:    evidence.RoleTarget,
+					content: []byte(tc.content),
+				},
+			})
+			res, err := Estimate(Request{
+				Workspace:    ws,
+				Mode:         evidence.ModeCAR,
+				TargetKind:   charter.TargetCode,
+				Catalog:      builtins,
+				MaxReviewers: 6,
+			})
+			if err != nil {
+				t.Fatalf("Estimate(%s): %v", tc.name, err)
+			}
+			if sel, ok := findSelection(res.Selected, "product-ux-design"); ok {
+				t.Fatalf("expected product-ux-design NOT to activate for %q, matched signals=%v", tc.content, sel.MatchedSignals)
+			}
+		})
+	}
+}

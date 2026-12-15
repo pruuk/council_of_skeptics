@@ -3347,3 +3347,209 @@ profiles:
 		t.Fatalf("total calls = %d, want 13 (6 Stage 2 + 6 Stage 3 + 1 Stage 4)", totalCalls)
 	}
 }
+
+// TestService_RepoRelativeTargetsRulesCollisionAndCWDFallback verifies that
+// Service.Estimate and Service.Review resolve relative targets and rules against
+// RepoRoot (worktree winning on CWD collision) and emit a CWD-fallback warning
+// when a relative path exists only in CWD.
+// Runs serially (no t.Parallel) because it mutates process CWD.
+func TestService_RepoRelativeTargetsRulesCollisionAndCWDFallback(t *testing.T) {
+	base := t.TempDir()
+	cwdDir := filepath.Join(base, "cwd")
+	worktree := filepath.Join(base, "worktree")
+
+	writeTestFile(t, filepath.Join(cwdDir, "docs", "plan.md"), "# Plan\nSVC_CWD_TARGET\n")
+	writeTestFile(t, filepath.Join(worktree, "docs", "plan.md"), "# Plan\nSVC_WORKTREE_TARGET\n")
+	writeTestFile(t, filepath.Join(cwdDir, "docs", "rules.md"), "# Rules\nSVC_CWD_RULE\n")
+	writeTestFile(t, filepath.Join(worktree, "docs", "rules.md"), "# Rules\nSVC_WORKTREE_RULE\n")
+	writeTestFile(t, filepath.Join(cwdDir, "docs", "cwd-only.md"), "# CWD Only\nSVC_CWD_ONLY\n")
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	readStagedBodies := func(dir string) (targetBody, ruleBody string) {
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return nil
+			}
+			rel, rerr := filepath.Rel(dir, p)
+			if rerr != nil {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			data, derr := os.ReadFile(p)
+			if derr != nil {
+				return nil
+			}
+			switch {
+			case strings.HasPrefix(relSlash, "targets/") && strings.HasSuffix(relSlash, "plan.md"):
+				targetBody = string(data)
+			case strings.HasPrefix(relSlash, "rules/") && strings.HasSuffix(relSlash, "rules.md"):
+				ruleBody = string(data)
+			}
+			return nil
+		})
+		return targetBody, ruleBody
+	}
+
+	t.Run("Estimate_collision_worktree_wins", func(t *testing.T) {
+		s := newTestService(t)
+		var gotTarget, gotRule string
+		s.OnWorkspace = func(dir string) {
+			gotTarget, gotRule = readStagedBodies(dir)
+		}
+
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Mode:     "car",
+			RepoRoot: worktree,
+			Targets:  []string{"docs/plan.md"},
+			Rules:    []string{"docs/rules.md"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate failed: %v", err)
+		}
+		if !strings.Contains(gotTarget, "SVC_WORKTREE_TARGET") || strings.Contains(gotTarget, "SVC_CWD_TARGET") {
+			t.Fatalf("Estimate staged target should come from worktree, got:\n%s", gotTarget)
+		}
+		if !strings.Contains(gotRule, "SVC_WORKTREE_RULE") || strings.Contains(gotRule, "SVC_CWD_RULE") {
+			t.Fatalf("Estimate staged rule should come from worktree, got:\n%s", gotRule)
+		}
+		for _, w := range est.Warnings {
+			if strings.Contains(w, "fell back to current working directory") {
+				t.Fatalf("unexpected CWD-fallback warning on worktree hit: %v", est.Warnings)
+			}
+		}
+	})
+
+	t.Run("Review_collision_worktree_wins", func(t *testing.T) {
+		s := newTestService(t)
+		var gotTarget, gotRule string
+		s.OnWorkspace = func(dir string) {
+			gotTarget, gotRule = readStagedBodies(dir)
+		}
+
+		out, err := s.Review(context.Background(), ReviewRequest{
+			Profile:      "ci",
+			Mode:         "car",
+			RepoRoot:     worktree,
+			Targets:      []string{"docs/plan.md"},
+			Rules:        []string{"docs/rules.md"},
+			MaxReviewers: intPtr(1),
+			Lite:         true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review failed: %v", err)
+		}
+		if !strings.Contains(gotTarget, "SVC_WORKTREE_TARGET") || strings.Contains(gotTarget, "SVC_CWD_TARGET") {
+			t.Fatalf("Review staged target should come from worktree, got:\n%s", gotTarget)
+		}
+		if !strings.Contains(gotRule, "SVC_WORKTREE_RULE") || strings.Contains(gotRule, "SVC_CWD_RULE") {
+			t.Fatalf("Review staged rule should come from worktree, got:\n%s", gotRule)
+		}
+		for _, w := range out.Result.Warnings {
+			if strings.Contains(w, "fell back to current working directory") {
+				t.Fatalf("unexpected CWD-fallback warning on worktree hit: %v", out.Result.Warnings)
+			}
+		}
+	})
+
+	t.Run("Estimate_and_Review_cwd_fallback_emits_warning", func(t *testing.T) {
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			Profile:  "ci",
+			Mode:     "car",
+			RepoRoot: worktree,
+			Targets:  []string{"docs/cwd-only.md"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Estimate(cwd fallback) failed: %v", err)
+		}
+		foundEst := false
+		for _, w := range est.Warnings {
+			if strings.Contains(w, "fell back to current working directory") && strings.Contains(w, "docs/cwd-only.md") {
+				foundEst = true
+				break
+			}
+		}
+		if !foundEst {
+			t.Fatalf("Estimate.Warnings missing CWD-fallback warning: %v", est.Warnings)
+		}
+
+		out, err := s.Review(context.Background(), ReviewRequest{
+			Profile:      "ci",
+			Mode:         "car",
+			RepoRoot:     worktree,
+			Targets:      []string{"docs/cwd-only.md"},
+			MaxReviewers: intPtr(1),
+			Lite:         true,
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Review(cwd fallback) failed: %v", err)
+		}
+		foundRev := false
+		for _, w := range out.Result.Warnings {
+			if strings.Contains(w, "fell back to current working directory") && strings.Contains(w, "docs/cwd-only.md") {
+				foundRev = true
+				break
+			}
+		}
+		if !foundRev {
+			t.Fatalf("Review.Result.Warnings missing CWD-fallback warning: %v", out.Result.Warnings)
+		}
+	})
+
+	t.Run("Stage_collision_and_cwd_fallback", func(t *testing.T) {
+		s := newTestService(t)
+		var gotTarget, gotRule string
+		s.OnWorkspace = func(dir string) {
+			gotTarget, gotRule = readStagedBodies(dir)
+		}
+
+		out, err := s.Stage(context.Background(), StageRequest{
+			Mode:     "car",
+			RepoRoot: worktree,
+			Targets:  []string{"docs/plan.md"},
+			Rules:    []string{"docs/rules.md"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Stage(collision) failed: %v", err)
+		}
+		if !strings.Contains(gotTarget, "SVC_WORKTREE_TARGET") || strings.Contains(gotTarget, "SVC_CWD_TARGET") {
+			t.Fatalf("Stage staged target should come from worktree, got:\n%s", gotTarget)
+		}
+		if !strings.Contains(gotRule, "SVC_WORKTREE_RULE") || strings.Contains(gotRule, "SVC_CWD_RULE") {
+			t.Fatalf("Stage staged rule should come from worktree, got:\n%s", gotRule)
+		}
+		for _, w := range out.Manifest.Warnings {
+			if strings.Contains(w, "fell back to current working directory") {
+				t.Fatalf("unexpected CWD-fallback warning on Stage worktree hit: %v", out.Manifest.Warnings)
+			}
+		}
+
+		outFallback, err := s.Stage(context.Background(), StageRequest{
+			Mode:     "car",
+			RepoRoot: worktree,
+			Targets:  []string{"docs/cwd-only.md"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("Stage(cwd fallback) failed: %v", err)
+		}
+		foundStage := false
+		for _, w := range outFallback.Manifest.Warnings {
+			if strings.Contains(w, "fell back to current working directory") && strings.Contains(w, "docs/cwd-only.md") {
+				foundStage = true
+				break
+			}
+		}
+		if !foundStage {
+			t.Fatalf("Stage.Manifest.Warnings missing CWD-fallback warning: %v", outFallback.Manifest.Warnings)
+		}
+	})
+}

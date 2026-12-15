@@ -38,6 +38,12 @@ func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer)
 
 	syncStderr := NewSyncWriter(stderr)
 
+	targets, rules := req.Targets, req.Rules
+	var pathFallbackWarnings []string
+	if req.RepoRoot != "" {
+		targets, rules, pathFallbackWarnings = resolveRepoRelativeStagePaths(req.RepoRoot, targets, rules)
+	}
+
 	loaded, err := loadTwoPhaseConfig(s, twoPhaseConfigOptions{
 		policy:         policyCAROnly,
 		modeFallback:   fallbackCAR,
@@ -45,7 +51,7 @@ func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer)
 		repoRoot:       req.RepoRoot,
 		modeFlag:       req.Mode,
 		maxInlineBytes: req.MaxInlineBytes,
-		rules:          req.Rules,
+		rules:          rules,
 	})
 	if err != nil {
 		return StageOutput{}, err
@@ -53,11 +59,11 @@ func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer)
 
 	sp := stageParams{
 		mode:           req.Mode,
-		targets:        req.Targets,
+		targets:        targets,
 		diffSpec:       req.DiffSpec,
 		task:           req.Task,
 		taskFile:       req.TaskFile,
-		rules:          req.Rules,
+		rules:          rules,
 		focusPaths:     req.FocusPaths,
 		repoRoot:       req.RepoRoot,
 		maxInlineBytes: req.MaxInlineBytes,
@@ -71,8 +77,13 @@ func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer)
 	}
 	defer cleanup(syncStderr)
 
+	manifest := ws.Manifest
+	if len(pathFallbackWarnings) > 0 {
+		manifest.Warnings = append(append([]string(nil), pathFallbackWarnings...), manifest.Warnings...)
+	}
+
 	return StageOutput{
-		Manifest:     ws.Manifest,
+		Manifest:     manifest,
 		WorkspaceDir: ws.Dir,
 	}, nil
 }

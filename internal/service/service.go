@@ -114,7 +114,11 @@ func (s *Service) ResolveEffectiveMode(req ModeCheckRequest) (evidence.Mode, err
 	if err := validateNonBlankSlice("targets", req.Targets); err != nil {
 		return "", err
 	}
-	cls, err := estimator.ClassifyInputsWithKind(req.Targets, req.DiffSpec, req.RepoRoot, req.Kind)
+	targets := req.Targets
+	if req.RepoRoot != "" && len(targets) > 0 {
+		targets, _, _ = resolveRepoRelativeStagePaths(req.RepoRoot, targets, nil)
+	}
+	cls, err := estimator.ClassifyInputsWithKind(targets, req.DiffSpec, req.RepoRoot, req.Kind)
 	if err != nil {
 		return "", err
 	}
