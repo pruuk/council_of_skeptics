@@ -854,7 +854,7 @@ func reviewInputSchema() map[string]any {
 			},
 			"provider": map[string]any{
 				"type":        "string",
-				"description": "Provider type (e.g. 'claude', 'gemini', 'ollama', 'mock'; bare 'cli' is rejected; mutually exclusive with profile).",
+				"description": "Provider type (e.g. 'claude', 'gemini', 'agy', 'ollama', 'mock'; bare 'cli' is rejected; mutually exclusive with profile).",
 			},
 			"model": map[string]any{
 				"type":        "string",

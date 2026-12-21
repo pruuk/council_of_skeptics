@@ -76,6 +76,24 @@ func TestFactory_NewAllProviders(t *testing.T) {
 		}
 	})
 
+	t.Run("agy", func(t *testing.T) {
+		p, err := New(ProviderConfig{
+			Provider:  "agy",
+			Model:     "gemini-4-neon-medium",
+			AgyBinary: "agy",
+			Timeout:   3 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("New(agy) failed: %v", err)
+		}
+		if p.Name() != "agy" {
+			t.Fatalf("Name() = %q, want agy", p.Name())
+		}
+		if !p.Capabilities().SupportsReadOnlyTools {
+			t.Fatal("agy must report SupportsReadOnlyTools == true")
+		}
+	})
+
 	t.Run("cli", func(t *testing.T) {
 		p, err := New(ProviderConfig{
 			Provider: "cli",

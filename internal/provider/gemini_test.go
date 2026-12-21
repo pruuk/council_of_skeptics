@@ -220,7 +220,7 @@ func TestGeminiProvider_ArgsEnvAndStdinAssembly(t *testing.T) {
 		}
 
 		assertFlagValue(t, got.Args, "--approval-mode", "default")
-		assertFlagValue(t, got.Args, "--allowed-mcp-server-names", "")
+		assertFlagValue(t, got.Args, "--allowed-mcp-server-names", "__skeptics_none__")
 		assertFlagValue(t, got.Args, "--extensions", "none")
 		assertFlagValue(t, got.Args, "-o", "json")
 		assertFlagValue(t, got.Args, "-p", "")
@@ -290,7 +290,7 @@ func TestGeminiProvider_ArgsEnvAndStdinAssembly(t *testing.T) {
 			t.Fatalf("unmarshal: %v", err)
 		}
 		assertFlagValue(t, got.Args, "--approval-mode", "default")
-		assertFlagValue(t, got.Args, "--allowed-mcp-server-names", "")
+		assertFlagValue(t, got.Args, "--allowed-mcp-server-names", "__skeptics_none__")
 		assertFlagValue(t, got.Args, "--extensions", "none")
 		assertFlagValue(t, got.Args, "-o", "json")
 		assertFlagValue(t, got.Args, "-p", "")

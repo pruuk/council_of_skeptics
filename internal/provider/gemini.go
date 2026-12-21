@@ -177,7 +177,7 @@ func (p *GeminiProvider) Invoke(ctx context.Context, req InvokeRequest) (InvokeR
 func buildGeminiArgs(req InvokeRequest, defaultModel string) ([]string, string, error) {
 	args := []string{
 		"--approval-mode", "default",
-		"--allowed-mcp-server-names", "",
+		"--allowed-mcp-server-names", "__skeptics_none__",
 		"--extensions", "none",
 		"-o", "json",
 		"-p", "",

@@ -373,6 +373,7 @@ func profileToProviderConfig(p config.Profile) provider.ProviderConfig {
 		ClaudeBinary: p.Claude.Binary,
 		ClaudeEffort: string(p.Claude.Effort),
 		GeminiBinary: p.Gemini.Binary,
+		AgyBinary:    p.Agy.Binary,
 		OllamaHost:   p.Ollama.Host,
 	}
 	if p.Provider == config.ProviderCLI {
@@ -424,6 +425,11 @@ func resolveProviderConfig(cfg config.Config, pp providerParams, lite bool, gete
 			provCfg.GeminiBinary = getenv("SKEPTICS_GEMINI_BINARY")
 			if provCfg.Timeout == 0 {
 				provCfg.Timeout = defaults["gemini"].Timeout
+			}
+		case config.ProviderAgy:
+			provCfg.AgyBinary = getenv("SKEPTICS_AGY_BINARY")
+			if provCfg.Timeout == 0 {
+				provCfg.Timeout = defaults["agy"].Timeout
 			}
 		case config.ProviderOllama:
 			if provCfg.Model == "" {

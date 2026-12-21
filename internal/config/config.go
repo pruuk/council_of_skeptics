@@ -20,6 +20,7 @@ type ProviderType string
 const (
 	ProviderClaude ProviderType = "claude"
 	ProviderGemini ProviderType = "gemini"
+	ProviderAgy    ProviderType = "agy"
 	ProviderOllama ProviderType = "ollama"
 	ProviderCLI    ProviderType = "cli"
 	ProviderMock   ProviderType = "mock"
@@ -28,10 +29,10 @@ const (
 // Validate checks that ProviderType is a known supported provider.
 func (p ProviderType) Validate() error {
 	switch p {
-	case ProviderClaude, ProviderGemini, ProviderOllama, ProviderCLI, ProviderMock:
+	case ProviderClaude, ProviderGemini, ProviderAgy, ProviderOllama, ProviderCLI, ProviderMock:
 		return nil
 	default:
-		return fmt.Errorf("%w: invalid provider %q (must be one of: claude, gemini, ollama, cli, mock)", secerr.ErrValidation, p)
+		return fmt.Errorf("%w: invalid provider %q (must be one of: claude, gemini, agy, ollama, cli, mock)", secerr.ErrValidation, p)
 	}
 }
 
@@ -64,6 +65,11 @@ type ClaudeOptions struct {
 
 // GeminiOptions holds provider-specific settings for the gemini CLI adapter.
 type GeminiOptions struct {
+	Binary string `yaml:"binary,omitempty"`
+}
+
+// AgyOptions holds provider-specific settings for the agy CLI adapter.
+type AgyOptions struct {
 	Binary string `yaml:"binary,omitempty"`
 }
 
@@ -118,6 +124,7 @@ type RoleOverride struct {
 	Timeout   time.Duration    `yaml:"timeout,omitempty"`
 	Claude    ClaudeOptions    `yaml:"claude,omitempty"`
 	Gemini    GeminiOptions    `yaml:"gemini,omitempty"`
+	Agy       AgyOptions       `yaml:"agy,omitempty"`
 	Ollama    OllamaOptions    `yaml:"ollama,omitempty"`
 	CLI       CustomCLIOptions `yaml:"cli,omitempty"`
 
@@ -141,6 +148,7 @@ type Profile struct {
 	Timeout   time.Duration           `yaml:"timeout,omitempty"`
 	Claude    ClaudeOptions           `yaml:"claude,omitempty"`
 	Gemini    GeminiOptions           `yaml:"gemini,omitempty"`
+	Agy       AgyOptions              `yaml:"agy,omitempty"`
 	Ollama    OllamaOptions           `yaml:"ollama,omitempty"`
 	CLI       CustomCLIOptions        `yaml:"cli,omitempty"`
 	Roles     map[string]RoleOverride `yaml:"roles,omitempty"`
@@ -236,6 +244,10 @@ func DefaultConfig() Config {
 				Provider: ProviderGemini,
 				Timeout:  3 * time.Minute,
 			},
+			"agy": {
+				Provider: ProviderAgy,
+				Timeout:  3 * time.Minute,
+			},
 			"overnight": {
 				Provider: ProviderOllama,
 				Model:    defaultOllamaModel,
@@ -305,6 +317,7 @@ func (p Profile) ResolveRole(role string) Profile {
 			Timeout:    p.Timeout,
 			Claude:     p.Claude,
 			Gemini:     p.Gemini,
+			Agy:        p.Agy,
 			Ollama:     p.Ollama,
 			CLI:        cloneCustomCLIOptions(p.CLI),
 			timeoutSet: p.timeoutSet,
@@ -330,6 +343,7 @@ func (p Profile) ResolveRole(role string) Profile {
 			Timeout:    timeout,
 			Claude:     ov.Claude,
 			Gemini:     ov.Gemini,
+			Agy:        ov.Agy,
 			Ollama:     ov.Ollama,
 			CLI:        cloneCustomCLIOptions(ov.CLI),
 			timeoutSet: timeoutSet,
@@ -368,6 +382,9 @@ func (p Profile) ResolveRole(role string) Profile {
 	}
 	if ov.Gemini.Binary != "" {
 		resolved.Gemini.Binary = ov.Gemini.Binary
+	}
+	if ov.Agy.Binary != "" {
+		resolved.Agy.Binary = ov.Agy.Binary
 	}
 	if ov.Ollama.Host != "" {
 		resolved.Ollama.Host = ov.Ollama.Host

@@ -15,12 +15,13 @@ type ProviderConfig struct {
 	ClaudeBinary string
 	ClaudeEffort string
 	GeminiBinary string
+	AgyBinary    string
 	OllamaHost   string
 	CLI          *CustomCLIConfig
 	Mock         *MockConfig
 }
 
-// New constructs a Provider for cfg.Provider ("claude", "gemini", "ollama", "cli", or "mock").
+// New constructs a Provider for cfg.Provider ("claude", "gemini", "agy", "ollama", "cli", or "mock").
 // Returns secerr.ErrValidation for unknown provider names or invalid settings.
 func New(cfg ProviderConfig) (Provider, error) {
 	switch cfg.Provider {
@@ -34,6 +35,12 @@ func New(cfg ProviderConfig) (Provider, error) {
 	case "gemini":
 		return NewGeminiProvider(GeminiConfig{
 			Binary:         cfg.GeminiBinary,
+			Model:          cfg.Model,
+			DefaultTimeout: cfg.Timeout,
+		})
+	case "agy":
+		return NewAgyProvider(AgyConfig{
+			Binary:         cfg.AgyBinary,
 			Model:          cfg.Model,
 			DefaultTimeout: cfg.Timeout,
 		})
@@ -71,6 +78,6 @@ func New(cfg ProviderConfig) (Provider, error) {
 		}
 		return NewMockProvider(mc), nil
 	default:
-		return nil, fmt.Errorf("%w: unknown provider %q (must be one of: claude, gemini, ollama, cli, mock)", secerr.ErrValidation, cfg.Provider)
+		return nil, fmt.Errorf("%w: unknown provider %q (must be one of: claude, gemini, agy, ollama, cli, mock)", secerr.ErrValidation, cfg.Provider)
 	}
 }

@@ -108,6 +108,7 @@ type roleOverrideRaw struct {
 	Timeout   *time.Duration      `yaml:"timeout"`
 	Claude    ClaudeOptions       `yaml:"claude"`
 	Gemini    GeminiOptions       `yaml:"gemini"`
+	Agy       AgyOptions          `yaml:"agy"`
 	Ollama    OllamaOptions       `yaml:"ollama"`
 	CLI       customCLIOptionsRaw `yaml:"cli"`
 }
@@ -119,6 +120,7 @@ type profileRaw struct {
 	Timeout   *time.Duration             `yaml:"timeout"`
 	Claude    ClaudeOptions              `yaml:"claude"`
 	Gemini    GeminiOptions              `yaml:"gemini"`
+	Agy       AgyOptions                 `yaml:"agy"`
 	Ollama    OllamaOptions              `yaml:"ollama"`
 	CLI       customCLIOptionsRaw        `yaml:"cli"`
 	Roles     map[string]roleOverrideRaw `yaml:"roles"`
@@ -129,7 +131,7 @@ type profileRaw struct {
 //  2. User config (<os.UserConfigDir()>/skeptics/config.yaml)
 //  3. Repo-local <RepoRoot>/skeptics.yaml (ONLY when AllowRepoConfig == true)
 //  4. Explicit --config <path> (trusted)
-//  5. Environment variables (SKEPTICS_PROFILE, OLLAMA_HOST, SKEPTICS_CLAUDE_BINARY, SKEPTICS_GEMINI_BINARY)
+//  5. Environment variables (SKEPTICS_PROFILE, OLLAMA_HOST, SKEPTICS_CLAUDE_BINARY, SKEPTICS_GEMINI_BINARY, SKEPTICS_AGY_BINARY)
 //  6. CLI overrides
 func Load(opts LoadOptions) (Config, error) {
 	cfg := DefaultConfig()
@@ -332,6 +334,9 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 		if pr.Gemini.Binary != "" {
 			merged.Gemini.Binary = pr.Gemini.Binary
 		}
+		if pr.Agy.Binary != "" {
+			merged.Agy.Binary = pr.Agy.Binary
+		}
 		if pr.Ollama.Host != "" {
 			merged.Ollama.Host = pr.Ollama.Host
 		}
@@ -385,6 +390,9 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 				}
 				if rr.Gemini.Binary != "" {
 					mergedRole.Gemini.Binary = rr.Gemini.Binary
+				}
+				if rr.Agy.Binary != "" {
+					mergedRole.Agy.Binary = rr.Agy.Binary
 				}
 				if rr.Ollama.Host != "" {
 					mergedRole.Ollama.Host = rr.Ollama.Host
@@ -466,6 +474,12 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) {
 		applyProviderEnvOverride(cfg, ProviderGemini,
 			func(p *Profile) { p.Gemini.Binary = bin },
 			func(r *RoleOverride) { r.Gemini.Binary = bin },
+		)
+	}
+	if bin := getenv("SKEPTICS_AGY_BINARY"); bin != "" {
+		applyProviderEnvOverride(cfg, ProviderAgy,
+			func(p *Profile) { p.Agy.Binary = bin },
+			func(r *RoleOverride) { r.Agy.Binary = bin },
 		)
 	}
 }

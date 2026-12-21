@@ -1,5 +1,5 @@
 // Package provider defines the pluggable LLM provider abstraction, JSON Schema
-// validation helper, and concrete adapters (claude, gemini, ollama, cli, mock)
+// validation helper, and concrete adapters (claude, gemini, agy, ollama, cli, mock)
 // for Council of Skeptics.
 package provider
 
