@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify tests before publishing
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build cross-platform archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          mkdir -p dist
+
+          TARGETS=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            read -r GOOS GOARCH <<< "${target}"
+            EXT=""
+            if [ "${GOOS}" = "windows" ]; then
+              EXT=".exe"
+            fi
+
+            STAGE="$(mktemp -d)"
+            BIN="${STAGE}/skeptics${EXT}"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath \
+                -ldflags "-s -w -X github.com/pruuk/council_of_skeptics/internal/cli.Version=${VERSION}" \
+                -o "${BIN}" ./cmd/skeptics
+
+            cp README.md "${STAGE}/"
+            if [ -f LICENSE ]; then
+              cp LICENSE "${STAGE}/"
+            fi
+
+            ARCHIVE_BASE="skeptics_${VERSION}_${GOOS}_${GOARCH}"
+            if [ "${GOOS}" = "windows" ]; then
+              (cd "${STAGE}" && zip -q -r "${OLDPWD}/dist/${ARCHIVE_BASE}.zip" .)
+            else
+              tar -C "${STAGE}" -czf "dist/${ARCHIVE_BASE}.tar.gz" .
+            fi
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum skeptics_* > checksums.txt)
+          ls -lh dist/
+
+      - name: Smoke-test Linux amd64 binary version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          TMP="$(mktemp -d)"
+          tar -C "${TMP}" -xzf "dist/skeptics_${VERSION}_linux_amd64.tar.gz"
+          OUT="$("${TMP}/skeptics" version)"
+          echo "Built binary reports: ${OUT}"
+          case "${OUT}" in
+            "skeptics ${VERSION}"*) ;;
+            *)
+              echo "ERROR: expected version prefix 'skeptics ${VERSION}', got '${OUT}'" >&2
+              exit 1
+              ;;
+          esac
+          rm -rf "${TMP}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -1,6 +1,6 @@
 # Council of Skeptics
 
-**Council of Skeptics** is a local, multi-perspective adversarial review tool (CLI + MCP server) for specs, plans, and code changes.
+**Council of Skeptics** is a local, multi-perspective adversarial review tool (CLI + MCP server) for specs, plans, code changes, and long-form prose/copy (novels, game scripts, docs).
 
 Single-agent reviews tend to suffer from sycophancy, blind spots, and anchoring bias—especially when the same model or conversation that wrote a spec or patch is asked to review it. Council of Skeptics runs an independent panel of specialist reviewers under strict evidence boundaries, forces them to challenge each other's claims, and produces a deduplicated, evidence-backed Markdown report.
 
@@ -28,31 +28,51 @@ Every review runs in one of two modes (auto-selected by the Estimator or set exp
    - **Concerns (Investigate):** Plausible risks or ambiguities needing verification.
    - **Observations (Informational):** Non-blocking improvements and alternatives.
 
-### 12 Built-In Charters (+ Repo-Local Custom Charters)
-- **Core (5):** `intent-requirements`, `ruleset-compliance`, `architecture-anti-sprawl`, `hostile-generalist`, `test-integrity` (specs/plans & code)
-- **Specialists (7):** `security-abuse`, `state-data-integrity`, `concurrency-distributed`, `api-integration-contracts`, `rules-interactions-emergent`, `performance-resilience`, `product-ux-design`
+### 19 Built-In Charters (+ Repo-Local Custom Charters)
+- **Engineering Core (5):** `intent-requirements`, `ruleset-compliance`, `architecture-anti-sprawl`, `hostile-generalist`, `test-integrity` (specs/plans & code)
+- **Engineering Specialists (7):** `security-abuse`, `state-data-integrity`, `concurrency-distributed`, `api-integration-contracts`, `rules-interactions-emergent`, `performance-resilience`, `product-ux-design`
+- **Editorial / Copy (`--kind copy`, 7):** `copy-prose-craft`, `copy-ai-tells`, `copy-narrative-coherence`, `copy-continuity-canon`, `copy-commercial-viability`, `copy-interactive-game`, `copy-hostile-reader` — reviews novels, game text, marketing copy, and docs against optional story bibles or style guides (`--rules`), flagging AI writing tells, canon/continuity breaks, pacing, and commercial viability. Large manuscripts (`> 512 KiB`, up to `4 MiB`) automatically split into overlapping sections with cross-section continuity synthesis.
 - **Custom Charters:** Repositories can add domain-specific specialists in `.skeptics/charters/*.yaml` (loaded in CAR mode only, with strict trust-boundary validation).
+
+### Low-Token Mode (`--lite` / `lite: true`)
+Pass `--lite` on the CLI (or `lite: true` in MCP) to cut token usage for fast or budget-conscious runs:
+- Caps the reviewer panel to at most 3 reviewers (`min(max_reviewers, 3)`).
+- Skips Stage 3 (the anonymized challenge round) and goes straight from independent investigation to adjudication.
+- Uses faster/cheaper models by default (`sonnet` for Claude, `gemini-2.5-flash` for Gemini, or your profile's `lite_model`).
 
 ---
 
 ## Installation
 
 ### Prerequisites
-- **Go 1.25+**
 - At least one supported provider:
   - **Claude Code CLI** (`claude`, signed in with your subscription) — default `daytime` profile
   - **Gemini CLI** (`gemini`, signed in with your account) — `gemini` profile
   - **Ollama** running locally (`http://localhost:11434`) — `overnight` profile
   - **Built-in Mock** (`--profile ci`) — deterministic offline testing, zero LLM calls
+- **Go 1.25+** *(only required if building from source; not needed for pre-built binaries)*
 
-### Build & Install
+### Option 1: Pre-Built Binaries (Recommended)
+Download the latest archive for your OS/architecture (`linux`, `darwin`, `windows` — `amd64`/`arm64`) from [GitHub Releases](https://github.com/pruuk/council_of_skeptics/releases), verify against `checksums.txt`, extract `skeptics` (or `skeptics.exe`), and place it on your `PATH`.
+
+```bash
+skeptics version
+```
+
+### Option 2: Install with Go
+```bash
+go install github.com/pruuk/council_of_skeptics/cmd/skeptics@latest
+skeptics version
+```
+Make sure `$(go env GOPATH)/bin` is on your `PATH`.
+
+### Option 3: Build from Source
 ```bash
 git clone https://github.com/pruuk/council_of_skeptics.git
 cd council_of_skeptics
 go install ./cmd/skeptics
 skeptics version
 ```
-Make sure `$(go env GOPATH)/bin` is on your `PATH`.
 
 ---
 
@@ -78,13 +98,24 @@ Make sure `$(go env GOPATH)/bin` is on your `PATH`.
    skeptics review --mode car --repo . --diff HEAD~1..HEAD --out review.md
    skeptics review --mode car --repo . --target internal/auth --max-reviewers 4
    ```
-5. **Offline dry run (deterministic CI mock):**
+5. **Run an Editorial / Copy Review on a chapter, novel, or game script (with optional style guide / story bible):**
+   ```bash
+   skeptics review --kind copy --target draft/chapter-01.md --rules docs/story-bible.md --out editorial-review.md
+   ```
+6. **Run in low-token `--lite` mode (up to 3 reviewers, skips Stage 3, cheaper models):**
+   ```bash
+   skeptics review --lite --target docs/my-spec.md --out review.md
+   ```
+7. **Offline dry run (deterministic CI mock):**
    ```bash
    skeptics review --profile ci --mode bar --target docs/prd.md
    ```
 
 ### Useful CLI Flags
+- `--kind code|copy`: Select engineering review (default `code`) or editorial/prose review (`copy`).
 - `--mode auto|bar|car`: Override Estimator mode selection.
+- `--lite`: Low-token mode (`<= 3` reviewers, skips Stage 3 challenge round, uses cheaper models).
+- `--rules <file>`: Pass a style guide, story bible, or engineering ruleset (repeatable; promotes `ruleset-compliance` / grounds canon checks).
 - `--profile <name>`: Choose a named profile (`daytime`, `gemini`, `overnight`, `ci`, or a custom profile from `config.yaml`).
 - `--provider claude|gemini|ollama|mock` + `--model <name>`: Override provider/model directly.
 - `--max-reviewers <N>` / `--charters <id1,id2>`: Cap panel size or pin exact charters.
@@ -192,7 +223,7 @@ internal/
   report/            Stage 5 Markdown/JSON rendering and --fail-on threshold checks
   estimator/         Zero-LLM input classifier, signal scanner, and panel selector
   evidence/          Stage 1 BAR/CAR read-only staging, git runner, secret redaction
-  charter/           12 built-in YAML charters + CAR repo-local charter loader
+  charter/           19 built-in YAML charters (12 engineering + 7 editorial/copy) + CAR repo-local charter loader
   provider/          Claude, Gemini, Ollama, custom CLI, mock, and retry adapters
   config/            6-layer YAML config loader and profile/role validation
   safeyaml/          Confined alias-free YAML reader for untrusted repo files
