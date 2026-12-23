@@ -14,6 +14,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/safeyaml"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
@@ -164,7 +165,9 @@ func Load(opts LoadOptions) (Config, error) {
 			return Config{}, err
 		}
 		if repoRaw != nil {
-			mergeRepoConfig(&cfg, repoRaw)
+			if err := mergeRepoConfig(&cfg, repoRaw); err != nil {
+				return Config{}, err
+			}
 		}
 	}
 
@@ -278,7 +281,11 @@ func mergeTrustedConfig(cfg *Config, raw *trustedConfigRaw) error {
 		cfg.Rules = append([]string(nil), raw.Rules...)
 	}
 	if raw.ExtraExcludeGlobs != nil {
-		cfg.ExtraExcludeGlobs = append([]string(nil), raw.ExtraExcludeGlobs...)
+		validated, err := evidence.ValidateExcludeGlobs(raw.ExtraExcludeGlobs)
+		if err != nil {
+			return fmt.Errorf("extra_exclude_globs: %w", err)
+		}
+		cfg.ExtraExcludeGlobs = validated
 	}
 
 	if cfg.Profiles == nil {
@@ -436,7 +443,17 @@ func mergeCustomCLIOptions(dst *CustomCLIOptions, src customCLIOptionsRaw) bool 
 	return false
 }
 
-func mergeRepoConfig(cfg *Config, raw *repoConfigRaw) {
+func mergeRepoConfig(cfg *Config, raw *repoConfigRaw) error {
+	// Validate extra_exclude_globs BEFORE BAR-downgrade clearing so invalid
+	// globs in repo-local skeptics.yaml fail fast with ErrValidation.
+	var validatedGlobs []string
+	if len(raw.ExtraExcludeGlobs) > 0 {
+		var err error
+		validatedGlobs, err = evidence.ValidateExcludeGlobs(raw.ExtraExcludeGlobs)
+		if err != nil {
+			return fmt.Errorf("extra_exclude_globs: %w", err)
+		}
+	}
 	if raw.DefaultMode != "" {
 		cfg.DefaultMode = raw.DefaultMode
 	}
@@ -444,14 +461,15 @@ func mergeRepoConfig(cfg *Config, raw *repoConfigRaw) {
 	// record the downgrade and discard its rules and extra_exclude_globs to uphold BAR isolation.
 	if raw.DefaultMode == "bar" {
 		cfg.RepoDowngradedToBAR = true
-		return
+		return nil
 	}
 	if len(raw.Rules) > 0 {
 		cfg.Rules = append([]string(nil), raw.Rules...)
 	}
-	if len(raw.ExtraExcludeGlobs) > 0 {
-		cfg.ExtraExcludeGlobs = append([]string(nil), raw.ExtraExcludeGlobs...)
+	if len(validatedGlobs) > 0 {
+		cfg.ExtraExcludeGlobs = validatedGlobs
 	}
+	return nil
 }
 
 func applyEnvOverrides(cfg *Config, getenv func(string) string) {

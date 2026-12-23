@@ -52,6 +52,13 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	if req.Mode == ModeBAR && len(req.ExtraExcludeGlobs) > 0 {
+		return nil, fmt.Errorf("%w: exclude_globs is only valid in CAR mode", secerr.ErrValidation)
+	}
+	extraExcludeGlobs, err := ValidateExcludeGlobs(req.ExtraExcludeGlobs)
+	if err != nil {
+		return nil, err
+	}
 	cred, err := procutil.ReviewerCredentialFromEnv()
 	if err != nil {
 		return nil, err
@@ -80,9 +87,10 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 		touchedDirs:            make(map[string]struct{}),
 		touchedFiles:           make(map[string]struct{}),
 		focusKeys:              focusKeys,
+		extraExcludeGlobs:      extraExcludeGlobs,
 		citedFileKeys:          make(map[string]struct{}),
 		citedDirKeys:           make(map[string]struct{}),
-		collectTargetCitations: req.Mode == ModeCAR && diffSpec == "",
+		collectTargetCitations: req.Mode == ModeCAR,
 		explicitTargetRelPaths: make(map[string]struct{}),
 		git:                    newSafeGitRunner(req.RootPolicy),
 	}
@@ -128,9 +136,16 @@ func Stage(ctx context.Context, req StageRequest) (*StagedWorkspace, error) {
 		return nil, err
 	}
 
+	// Scan rule citations after task and targets so deterministic priority order
+	// is meta/task.md -> targets -> rules under maxRawCitedTokens.
+	for _, ruleData := range s.pendingRuleCitations {
+		s.recordTargetCitations(ruleData)
+	}
+	s.pendingRuleCitations = nil
+
 	// 5 & 6. CAR Repo Context: context.md -> Surrounding Repo Files (touched dirs first, then lexicographical)
 	if req.Mode == ModeCAR {
-		if err := s.stageCARRepoContext(ctx, canonRepoRoot, req.ExtraExcludeGlobs); err != nil {
+		if err := s.stageCARRepoContext(ctx, canonRepoRoot, extraExcludeGlobs); err != nil {
 			return nil, err
 		}
 	}
@@ -180,18 +195,24 @@ type stager struct {
 	touchedDirs            map[string]struct{}
 	touchedFiles           map[string]struct{}
 	focusKeys              map[string]struct{}
+	extraExcludeGlobs      []string
 	citedFileKeys          map[string]struct{}
 	citedDirKeys           map[string]struct{}
 	collectTargetCitations bool
 	citedHitRawCap         bool
+	pendingRuleCitations   [][]byte
 	explicitTargetRelPaths map[string]struct{}
 	git                    *safeGitRunner
 }
 
 func (s *stager) stageTask(taskText, taskFile string) error {
 	if taskText != "" {
-		_, err := s.writeStagedFile("meta/task.md", RoleTask, []byte(taskText), true)
-		return err
+		data := []byte(taskText)
+		if _, err := s.writeStagedFile("meta/task.md", RoleTask, data, true); err != nil {
+			return err
+		}
+		s.recordTargetCitations(data)
+		return nil
 	}
 	if taskFile == "" {
 		return nil
@@ -203,8 +224,11 @@ func (s *stager) stageTask(taskText, taskFile string) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.writeStagedFile("meta/task.md", RoleTask, data, true)
-	return err
+	if _, err := s.writeStagedFile("meta/task.md", RoleTask, data, true); err != nil {
+		return err
+	}
+	s.recordTargetCitations(data)
+	return nil
 }
 
 func (s *stager) stageRules(rules []string) error {
@@ -222,6 +246,9 @@ func (s *stager) stageRules(rules []string) error {
 		if _, err := s.writeStagedFileWithMeta(rel, RoleRules, data, true, displayPath, exposeInPrompt); err != nil {
 			return err
 		}
+		if s.collectTargetCitations {
+			s.pendingRuleCitations = append(s.pendingRuleCitations, data)
+		}
 		if relSlash, ok := repoRelSlash(s.canonRepoRoot, rulePath); ok {
 			s.explicitTargetRelPaths[relSlash] = struct{}{}
 		}
@@ -229,12 +256,51 @@ func (s *stager) stageRules(rules []string) error {
 	return nil
 }
 
+func formatActiveExcludeGlobsWarning(globs []string) string {
+	const maxSample = 5
+	limit := len(globs)
+	if limit > maxSample {
+		limit = maxSample
+	}
+	samples := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		samples[i] = strconv.Quote(globs[i])
+	}
+	list := strings.Join(samples, ", ")
+	if extra := len(globs) - limit; extra > 0 {
+		list += fmt.Sprintf(" (+%d more)", extra)
+	}
+	return fmt.Sprintf("active exclude_globs applied to git diff (%d pattern(s)): %s", len(globs), list)
+}
+
 func (s *stager) stageDiff(ctx context.Context, repoRoot, diffSpec string, diffOnly bool) error {
-	diffBytes, err := s.git.Diff(ctx, repoRoot, diffSpec, s.caps.MaxDiffBytes)
+	diffBytes, err := s.git.Diff(ctx, repoRoot, diffSpec, s.caps.MaxDiffBytes, s.extraExcludeGlobs)
 	if err != nil {
 		return err
 	}
+	if len(s.extraExcludeGlobs) > 0 {
+		s.manifest.Warnings = append(s.manifest.Warnings, formatActiveExcludeGlobsWarning(s.extraExcludeGlobs))
+	}
 	if len(bytes.TrimSpace(diffBytes)) == 0 {
+		if len(s.extraExcludeGlobs) > 0 {
+			hasRawChanges, checkErr := s.git.HasDiffChanges(ctx, repoRoot, diffSpec)
+			if checkErr != nil {
+				return checkErr
+			}
+			if hasRawChanges {
+				if diffOnly {
+					return fmt.Errorf("%w: git diff %q produced empty evidence after exclude_globs excluded all modified files", secerr.ErrValidation, diffSpec)
+				}
+				s.manifest.Warnings = append(s.manifest.Warnings,
+					fmt.Sprintf("exclude_globs excluded all modified files in git diff %q; filtered diff is empty", diffSpec),
+				)
+				s.manifest.Excluded = append(s.manifest.Excluded, ExcludedItem{
+					Path:   "diff/changes.patch",
+					Reason: "empty diff (all changes excluded by exclude_globs)",
+				})
+				return nil
+			}
+		}
 		if diffOnly {
 			return fmt.Errorf("%w: git diff %q produced empty evidence", secerr.ErrValidation, diffSpec)
 		}
@@ -520,19 +586,20 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 	}
 
 	matchedTouchedDirs := make(map[string]struct{})
+	citedDirMatchedDirs := make(map[string]struct{})
 	focusDirMatchedDirs := make(map[string]struct{})
 	diffSet := make(map[string]struct{})
 	focusExactSet := make(map[string]struct{})
 	focusDirCandidateSet := make(map[string]struct{})
-	tier2Set := make(map[string]struct{})
+	citedExactSet := make(map[string]struct{})
+	citedDirSet := make(map[string]struct{})
 	pass1Handled := make(map[string]struct{})
 	citedMatchedCount := 0
 	hitMatchedCap := false
 
 	// Pass 1: Role-based pre-classification for Tier 1a (diff), Tier 1b (exact focus_paths),
-	// exact target-cited file matches (Tier 2), and directory-prefix focus_paths candidates
-	// (Tier 1c, assigned after Tier 2 and Tier 4a so cited files & same-package tests inside
-	// a broad focus dir are never absorbed into Tier 1c).
+	// exact cited file matches (Tier 2a, including exact cited docs), and directory-prefix
+	// focus_paths candidates (Tier 4c).
 	for _, relSlash := range walked {
 		isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
 		_, isDiff := s.touchedFiles[relSlash]
@@ -572,9 +639,9 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 				pass1Handled[relSlash] = struct{}{}
 				if isContextFile {
 					matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
-				} else if !isRepoDocPath(relSlash) {
+				} else {
 					if citedMatchedCount < maxMatchedCitedFiles {
-						tier2Set[relSlash] = struct{}{}
+						citedExactSet[relSlash] = struct{}{}
 						citedMatchedCount++
 						matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
 					} else {
@@ -585,7 +652,8 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 		}
 	}
 
-	// Pass 2: target-cited directory expansions fill any remaining Tier 2 budget.
+	// Pass 2: cited multi-segment directory expansions fill any remaining cited budget
+	// (keeping !isRepoDocPath so broad doc directories do not flood).
 	if len(s.citedDirKeys) > 0 {
 		for _, relSlash := range walked {
 			if _, done := pass1Handled[relSlash]; done {
@@ -596,12 +664,12 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			}
 			isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
 			if isContextFile {
-				matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
+				citedDirMatchedDirs[path.Dir(relSlash)] = struct{}{}
 			} else if !isRepoDocPath(relSlash) {
 				if citedMatchedCount < maxMatchedCitedFiles {
-					tier2Set[relSlash] = struct{}{}
+					citedDirSet[relSlash] = struct{}{}
 					citedMatchedCount++
-					matchedTouchedDirs[path.Dir(relSlash)] = struct{}{}
+					citedDirMatchedDirs[path.Dir(relSlash)] = struct{}{}
 				} else {
 					hitMatchedCap = true
 				}
@@ -621,9 +689,10 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 	}
 
 	// Derive effectiveTouchedDirs strictly from diff/explicit-target dirs plus
-	// matched diff/focusExact/cited dirs (NOT broad focusDir dirs, so focusDir
-	// files are not misclassified as touched-dir siblings). Derive
-	// contextPriorityDirs from both effectiveTouchedDirs and focusDirMatchedDirs.
+	// matched diff/focusExact/exact-cited dirs (NOT broad citedDir or focusDir
+	// dirs, so overflow citedDir or focusDir files are not misclassified as
+	// touched-dir siblings). Derive contextPriorityDirs from effectiveTouchedDirs,
+	// citedDirMatchedDirs, and focusDirMatchedDirs.
 	effectiveTouchedDirs := make(map[string]struct{}, len(s.touchedDirs)+len(matchedTouchedDirs))
 	for td := range s.touchedDirs {
 		effectiveTouchedDirs[td] = struct{}{}
@@ -647,6 +716,9 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 	for td := range effectiveTouchedDirs {
 		addAncestors(td)
 	}
+	for cd := range citedDirMatchedDirs {
+		addAncestors(cd)
+	}
 	for fd := range focusDirMatchedDirs {
 		addAncestors(fd)
 	}
@@ -654,20 +726,24 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 	var (
 		diffFiles               []string
 		focusExactFiles         []string
-		focusDirFiles           []string
-		targetCitedFiles        []string
+		citedExactFiles         []string
 		priorityContext         []string
 		touchedDirCodeSiblings  []string
+		citedDirCodeFiles       []string
+		focusDirCodeFiles       []string
 		touchedDirAssetSiblings []string
+		citedDirAssetFiles      []string
+		focusDirAssetFiles      []string
 		otherContext            []string
 		otherSourceFiles        []string
 		otherDocFiles           []string
 	)
 
 	// Role-based deduplicated tier assignment: every file enters at most ONE tier.
-	// Tier 2 (targetCitedFiles) and Tier 4a (touchedDirCodeSiblings) are assigned
-	// BEFORE Tier 1c (focusDirFiles) so cited files and same-package tests/testdata
-	// inside a broad focus_paths directory are never absorbed into Tier 1c.
+	// Exact cited files (Tier 2a), touched-dir code siblings (Tier 4a), and
+	// cited-dir code/assets (Tier 4b) are assigned BEFORE focusDirCandidateSet
+	// (Tier 4c) so cited files and same-package tests inside a broad cited or
+	// focus_paths dir are never demoted.
 	for _, relSlash := range walked {
 		isContextFile := strings.EqualFold(path.Base(relSlash), "context.md")
 		dir := path.Dir(relSlash)
@@ -684,12 +760,22 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			}
 		case hasKey(focusExactSet, relSlash):
 			focusExactFiles = append(focusExactFiles, relSlash)
-		case hasKey(tier2Set, relSlash):
-			targetCitedFiles = append(targetCitedFiles, relSlash)
+		case hasKey(citedExactSet, relSlash):
+			citedExactFiles = append(citedExactFiles, relSlash)
 		case isInTouchedDirTestdata(relSlash, effectiveTouchedDirs) || (inTouchedDir && !isRepoDocPath(relSlash) && isTouchedDirCodeOrTestFile(relSlash)):
 			touchedDirCodeSiblings = append(touchedDirCodeSiblings, relSlash)
+		case hasKey(citedDirSet, relSlash):
+			if isTouchedDirCodeOrTestFile(relSlash) || isInTouchedDirTestdata(relSlash, citedDirMatchedDirs) {
+				citedDirCodeFiles = append(citedDirCodeFiles, relSlash)
+			} else {
+				citedDirAssetFiles = append(citedDirAssetFiles, relSlash)
+			}
 		case hasKey(focusDirCandidateSet, relSlash):
-			focusDirFiles = append(focusDirFiles, relSlash)
+			if isTouchedDirCodeOrTestFile(relSlash) || isInTouchedDirTestdata(relSlash, focusDirMatchedDirs) {
+				focusDirCodeFiles = append(focusDirCodeFiles, relSlash)
+			} else {
+				focusDirAssetFiles = append(focusDirAssetFiles, relSlash)
+			}
 		case isRepoDocPath(relSlash):
 			otherDocFiles = append(otherDocFiles, relSlash)
 		case inTouchedDir:
@@ -703,13 +789,24 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 	unstageableSet := make(map[string]struct{})
 	capReached := false
 
-	stageTier := func(role string, files []string) error {
+	// stageTierWithBudget stages files in order while enforcing optional per-tier
+	// slot and byte limits (negative values mean no per-tier limit). Any single
+	// file exceeding the remaining tier byte budget is deferred to backfill
+	// without aborting the tier.
+	stageTierWithBudget := func(role string, files []string, maxSlots int, maxBytes int64) ([]string, error) {
 		if capReached || len(files) == 0 {
-			return nil
+			return nil, nil
 		}
-		for _, relSlash := range files {
+		var deferred []string
+		usedSlots := 0
+		var usedBytes int64
+		for idx, relSlash := range files {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
+			}
+			if maxSlots >= 0 && usedSlots >= maxSlots {
+				deferred = append(deferred, files[idx:]...)
+				break
 			}
 			data, err := ReadContainedFile(repoRootFS, filepath.FromSlash(relSlash), s.caps.MaxFileBytes)
 			if err != nil {
@@ -733,7 +830,7 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 					})
 					continue
 				}
-				return err
+				return nil, err
 			}
 			if IsBinary(data) {
 				unstageableSet[relSlash] = struct{}{}
@@ -744,6 +841,11 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 				continue
 			}
 
+			if maxBytes >= 0 && usedBytes+int64(len(data)) > maxBytes {
+				deferred = append(deferred, relSlash)
+				continue
+			}
+
 			fileRole := role
 			if fileRole == RoleRepo && strings.EqualFold(path.Base(relSlash), "context.md") {
 				fileRole = RoleContext
@@ -751,55 +853,41 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 			written, err := s.writeStagedFile("repo/"+relSlash, fileRole, data, false)
 			if errors.Is(err, errSurroundingCapReached) {
 				capReached = true
-				return nil
+				return deferred, nil
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if !written {
 				unstageableSet[relSlash] = struct{}{}
 				continue
 			}
 			stagedSet[relSlash] = struct{}{}
+			usedSlots++
+			usedBytes += s.manifest.StagedFiles[len(s.manifest.StagedFiles)-1].Bytes
 		}
-		return nil
+		return deferred, nil
 	}
 
-	// Staging order:
-	// 1a (diffFiles) -> 1b (focusExactFiles) -> 1c (focusDirFiles, with floor-rounded
-	// 60/40 reserve for Tiers 2 & 4a) -> 2 (targetCitedFiles) -> 3 (priorityContext) ->
-	// 4a (touchedDirCodeSiblings) -> backfill leftover focusDirFiles ->
-	// 4b (touchedDirAssetSiblings) -> 5 (otherContext) -> 6 (otherSourceFiles) -> 7 (otherDocFiles).
+	stageTier := func(role string, files []string) error {
+		_, err := stageTierWithBudget(role, files, -1, -1)
+		return err
+	}
+
+	// Staging order (Spec 4.1.3):
+	// 1a (diffFiles) -> 1b (focusExactFiles) -> 2a (citedExactFiles) ->
+	// 3 (priorityContext) -> 4a (touchedDirCodeSiblings) ->
+	// 4b (citedDirCodeFiles) & 4c (focusDirCodeFiles) [symmetric 60/40 slot+byte reserve when both non-empty] ->
+	// 4d (backfill deferredCited, then deferredFocus) ->
+	// touchedDirAssetSiblings -> citedDirAssetFiles -> focusDirAssetFiles ->
+	// otherContext -> otherSourceFiles -> otherDocFiles.
 	if err := stageTier(RoleRepo, diffFiles); err != nil {
 		return err
 	}
 	if err := stageTier(RoleRepo, focusExactFiles); err != nil {
 		return err
 	}
-
-	initialFocusDir := focusDirFiles
-	var backfillFocusDir []string
-	if !capReached && len(focusDirFiles) > 0 {
-		remainingSlots := s.caps.MaxStagedFiles - len(s.manifest.StagedFiles)
-		hasTier2Or4a := len(targetCitedFiles) > 0 || len(touchedDirCodeSiblings) > 0
-		reserveCandidates := len(targetCitedFiles) + len(priorityContext) + len(touchedDirCodeSiblings)
-		if hasTier2Or4a && remainingSlots > 0 {
-			reserve := remainingSlots - (remainingSlots*60)/100
-			if reserve > reserveCandidates {
-				reserve = reserveCandidates
-			}
-			initialLimit := remainingSlots - reserve
-			if len(focusDirFiles) > initialLimit {
-				initialFocusDir = focusDirFiles[:initialLimit]
-				backfillFocusDir = focusDirFiles[initialLimit:]
-			}
-		}
-	}
-
-	if err := stageTier(RoleRepo, initialFocusDir); err != nil {
-		return err
-	}
-	if err := stageTier(RoleRepo, targetCitedFiles); err != nil {
+	if err := stageTier(RoleRepo, citedExactFiles); err != nil {
 		return err
 	}
 	if err := stageTier(RoleContext, priorityContext); err != nil {
@@ -808,10 +896,67 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 	if err := stageTier(RoleRepo, touchedDirCodeSiblings); err != nil {
 		return err
 	}
-	if err := stageTier(RoleRepo, backfillFocusDir); err != nil {
+
+	var deferredCited, deferredFocus []string
+	if !capReached && len(citedDirCodeFiles) > 0 && len(focusDirCodeFiles) > 0 {
+		remSlots := s.caps.MaxStagedFiles - len(s.manifest.StagedFiles)
+		remBytes := s.caps.MaxTotalStagedBytes - s.manifest.TotalBytes
+		if remSlots > 0 && remBytes > 0 {
+			citedSlots := (remSlots * 60) / 100
+			if citedSlots < 1 {
+				citedSlots = 1
+			}
+			citedBytes := (remBytes * 60) / 100
+			focusSlots := remSlots - citedSlots
+			focusBytes := remBytes - citedBytes
+
+			var err error
+			deferredCited, err = stageTierWithBudget(RoleRepo, citedDirCodeFiles, citedSlots, citedBytes)
+			if err != nil {
+				return err
+			}
+			deferredFocus, err = stageTierWithBudget(RoleRepo, focusDirCodeFiles, focusSlots, focusBytes)
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := stageTier(RoleRepo, citedDirCodeFiles); err != nil {
+			return err
+		}
+		if err := stageTier(RoleRepo, focusDirCodeFiles); err != nil {
+			return err
+		}
+	}
+
+	// Tier 4d backfill: deferredCited then deferredFocus, skipping individual files
+	// that exceed remaining global bytes instead of aborting.
+	if !capReached && len(deferredCited) > 0 {
+		remSlots := s.caps.MaxStagedFiles - len(s.manifest.StagedFiles)
+		remBytes := s.caps.MaxTotalStagedBytes - s.manifest.TotalBytes
+		if remSlots > 0 && remBytes > 0 {
+			if _, err := stageTierWithBudget(RoleRepo, deferredCited, remSlots, remBytes); err != nil {
+				return err
+			}
+		}
+	}
+	if !capReached && len(deferredFocus) > 0 {
+		remSlots := s.caps.MaxStagedFiles - len(s.manifest.StagedFiles)
+		remBytes := s.caps.MaxTotalStagedBytes - s.manifest.TotalBytes
+		if remSlots > 0 && remBytes > 0 {
+			if _, err := stageTierWithBudget(RoleRepo, deferredFocus, remSlots, remBytes); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := stageTier(RoleRepo, touchedDirAssetSiblings); err != nil {
 		return err
 	}
-	if err := stageTier(RoleRepo, touchedDirAssetSiblings); err != nil {
+	if err := stageTier(RoleRepo, citedDirAssetFiles); err != nil {
+		return err
+	}
+	if err := stageTier(RoleRepo, focusDirAssetFiles); err != nil {
 		return err
 	}
 	if err := stageTier(RoleContext, otherContext); err != nil {
@@ -838,11 +983,20 @@ func (s *stager) stageCARRepoContext(ctx context.Context, canonRepoRoot string, 
 		}
 		return dropped
 	}
+	allFocusDir := make([]string, 0, len(focusDirCodeFiles)+len(focusDirAssetFiles))
+	allFocusDir = append(allFocusDir, focusDirCodeFiles...)
+	allFocusDir = append(allFocusDir, focusDirAssetFiles...)
+
+	allCited := make([]string, 0, len(citedExactFiles)+len(citedDirCodeFiles)+len(citedDirAssetFiles))
+	allCited = append(allCited, citedExactFiles...)
+	allCited = append(allCited, citedDirCodeFiles...)
+	allCited = append(allCited, citedDirAssetFiles...)
+
 	if warn := formatDroppedPriorityWarning(droppedPriorityTiers{
 		diff:         collectDropped(diffFiles),
 		focusExact:   collectDropped(focusExactFiles),
-		focusDir:     collectDropped(focusDirFiles),
-		cited:        collectDropped(targetCitedFiles),
+		focusDir:     collectDropped(allFocusDir),
+		cited:        collectDropped(allCited),
 		touchedTests: collectDropped(touchedDirCodeSiblings),
 	}); warn != "" {
 		s.manifest.Warnings = append(s.manifest.Warnings, warn)
@@ -1521,7 +1675,7 @@ func (s *stager) recordTargetCitations(data []byte) {
 func isCitationTokenSep(b byte) bool {
 	switch b {
 	case ' ', '\t', '\n', '\r', '\v', '\f',
-		'`', '(', ')', '[', ']', '<', '>', '"', '\'', ',', ';':
+		'`', '(', ')', '[', ']', '<', '>', '"', '\'', ',', ';', '|':
 		return true
 	default:
 		return false
@@ -1529,14 +1683,37 @@ func isCitationTokenSep(b byte) bool {
 }
 
 // extractCitedRepoPaths performs a single-pass O(n) scan over data to extract
-// deduplicated repo-relative file paths (containing "/" and a file extension)
-// and multi-segment directory paths (ending with "/" and having >= 2 segments).
+// deduplicated repo-relative file paths (multi-segment or root-level with a
+// valid extension or known extensionless build filename) and multi-segment
+// directory paths (ending with "/" and having >= 2 segments).
 func extractCitedRepoPaths(data []byte, maxRawTokens int) (fileKeys []string, dirKeys []string, hitRawCap bool) {
 	if maxRawTokens <= 0 || len(data) == 0 {
 		return nil, nil, false
 	}
 	seenFiles := make(map[string]struct{})
 	seenDirs := make(map[string]struct{})
+
+	addFileCand := func(cand string) (hit bool) {
+		if strings.Contains(cand, "/") {
+			base := path.Base(cand)
+			if !isValidCitedFileExt(base) && !isKnownExtensionlessRootFile(base) {
+				return false
+			}
+		} else {
+			if !isValidRootCitedFile(cand) {
+				return false
+			}
+		}
+		if _, dup := seenFiles[cand]; dup {
+			return false
+		}
+		if len(fileKeys)+len(dirKeys) >= maxRawTokens {
+			return true
+		}
+		seenFiles[cand] = struct{}{}
+		fileKeys = append(fileKeys, cand)
+		return false
+	}
 
 	n := len(data)
 	i := 0
@@ -1561,7 +1738,7 @@ func extractCitedRepoPaths(data []byte, maxRawTokens int) (fileKeys []string, di
 				break
 			}
 		}
-		if tok == "" || !strings.ContainsAny(tok, "/\\") {
+		if tok == "" {
 			continue
 		}
 		// Skip URLs (http://, https://, file://, ftp://, mailto:, etc.).
@@ -1596,21 +1773,19 @@ func extractCitedRepoPaths(data []byte, maxRawTokens int) (fileKeys []string, di
 			continue
 		}
 
-		// File citation: must contain at least one "/" and a valid file extension.
-		if !strings.Contains(norm, "/") {
-			continue
+		// Strip a single leading a/ or b/ unified-diff prefix BEFORE root vs.
+		// multi-segment classification, recording both raw and stripped forms.
+		if strings.HasPrefix(norm, "a/") || strings.HasPrefix(norm, "b/") {
+			stripped := norm[2:]
+			if stripped != "" && stripped != "." {
+				if addFileCand(stripped) {
+					return fileKeys, dirKeys, true
+				}
+			}
 		}
-		if !isValidCitedFileExt(path.Base(norm)) {
-			continue
-		}
-		if _, dup := seenFiles[norm]; dup {
-			continue
-		}
-		if len(fileKeys)+len(dirKeys) >= maxRawTokens {
+		if addFileCand(norm) {
 			return fileKeys, dirKeys, true
 		}
-		seenFiles[norm] = struct{}{}
-		fileKeys = append(fileKeys, norm)
 	}
 
 	return fileKeys, dirKeys, false
@@ -1686,6 +1861,48 @@ func isValidCitedFileExt(base string) bool {
 	for i := 1; i < len(ext); i++ {
 		b := ext[i]
 		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '+') {
+			return false
+		}
+	}
+	return true
+}
+
+func isKnownExtensionlessRootFile(base string) bool {
+	switch base {
+	case "Makefile", "Dockerfile", "Justfile", "CODEOWNERS",
+		"Procfile", "Jenkinsfile", "Brewfile", "Vagrantfile":
+		return true
+	default:
+		return false
+	}
+}
+
+// isValidRootCitedFile validates a root-level filename token (no "/") for
+// citedFileKeys. Accepts known extensionless build/config files or filenames
+// with a letter-led extension while rejecting prose abbreviations (e.g., i.e.)
+// and version numbers (v1.0, 3.14, go1.24).
+func isValidRootCitedFile(name string) bool {
+	if isKnownExtensionlessRootFile(name) {
+		return true
+	}
+	if !isValidCitedFileExt(name) {
+		return false
+	}
+	ext := path.Ext(name)
+	// Reject numeric-led extensions (e.g. v1.0, 3.14, go1.24).
+	if !isASCIIAlpha(ext[1]) {
+		return false
+	}
+	stem := strings.TrimSuffix(name, ext)
+	if len(ext) == 2 {
+		// Reject 1-char-stem abbreviations like e.g. / i.e. and unknown 1-char exts.
+		if len(stem) < 2 {
+			return false
+		}
+		switch strings.ToLower(ext) {
+		case ".c", ".h", ".m", ".r", ".s", ".v", ".d", ".f":
+			return true
+		default:
 			return false
 		}
 	}

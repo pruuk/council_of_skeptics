@@ -107,6 +107,7 @@ type stageFlags struct {
 	taskFile       string
 	rules          stringSliceFlag
 	focusPaths     stringSliceFlag
+	excludeGlobs   stringSliceFlag
 	repoRoot       string
 	maxInlineBytes int64
 	keepStage      bool
@@ -120,6 +121,7 @@ func (sf *stageFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&sf.taskFile, "task-file", "", "Path to task / acceptance criteria file")
 	fs.Var(&sf.rules, "rules", "Path to rules file to stage (repeatable)")
 	fs.Var(&sf.focusPaths, "focus", "Repo-relative file or directory path to prioritize in CAR Tier 1 (repeatable, max 200)")
+	fs.Var(&sf.excludeGlobs, "exclude-glob", "Portable glob pattern to exclude from CAR git diff and repo staging (repeatable, max 64 total)")
 	fs.StringVar(&sf.repoRoot, "repo", "", "Repository root directory (CAR mode defaults to '.'; relative paths resolve against repo first, then CWD)")
 	fs.Int64Var(&sf.maxInlineBytes, "max-inline-bytes", 0, "Maximum inline evidence pack bytes")
 	fs.BoolVar(&sf.keepStage, "keep-stage", false, "Keep the staged workspace directory on disk after exit")
@@ -137,6 +139,9 @@ func (sf *stageFlags) validate(fs *flag.FlagSet) error {
 	}
 	if sf.task != "" && sf.taskFile != "" {
 		return fmt.Errorf("%w: --task and --task-file are mutually exclusive", secerr.ErrValidation)
+	}
+	if _, err := evidence.ValidateExcludeGlobs([]string(sf.excludeGlobs)); err != nil {
+		return err
 	}
 	return nil
 }

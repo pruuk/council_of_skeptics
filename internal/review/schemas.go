@@ -86,6 +86,20 @@ const rawStage2Schema = `{
           "verification_hint": {"type": "string", "minLength": 1}
         }
       }
+    },
+    "task_question_checks": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question", "status", "note"],
+        "properties": {
+          "question": {"type": "string", "minLength": 1, "maxLength": 500},
+          "status": {"type": "string", "enum": ["defect_found", "verified_clean", "blocked_unstaged"]},
+          "note": {"type": "string", "minLength": 1, "maxLength": 500}
+        }
+      }
     }
   }
 }`

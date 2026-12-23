@@ -161,6 +161,48 @@ const (
 	CoverageUnrepairable CoverageStatus = "unrepairable"
 )
 
+// TaskQuestionStatus classifies the outcome of a Stage 2 reviewer's check of an
+// explicit verification question in meta/task.md.
+type TaskQuestionStatus string
+
+const (
+	TaskQuestionDefectFound     TaskQuestionStatus = "defect_found"
+	TaskQuestionVerifiedClean   TaskQuestionStatus = "verified_clean"
+	TaskQuestionBlockedUnstaged TaskQuestionStatus = "blocked_unstaged"
+)
+
+// Validate checks that s is a valid TaskQuestionStatus wire enum value.
+func (s TaskQuestionStatus) Validate() error {
+	switch s {
+	case TaskQuestionDefectFound, TaskQuestionVerifiedClean, TaskQuestionBlockedUnstaged:
+		return nil
+	default:
+		return fmt.Errorf(
+			"invalid task_question_checks status %q (must be %q, %q, or %q)",
+			s, TaskQuestionDefectFound, TaskQuestionVerifiedClean, TaskQuestionBlockedUnstaged,
+		)
+	}
+}
+
+// TaskQuestionCheck records a Stage 2 reviewer's explicit check of a question
+// in meta/task.md so mixed-outcome runs (findings + verified-clean or
+// blocked-unstaged checks) are reported cleanly to Stage 4.
+type TaskQuestionCheck struct {
+	Question string             `json:"question"`
+	Status   TaskQuestionStatus `json:"status"`
+	Note     string             `json:"note"`
+}
+
+// AnonymizedTaskCheck is the charter-blind Stage 4 view of a Stage 2
+// task_question_checks entry, tagged only with a deterministic reviewer slot
+// (e.g. "R-01") rather than charter identity.
+type AnonymizedTaskCheck struct {
+	ReviewerSlot string             `json:"reviewer_slot"`
+	Question     string             `json:"question"`
+	Status       TaskQuestionStatus `json:"status"`
+	Note         string             `json:"note"`
+}
+
 // Finding is the canonical Stage 2 finding schema.
 type Finding struct {
 	Finding          string        `json:"finding"`
@@ -178,9 +220,10 @@ type Finding struct {
 
 // Stage2Output is the validated JSON response from a Stage 2 independent reviewer.
 type Stage2Output struct {
-	NoFindings          bool      `json:"no_findings"`
-	NoFindingsRationale string    `json:"no_findings_rationale"`
-	Findings            []Finding `json:"findings"`
+	NoFindings          bool                `json:"no_findings"`
+	NoFindingsRationale string              `json:"no_findings_rationale"`
+	Findings            []Finding           `json:"findings"`
+	TaskQuestionChecks  []TaskQuestionCheck `json:"task_question_checks,omitempty"`
 }
 
 // IndexedFinding binds a Stage 2 Finding to its deterministic anonymized ID

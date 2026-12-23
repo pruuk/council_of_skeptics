@@ -160,7 +160,7 @@ func ValidateStage2SectionLedgerOutput(raw []byte, expectedSectionID string) (St
 		NoFindingsRationale: out.NoFindingsRationale,
 		Findings:            out.Findings,
 	}
-	if err := validateStage2Output("stage2", s2); err != nil {
+	if err := validateStage2Output("stage2", &s2); err != nil {
 		return Stage2SectionLedgerOutput{}, err
 	}
 

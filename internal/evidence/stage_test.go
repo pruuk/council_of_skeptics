@@ -114,12 +114,11 @@ func TestStageBARIsolationAndNamespaces(t *testing.T) {
 	defer func() { _ = os.Chdir(origWD) }()
 
 	ws, err := Stage(ctx, StageRequest{
-		Mode:              ModeBAR,
-		RepoRoot:          root,
-		Targets:           []string{filepath.Join(root, "a", "spec.md"), filepath.Join(root, "b", "spec.md"), "."},
-		Rules:             []string{filepath.Join(root, "rules.md")},
-		Task:              "Review these specs",
-		ExtraExcludeGlobs: []string{"*.md", "inside.txt"}, // Must NOT exclude primary targets!
+		Mode:     ModeBAR,
+		RepoRoot: root,
+		Targets:  []string{filepath.Join(root, "a", "spec.md"), filepath.Join(root, "b", "spec.md"), "."},
+		Rules:    []string{filepath.Join(root, "rules.md")},
+		Task:     "Review these specs",
 	})
 	if err != nil {
 		t.Fatalf("Stage BAR failed: %v", err)
@@ -312,6 +311,7 @@ func TestStageCARGitRepoPriorityAndExclusions(t *testing.T) {
 	mustWriteFile(t, filepath.Join(repo, "context.md"), "root context\n")
 	mustWriteFile(t, filepath.Join(repo, "pkg", "context.md"), "pkg context\n")
 	mustWriteFile(t, filepath.Join(repo, "pkg", "main.go"), "package pkg\n// v1\n")
+	mustWriteFile(t, filepath.Join(repo, "pkg", "changed.go"), "package pkg\n// v1\n")
 	mustWriteFile(t, filepath.Join(repo, "pkg", "helper.go"), "package pkg\n")
 	mustWriteFile(t, filepath.Join(repo, "aaa", "other.go"), "package aaa\n")
 	mustWriteFile(t, filepath.Join(repo, "debug.log"), "ignored log\n")
@@ -323,8 +323,10 @@ func TestStageCARGitRepoPriorityAndExclusions(t *testing.T) {
 	runGitTest(t, repo, "add", ".")
 	runGitTest(t, repo, "commit", "-m", "initial")
 
-	// Modify pkg/main.go for working diff.
+	// Modify pkg/main.go and pkg/changed.go for working diff (main.go is excluded from diff by ExtraExcludeGlobs,
+	// while still staged as explicit primary target in targets/01-main.go; pkg/changed.go keeps diff non-empty).
 	mustWriteFile(t, filepath.Join(repo, "pkg", "main.go"), "package pkg\n// v2 changed\n")
+	mustWriteFile(t, filepath.Join(repo, "pkg", "changed.go"), "package pkg\n// v2 changed\n")
 
 	// Add an escaping symlink or NTFS junction inside repo (should be skipped + recorded, NOT fail closed in CAR).
 	if runtime.GOOS == "windows" {
@@ -1654,7 +1656,7 @@ func TestExtractCitedRepoPaths(t *testing.T) {
 	})
 
 	t.Run("raw_token_cap_flag", func(t *testing.T) {
-		doc := []byte("a/f1.go a/f2.go a/f3.go a/f4.go")
+		doc := []byte("p/f1.go p/f2.go p/f3.go p/f4.go")
 		files, dirs, hitCap := extractCitedRepoPaths(doc, 3)
 		if !hitCap {
 			t.Fatalf("expected hitRawCap=true when tokens exceed cap 3")
@@ -1747,24 +1749,25 @@ func TestStageCAR_PlanFocusAndCitedSeeding(t *testing.T) {
 		want := []pathRole{
 			{"meta/task.md", RoleTask},
 			{"targets/01-plan.md", RoleTarget},
-			// Tier 1: diffAndFocusFiles
-			{"repo/internal/web/hub.go", RoleRepo},
-			// Tier 2: targetCitedFiles (non-doc, non-context.md)
-			{"repo/internal/citeddir/code.go", RoleRepo},
+			// Tier 2a: citedExactFiles (from task + targets, including exact cited docs)
+			{"repo/docs/cited.md", RoleRepo},
 			{"repo/internal/questengine/engine.go", RoleRepo},
+			{"repo/internal/taskonly/only_in_task.go", RoleRepo},
 			// Tier 3: priorityContext
 			{"repo/internal/questengine/context.md", RoleContext},
 			{"repo/internal/web/context.md", RoleContext},
-			// Tier 4: touchedDirSourceSiblings
+			// Tier 4a: touchedDirCodeSiblings
 			{"repo/internal/questengine/sibling.go", RoleRepo},
+			// Tier 4b: citedDirCodeFiles
+			{"repo/internal/citeddir/code.go", RoleRepo},
+			// Tier 4c: focusDirCodeFiles
+			{"repo/internal/web/hub.go", RoleRepo},
 			// Tier 5: otherContext
 			{"repo/internal/other/context.md", RoleContext},
 			// Tier 6: otherSourceFiles
 			{"repo/internal/other/svc.go", RoleRepo},
-			{"repo/internal/taskonly/only_in_task.go", RoleRepo},
 			{"repo/internal/webhooks/other.go", RoleRepo},
 			// Tier 7: otherDocFiles
-			{"repo/docs/cited.md", RoleRepo},
 			{"repo/internal/citeddir/notes.md", RoleRepo},
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -1801,12 +1804,12 @@ func TestStageCAR_PlanFocusAndCitedSeeding(t *testing.T) {
 		got := stagedPaths(ws.Manifest)
 		want := []string{
 			"targets/01-plan.md",
-			"repo/internal/web/hub.go",
-			"repo/internal/citeddir/code.go",
+			"repo/docs/cited.md",
 			"repo/internal/questengine/engine.go",
 			"repo/internal/questengine/context.md",
 			"repo/internal/web/context.md",
 			"repo/internal/questengine/sibling.go",
+			"repo/internal/citeddir/code.go",
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("tight-cap order mismatch:\n got: %v\nwant: %v", got, want)
@@ -1925,12 +1928,13 @@ func TestStageCAR_PlanFocusAndCitedSeeding(t *testing.T) {
 		want := []string{
 			"diff/changes.patch",
 			"targets/01-plan.md",
-			// Tier 1: diff-touched + explicit FocusPaths (sorted)
+			// Tier 1a/1b: diff-touched + explicit FocusPaths
 			"repo/internal/diffed/mod.go",
 			"repo/internal/pinned/pin.go",
-			// Tier 6: aaa/other.go comes BEFORE internal/questengine/engine.go because cited seeding is OFF in diff CAR!
-			"repo/aaa/other.go",
+			// Tier 2a: cited seeding is enabled in diff CAR (Spec 4.1.1), staging ahead of uncited aaa/other.go
 			"repo/internal/questengine/engine.go",
+			// Tier 6: uncited otherSourceFiles
+			"repo/aaa/other.go",
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("diff CAR isolation/focus order mismatch:\n got: %v\nwant: %v", got, want)
@@ -2050,15 +2054,12 @@ func TestStageCAR_PlanFocusAndCitedSeeding(t *testing.T) {
 
 			paths := stagedPaths(ws.Manifest)
 			// index 0: targets/01-plan.md
-			// indices 1..199: aaa/big/f000.go..aaa/big/f198.go (199 dir-expanded files)
-			// index 200: zzz/exact.go (1 exact cited file -> Tier 2!)
-			// indices 201..206: aaa/big/f199.go..f204.go (Tier 4 siblings of aaa/big)
-			// index 207: mmm/uncited.go (Tier 6)
+			// index 1: zzz/exact.go (Tier 2a: exact cited file stages ahead of broad cited dir!)
 			if len(paths) < 201 {
 				t.Fatalf("expected at least 201 staged files, got %d", len(paths))
 			}
-			if paths[200] != "repo/zzz/exact.go" {
-				t.Fatalf("expected zzz/exact.go at index 200 (Tier 2), got [200]=%q", paths[200])
+			if paths[1] != "repo/zzz/exact.go" {
+				t.Fatalf("expected zzz/exact.go at index 1 (Tier 2a), got [1]=%q", paths[1])
 			}
 			if len(ws.Manifest.Warnings) != 1 {
 				t.Fatalf("expected 1 cap warning, got %v", ws.Manifest.Warnings)
@@ -2377,15 +2378,15 @@ func TestCARStagingPriority_FullTierCapSweepAndDedup(t *testing.T) {
 			// Tier 1b: focusExactFiles
 			"repo/m_exact_1.go",
 			"repo/m_exact_2.go",
-			// Tier 1c: focusDirFiles
-			"repo/a_focus/f1.go",
-			"repo/a_focus/f2.go",
 			// Tier 3: priorityContext
 			"repo/pkg/context.md",
 			// Tier 4a: touchedDirCodeSiblings (nested testdata + *_test.go)
 			"repo/pkg/testdata/sub/case.json",
 			"repo/pkg/z_diff_test.go",
-			// Tier 4b: touchedDirAssetSiblings (after Tier 4a! includes unlisted .template)
+			// Tier 4c: focusDirCodeFiles
+			"repo/a_focus/f1.go",
+			"repo/a_focus/f2.go",
+			// Assets: touchedDirAssetSiblings (after code siblings! includes unlisted .template)
 			"repo/pkg/a_asset.txt",
 			"repo/pkg/a_view.template",
 			"repo/pkg/b_data.yaml",
@@ -2397,25 +2398,21 @@ func TestCARStagingPriority_FullTierCapSweepAndDedup(t *testing.T) {
 			"repo/docs/a_doc.md",
 		}
 
-		// Sweep MaxStagedFiles across tier boundaries, including the 60/40 split:
-		// Before Tier 1c: 5 files staged; reserveCandidates = 1 (pkg/context.md) + 2 (Tier 4a) = 3.
-		// - cap=6 (remaining=1): reserve=1, initialLimit=0 -> pkg/context.md takes slot 6.
-		// - cap=7 (remaining=2): reserve=1, initialLimit=1 -> a_focus/f1.go, then pkg/context.md.
-		// - cap=8 (remaining=3): reserve=2, initialLimit=1 -> a_focus/f1.go, pkg/context.md, and Tier 4a survives!
+		// Sweep MaxStagedFiles across every tier boundary:
 		sweepCases := []struct {
 			maxFiles int
 			want     []string
 		}{
-			{3, fullOrder[:3]}, // diff/changes.patch + Tier 1a (2)
-			{5, fullOrder[:5]}, // + Tier 1b (2)
-			{6, append(append([]string(nil), fullOrder[:5]...), "repo/pkg/context.md")},
-			{7, append(append([]string(nil), fullOrder[:5]...), "repo/a_focus/f1.go", "repo/pkg/context.md")},
-			{8, append(append([]string(nil), fullOrder[:5]...), "repo/a_focus/f1.go", "repo/pkg/context.md", "repo/pkg/testdata/sub/case.json")},
-			{10, fullOrder[:10]}, // + Tier 1c (2) + Tier 3 (1) + Tier 4a (2)
-			{13, fullOrder[:13]}, // + Tier 4b (3, including .template)
-			{14, fullOrder[:14]}, // + Tier 5 (1)
-			{15, fullOrder[:15]}, // + Tier 6 (1)
-			{16, fullOrder[:16]}, // + Tier 7 (1) — full dedup check
+			{3, fullOrder[:3]},   // diff/changes.patch + Tier 1a (2)
+			{5, fullOrder[:5]},   // + Tier 1b (2)
+			{6, fullOrder[:6]},   // + Tier 3 (1)
+			{7, fullOrder[:7]},   // + Tier 4a (1)
+			{8, fullOrder[:8]},   // + Tier 4a (2)
+			{10, fullOrder[:10]}, // + Tier 4c (2)
+			{13, fullOrder[:13]}, // + touchedDirAssetSiblings (3, including .template)
+			{14, fullOrder[:14]}, // + otherContext (1)
+			{15, fullOrder[:15]}, // + otherSourceFiles (1)
+			{16, fullOrder[:16]}, // + otherDocFiles (1) — full dedup check
 		}
 
 		for _, tc := range sweepCases {
@@ -2481,15 +2478,15 @@ func TestCARStagingPriority_FullTierCapSweepAndDedup(t *testing.T) {
 		got := stagedPaths(ws.Manifest)
 		want := []string{
 			"targets/01-p.md",
-			"repo/m_exact.go",                    // Tier 1b: focusExact
-			"repo/a_focus/f1.go",                 // Tier 1c: focusDir
-			"repo/k_cited/cited.go",              // Tier 2: targetCited
-			"repo/k_cited/context.md",            // Tier 3: priorityContext
+			"repo/m_exact.go",                     // Tier 1b: focusExact
+			"repo/k_cited/cited.go",               // Tier 2a: citedExact
+			"repo/k_cited/context.md",             // Tier 3: priorityContext
 			"repo/k_cited/testdata/sub/case.json", // Tier 4a: nested testdata
-			"repo/k_cited/z_cited_test.go",       // Tier 4a: same-pkg test
-			"repo/k_cited/a_asset.yaml",          // Tier 4b: non-code asset
-			"repo/b_other/svc.go",                // Tier 6: otherSource
-			"repo/docs/a_doc.md",                 // Tier 7: otherDoc
+			"repo/k_cited/z_cited_test.go",        // Tier 4a: same-pkg test
+			"repo/a_focus/f1.go",                  // Tier 4c: focusDirCode
+			"repo/k_cited/a_asset.yaml",           // touchedDirAssetSiblings
+			"repo/b_other/svc.go",                 // otherSourceFiles
+			"repo/docs/a_doc.md",                  // otherDocFiles
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("plan CAR tier order mismatch:\n got: %v\nwant: %v", got, want)
@@ -2525,8 +2522,8 @@ func TestCARStagingPriority_FullTierCapSweepAndDedup(t *testing.T) {
 			"diff/changes.patch",
 			"repo/pkg/context.md", // Tier 1a: diff-touched context.md ahead of focus_paths & untouched context.md
 			"repo/pkg/z_diff.go",  // Tier 1a
-			"repo/a_focus/f1.go",  // Tier 1c
 			"repo/context.md",     // Tier 3: untouched root priorityContext
+			"repo/a_focus/f1.go",  // Tier 4c: focusDirCode
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("diff-touched context.md order mismatch:\n got: %v\nwant: %v", got, want)
@@ -2628,7 +2625,15 @@ func TestCARStagingPriority_BroadFocusDirReserveAndBackfill(t *testing.T) {
 			// 2 diff files (Tier 1a)
 			"repo/internal/pkg/z_diff_1.go",
 			"repo/pkg/z_diff_2.go",
-			// First 10 focus files (floor(0.6*17) = 10)
+			// 2 priorityContext files (Tier 3) — always ahead of focusDir!
+			"repo/internal/context.md",
+			"repo/internal/pkg/context.md",
+			// All 4 same-package tests & nested testdata (Tier 4a) — always ahead of focusDir!
+			"repo/internal/pkg/testdata/case1.json",
+			"repo/internal/pkg/testdata/sub/case2.yaml",
+			"repo/internal/pkg/z_helper_test.go",
+			"repo/internal/pkg/z_main_test.go",
+			// Remaining 11 slots go to focusDirCodeFiles (Tier 4c, before assets!)
 			"repo/internal/a_mod/f00.go",
 			"repo/internal/a_mod/f01.go",
 			"repo/internal/a_mod/f02.go",
@@ -2639,15 +2644,6 @@ func TestCARStagingPriority_BroadFocusDirReserveAndBackfill(t *testing.T) {
 			"repo/internal/a_mod/f07.go",
 			"repo/internal/a_mod/f08.go",
 			"repo/internal/a_mod/f09.go",
-			// 2 priorityContext files (Tier 3) — must NOT starve Tier 4a!
-			"repo/internal/context.md",
-			"repo/internal/pkg/context.md",
-			// All 4 same-package tests & nested testdata (Tier 4a)
-			"repo/internal/pkg/testdata/case1.json",
-			"repo/internal/pkg/testdata/sub/case2.yaml",
-			"repo/internal/pkg/z_helper_test.go",
-			"repo/internal/pkg/z_main_test.go",
-			// 1 backfilled focus file (before Tier 4b!)
 			"repo/internal/a_mod/f10.go",
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -2699,18 +2695,18 @@ func TestCARStagingPriority_BroadFocusDirReserveAndBackfill(t *testing.T) {
 		got := stagedPaths(ws.Manifest)
 		want := []string{
 			"targets/01-plan.md",
+			"repo/context.md",
+			"repo/internal/context.md",
 			"repo/internal/f00.go",
 			"repo/internal/f01.go",
 			"repo/internal/f02.go",
 			"repo/internal/f03.go",
-			"repo/internal/f04.go",
-			"repo/internal/f05.go",
 		}
 		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("priorityContext-only reserve mismatch:\n got: %v\nwant: %v", got, want)
+			t.Fatalf("priorityContext-before-focusDir mismatch:\n got: %v\nwant: %v", got, want)
 		}
-		if len(ws.Manifest.Warnings) != 0 {
-			t.Fatalf("expected 0 dropped-priority warnings when only priorityContext dropped, got %v", ws.Manifest.Warnings)
+		if len(ws.Manifest.Warnings) != 1 || !strings.Contains(ws.Manifest.Warnings[0], "focus_dir=2") {
+			t.Fatalf("expected 1 dropped-priority warning for focus_dir=2, got %v", ws.Manifest.Warnings)
 		}
 	})
 }
@@ -2943,6 +2939,624 @@ func TestCARStagingPriority_DroppedPriorityWarning_Matrix(t *testing.T) {
 		}
 		if !strings.Contains(w, strconv.Quote("pkg/bad\n## Fake\r\nfile.go")) {
 			t.Fatalf("expected strconv.Quote-escaped path in warning: %q", w)
+		}
+	})
+}
+
+func TestExtractCitedRepoPaths_TablesDiffHeadersAndRootFiles(t *testing.T) {
+	doc := strings.Join([]string{
+		"# Field Feedback Fixtures",
+		"|File|Notes|",
+		"|---|---|",
+		"|internal/hooks/loot.go|tight table cell|",
+		"|webclient-pure.html|root html file|",
+		"--- a/internal/foo.go",
+		"+++ b/webclient-pure.html",
+		"--- a/Makefile",
+		"+++ b/Dockerfile",
+		"Build files: Makefile, Dockerfile, Justfile, CODEOWNERS.",
+		"Prose words that must not match: the, v1.0, e.g., i.e., 3.14, go1.24, etc.",
+	}, "\n")
+
+	files, dirs, hitCap := extractCitedRepoPaths([]byte(doc), maxRawCitedTokens)
+	if hitCap {
+		t.Fatalf("expected hitRawCap=false, got true")
+	}
+	if len(dirs) != 0 {
+		t.Fatalf("expected 0 dirs, got %v", dirs)
+	}
+
+	wantPresent := []string{
+		"internal/hooks/loot.go",
+		"webclient-pure.html",
+		"internal/foo.go",
+		"Makefile",
+		"Dockerfile",
+		"Justfile",
+		"CODEOWNERS",
+	}
+	for _, want := range wantPresent {
+		if !containsString(files, want) {
+			t.Errorf("expected extracted file %q, got %v", want, files)
+		}
+	}
+
+	wantAbsent := []string{
+		"the",
+		"v1.0",
+		"e.g",
+		"e.g.",
+		"i.e",
+		"i.e.",
+		"3.14",
+		"go1.24",
+		"etc",
+	}
+	for _, bad := range wantAbsent {
+		if containsString(files, bad) {
+			t.Errorf("prose token %q must NOT be extracted, got %v", bad, files)
+		}
+	}
+}
+
+func TestStageCAR_TaskTargetsRulesCitationOrderAndDocFiles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("diff_car_scans_task_targets_rules_and_stages_exact_cited_doc", func(t *testing.T) {
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "pkg", "diffed.go"), "package pkg\n// v1\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "auth", "session.go"), "package auth\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "billing", "invoice.go"), "package billing\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "cache", "store.go"), "package cache\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "rulings.md"), "# Owner Rulings\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "other.md"), "# Uncited Doc\n")
+		mustWriteFile(t, filepath.Join(repo, "aaa", "filler.go"), "package aaa\n")
+
+		targetPath := filepath.Join(repo, "docs", "target_notes.md")
+		mustWriteFile(t, targetPath, "Target references `internal/billing/invoice.go`.\n")
+		rulePath := filepath.Join(repo, "docs", "plan.md")
+		mustWriteFile(t, rulePath, "Rule plan references `internal/cache/store.go`.\n")
+
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+
+		// Modify pkg/diffed.go so diffSpec != "".
+		mustWriteFile(t, filepath.Join(repo, "pkg", "diffed.go"), "package pkg\n// v2\n")
+
+		caps := DefaultCaps()
+		// 1 task + 1 rule + 1 diff + 1 target + 1 diffed.go + 4 citedExact (docs/rulings.md,
+		// internal/auth/session.go, internal/billing/invoice.go, internal/cache/store.go) = 9.
+		// aaa/filler.go and docs/other.md must truncate behind Tier 2a!
+		caps.MaxStagedFiles = 9
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			DiffSpec: "working",
+			Targets:  []string{targetPath},
+			Rules:    []string{rulePath},
+			Task:     "Verify internal/auth/session.go and docs/rulings.md.",
+			Caps:     caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		for _, want := range []string{
+			"repo/pkg/diffed.go",
+			"repo/docs/rulings.md",
+			"repo/internal/auth/session.go",
+			"repo/internal/billing/invoice.go",
+			"repo/internal/cache/store.go",
+		} {
+			if !containsString(got, want) {
+				t.Errorf("expected %q staged in Tier 1a/2a, got %v", want, got)
+			}
+		}
+		for _, unwanted := range []string{"repo/aaa/filler.go", "repo/docs/other.md"} {
+			if containsString(got, unwanted) {
+				t.Errorf("uncited %q must not displace Tier 2a exact citations, got %v", unwanted, got)
+			}
+		}
+	})
+
+	t.Run("task_then_targets_then_rules_order_and_single_raw_cap_warning", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, "internal", "from_task", "t.go"), "package fromtask\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "from_target", "tgt.go"), "package fromtarget\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "from_rule", "r.go"), "package fromrule\n")
+		mustWriteFile(t, filepath.Join(repo, "aaa", "filler.go"), "package aaa\n")
+
+		// Rule file floods > maxRawCitedTokens (4096) fake paths before citing internal/from_rule/r.go.
+		// Because scan order is task -> targets -> rules, task and target citations MUST survive!
+		var ruleBuf strings.Builder
+		for i := 0; i < 4200; i++ {
+			fmt.Fprintf(&ruleBuf, "fake/rule_tok_%04d.go\n", i)
+		}
+		ruleBuf.WriteString("And late internal/from_rule/r.go\n")
+
+		extDir := t.TempDir()
+		targetPath := filepath.Join(extDir, "target.md")
+		rule1Path := filepath.Join(extDir, "rule1.md")
+		rule2Path := filepath.Join(extDir, "rule2.md")
+		mustWriteFile(t, targetPath, "Target cites `internal/from_target/tgt.go`.\n")
+		mustWriteFile(t, rule1Path, ruleBuf.String())
+		mustWriteFile(t, rule2Path, "Second rule also floods fake/extra_1.go fake/extra_2.go\n")
+
+		caps := DefaultCaps()
+		// 1 task + 2 rules + 1 target + 2 surviving citedExact (from_task, from_target) = 6.
+		caps.MaxStagedFiles = 6
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{targetPath},
+			Rules:    []string{rule1Path, rule2Path},
+			Task:     "Check internal/from_task/t.go",
+			Caps:     caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage CAR failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		if !containsString(got, "repo/internal/from_task/t.go") {
+			t.Errorf("task citation must survive rule flood (task->targets->rules order), got %v", got)
+		}
+		if !containsString(got, "repo/internal/from_target/tgt.go") {
+			t.Errorf("target citation must survive rule flood (task->targets->rules order), got %v", got)
+		}
+		if containsString(got, "repo/internal/from_rule/r.go") {
+			t.Errorf("late rule citation past raw cap should not be prioritized, got %v", got)
+		}
+
+		// Exactly ONE raw-cap warning across task + target + 2 rules (no duplicates).
+		rawCapWarnings := 0
+		for _, w := range ws.Manifest.Warnings {
+			if strings.Contains(w, "raw_limit=4096") {
+				rawCapWarnings++
+			}
+		}
+		if rawCapWarnings != 1 {
+			t.Fatalf("expected exactly 1 raw-cap warning, got %d in %v", rawCapWarnings, ws.Manifest.Warnings)
+		}
+	})
+}
+
+func TestStageBAR_CitationIsolationPreserved(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t)
+	mustWriteFile(t, filepath.Join(repo, "internal", "secret_logic", "auth.go"), "package secretlogic\n")
+	mustWriteFile(t, filepath.Join(repo, "docs", "rulings.md"), "# Rulings\n")
+	targetPath := filepath.Join(repo, "spec.md")
+	rulePath := filepath.Join(repo, "rules.md")
+	mustWriteFile(t, targetPath, "Cites `internal/secret_logic/auth.go` and `docs/rulings.md`.\n")
+	mustWriteFile(t, rulePath, "Rule cites `internal/secret_logic/auth.go`.\n")
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial")
+
+	ws, err := Stage(ctx, StageRequest{
+		Mode:     ModeBAR,
+		RepoRoot: repo,
+		Targets:  []string{targetPath},
+		Rules:    []string{rulePath},
+		Task:     "Audit internal/secret_logic/auth.go and docs/rulings.md",
+	})
+	if err != nil {
+		t.Fatalf("Stage BAR failed: %v", err)
+	}
+	defer ws.Close()
+
+	for _, p := range stagedPaths(ws.Manifest) {
+		if strings.HasPrefix(p, "repo/") {
+			t.Fatalf("BAR mode must stage zero cited repo files, found %q in %v", p, stagedPaths(ws.Manifest))
+		}
+	}
+}
+
+func TestStageCAR_CitedExactBeatsFocusDirUnderFileAndByteCaps(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cited_exact_beats_focus_dir_under_file_cap", func(t *testing.T) {
+		repo := t.TempDir()
+		for i := 0; i < 10; i++ {
+			mustWriteFile(t, filepath.Join(repo, "a_focus", fmt.Sprintf("f%02d.go", i)), "package afocus\n")
+		}
+		mustWriteFile(t, filepath.Join(repo, "z_task", "from_task.go"), "package ztask\n")
+		mustWriteFile(t, filepath.Join(repo, "z_target", "from_target.go"), "package ztarget\n")
+		mustWriteFile(t, filepath.Join(repo, "z_rule", "from_rule.go"), "package zrule\n")
+
+		extDir := t.TempDir()
+		targetPath := filepath.Join(extDir, "target.md")
+		rulePath := filepath.Join(extDir, "rule.md")
+		mustWriteFile(t, targetPath, "Target cites `z_target/from_target.go`.\n")
+		mustWriteFile(t, rulePath, "Rule cites `z_rule/from_rule.go`.\n")
+
+		caps := DefaultCaps()
+		// 1 task + 1 rule + 1 target + 3 citedExact + 2 focusDir = 8.
+		caps.MaxStagedFiles = 8
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{targetPath},
+			Rules:      []string{rulePath},
+			Task:       "Check z_task/from_task.go",
+			FocusPaths: []string{"a_focus"},
+			Caps:       caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"meta/task.md",
+			"rules/01-rule.md",
+			"targets/01-target.md",
+			// Tier 2a: all 3 citedExact files BEFORE focusDir!
+			"repo/z_rule/from_rule.go",
+			"repo/z_target/from_target.go",
+			"repo/z_task/from_task.go",
+			// Tier 4c: remaining 2 slots go to focusDir
+			"repo/a_focus/f00.go",
+			"repo/a_focus/f01.go",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("file-cap order mismatch:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("cited_exact_beats_focus_dir_under_byte_cap", func(t *testing.T) {
+		repo := t.TempDir()
+		bigBody := "package afocus\n// " + strings.Repeat("A", 400) + "\n"
+		for i := 0; i < 6; i++ {
+			mustWriteFile(t, filepath.Join(repo, "a_focus", fmt.Sprintf("f%02d.go", i)), bigBody)
+		}
+		mustWriteFile(t, filepath.Join(repo, "z_cited", "exact.go"), "package zcited\n// exact\n")
+
+		extDir := t.TempDir()
+		targetPath := filepath.Join(extDir, "target.md")
+		mustWriteFile(t, targetPath, "Cites `z_cited/exact.go`.\n")
+
+		caps := DefaultCaps()
+		caps.MaxStagedFiles = 50
+		// Enough for target (~26B) + z_cited/exact.go (~24B) + 1 focus file (~420B), NOT 6 focus files (~2520B).
+		caps.MaxTotalStagedBytes = 600
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{targetPath},
+			FocusPaths: []string{"a_focus"},
+			Caps:       caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		if !containsString(got, "repo/z_cited/exact.go") {
+			t.Fatalf("citedExact z_cited/exact.go must survive tight byte cap ahead of focusDir, got %v", got)
+		}
+		if got[1] != "repo/z_cited/exact.go" {
+			t.Fatalf("expected z_cited/exact.go at index 1 ahead of focusDir, got %v", got)
+		}
+	})
+
+	t.Run("symmetric_60_40_slot_and_byte_reserve_backfill_and_oversized_skip", func(t *testing.T) {
+		// Part A: Slot-cap 60/40 split with remSlots=5 -> citedSlots=3 (60%), focusSlots=2 (40%).
+		repoA := t.TempDir()
+		for i := 0; i < 5; i++ {
+			mustWriteFile(t, filepath.Join(repoA, "internal", "cdir", fmt.Sprintf("c%02d.go", i)), "package cdir\n")
+			mustWriteFile(t, filepath.Join(repoA, "internal", "fdir", fmt.Sprintf("f%02d.go", i)), "package fdir\n")
+		}
+		// Assets in citedDir and focusDir must defer below code siblings!
+		mustWriteFile(t, filepath.Join(repoA, "internal", "cdir", "a_asset.yaml"), "a: 1\n")
+		mustWriteFile(t, filepath.Join(repoA, "internal", "fdir", "a_asset.yaml"), "b: 2\n")
+
+		extDir := t.TempDir()
+		targetA := filepath.Join(extDir, "planA.md")
+		mustWriteFile(t, targetA, "Cites dir `internal/cdir/`.\n")
+
+		capsA := DefaultCaps()
+		// 1 target + 5 remaining slots -> 3 citedDirCode (60%) + 2 focusDirCode (40%).
+		capsA.MaxStagedFiles = 6
+		wsA, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repoA,
+			Targets:    []string{targetA},
+			FocusPaths: []string{"internal/fdir"},
+			Caps:       capsA,
+		})
+		if err != nil {
+			t.Fatalf("Stage slot-split failed: %v", err)
+		}
+		defer wsA.Close()
+
+		gotA := stagedPaths(wsA.Manifest)
+		wantA := []string{
+			"targets/01-planA.md",
+			"repo/internal/cdir/c00.go",
+			"repo/internal/cdir/c01.go",
+			"repo/internal/cdir/c02.go",
+			"repo/internal/fdir/f00.go",
+			"repo/internal/fdir/f01.go",
+		}
+		if !reflect.DeepEqual(gotA, wantA) {
+			t.Fatalf("60/40 slot-split order mismatch:\n got: %v\nwant: %v", gotA, wantA)
+		}
+
+		// Part B: Byte-cap 60/40 split with oversized file skipped to backfill without aborting tier.
+		// Target is ~26 bytes. Set MaxTotalStagedBytes = 1026 -> remBytes = ~1000.
+		// Tier 4b byte reserve = 600 bytes; Tier 4c byte reserve = 400 bytes.
+		// c00_big.go is 700 bytes (> 600 tier reserve -> skipped to deferredCited without aborting!),
+		// c01_small.go is 150 bytes (fits in Tier 4b!).
+		// f00_small.go is 150 bytes (fits in Tier 4c!).
+		// Remaining global bytes after Tier 4b+4c: ~1000 - 150 - 150 = ~700 bytes ->
+		// Tier 4d backfill stages c00_big.go (700 bytes) if it fits, or skips to next smaller file!
+		repoB := t.TempDir()
+		mustWriteFile(t, filepath.Join(repoB, "internal", "cdir", "c00_big.go"), "package cdir\n// "+strings.Repeat("C", 650)+"\n")
+		mustWriteFile(t, filepath.Join(repoB, "internal", "cdir", "c01_small.go"), "package cdir\n// "+strings.Repeat("c", 100)+"\n")
+		mustWriteFile(t, filepath.Join(repoB, "internal", "fdir", "f00_small.go"), "package fdir\n// "+strings.Repeat("f", 100)+"\n")
+		mustWriteFile(t, filepath.Join(repoB, "internal", "cdir", "a_asset.yaml"), "k: v\n")
+		mustWriteFile(t, filepath.Join(repoB, "internal", "fdir", "a_asset.yaml"), "k: v\n")
+
+		targetB := filepath.Join(extDir, "planB.md")
+		mustWriteFile(t, targetB, "Cites dir `internal/cdir/`.\n")
+
+		capsB := DefaultCaps()
+		capsB.MaxStagedFiles = 50
+		capsB.MaxTotalStagedBytes = 1050
+		wsB, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repoB,
+			Targets:    []string{targetB},
+			FocusPaths: []string{"internal/fdir"},
+			Caps:       capsB,
+		})
+		if err != nil {
+			t.Fatalf("Stage byte-split failed: %v", err)
+		}
+		defer wsB.Close()
+
+		gotB := stagedPaths(wsB.Manifest)
+		wantB := []string{
+			"targets/01-planB.md",
+			"repo/internal/cdir/c01_small.go", // Tier 4b: c00_big skipped without aborting!
+			"repo/internal/fdir/f00_small.go", // Tier 4c: focusDir gets its 40% byte reserve!
+			"repo/internal/cdir/c00_big.go",   // Tier 4d backfill: deferredCited fits in remaining global bytes!
+			"repo/internal/cdir/a_asset.yaml", // citedDirAssetFiles after code siblings
+			"repo/internal/fdir/a_asset.yaml", // focusDirAssetFiles after citedDirAssetFiles
+		}
+		if !reflect.DeepEqual(gotB, wantB) {
+			t.Fatalf("60/40 byte-split + backfill order mismatch:\n got: %v\nwant: %v", gotB, wantB)
+		}
+
+		// Part C: remSlots == 1 -> citedDirCodeFiles gets min 1 slot when remSlots > 0.
+		capsC := DefaultCaps()
+		capsC.MaxStagedFiles = 2 // 1 target + 1 remaining slot -> min 1 slot for citedDirCodeFiles
+		wsC, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repoA,
+			Targets:    []string{targetA},
+			FocusPaths: []string{"internal/fdir"},
+			Caps:       capsC,
+		})
+		if err != nil {
+			t.Fatalf("Stage remSlots=1 failed: %v", err)
+		}
+		defer wsC.Close()
+
+		gotC := stagedPaths(wsC.Manifest)
+		wantC := []string{
+			"targets/01-planA.md",
+			"repo/internal/cdir/c00.go",
+		}
+		if !reflect.DeepEqual(gotC, wantC) {
+			t.Fatalf("remSlots=1 min-1-slot mismatch:\n got: %v\nwant: %v", gotC, wantC)
+		}
+	})
+
+	t.Run("dropped_priority_warning_lists_cited_exact_before_cited_dir", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, "internal", "aaa_dir", "d1.go"), "package aaadir\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "aaa_dir", "d2.go"), "package aaadir\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "zzz_exact", "e1.go"), "package zzzexact\n")
+
+		extDir := t.TempDir()
+		targetPath := filepath.Join(extDir, "plan.md")
+		mustWriteFile(t, targetPath, "Cites `internal/aaa_dir/` and exact `internal/zzz_exact/e1.go`.\n")
+
+		caps := DefaultCaps()
+		caps.MaxStagedFiles = 1 // Only target fits -> all 3 cited files dropped.
+		ws, err := Stage(ctx, StageRequest{
+			Mode:     ModeCAR,
+			RepoRoot: repo,
+			Targets:  []string{targetPath},
+			Caps:     caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		if len(ws.Manifest.Warnings) != 1 {
+			t.Fatalf("expected 1 dropped-priority warning, got %v", ws.Manifest.Warnings)
+		}
+		w := ws.Manifest.Warnings[0]
+		exactIdx := strings.Index(w, strconv.Quote("internal/zzz_exact/e1.go"))
+		dirIdx := strings.Index(w, strconv.Quote("internal/aaa_dir/d1.go"))
+		if exactIdx < 0 || dirIdx < 0 {
+			t.Fatalf("warning missing expected cited paths: %q", w)
+		}
+		if exactIdx >= dirIdx {
+			t.Fatalf("expected citedExact before citedDir in warning, got %q", w)
+		}
+	})
+
+	t.Run("cited_dir_overflow_past_200_does_not_jump_into_tier_4a_ahead_of_tier_4b_4c", func(t *testing.T) {
+		repo := t.TempDir()
+		// Create 205 files in a cited directory (exceeding maxMatchedCitedFiles=200).
+		for i := 0; i < 205; i++ {
+			mustWriteFile(t, filepath.Join(repo, "internal", "bigcited", fmt.Sprintf("c%03d.go", i)), "package bigcited\n")
+		}
+		// Create 5 files in a focus directory.
+		for i := 0; i < 5; i++ {
+			mustWriteFile(t, filepath.Join(repo, "internal", "focuspkg", fmt.Sprintf("f%02d.go", i)), "package focuspkg\n")
+		}
+
+		extDir := t.TempDir()
+		targetPath := filepath.Join(extDir, "plan.md")
+		mustWriteFile(t, targetPath, "Cites broad directory `internal/bigcited/`.\n")
+
+		caps := DefaultCaps()
+		// 1 target + 10 remaining slots -> 6 citedDirCode (60%: c000..c005) + 4 focusDirCode (40%: f00..f03).
+		// Overflow files c200..c204 must NOT jump into Tier 4a ahead of Tier 4b/4c!
+		caps.MaxStagedFiles = 11
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			Targets:    []string{targetPath},
+			FocusPaths: []string{"internal/focuspkg"},
+			Caps:       caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"targets/01-plan.md",
+			"repo/internal/bigcited/c000.go",
+			"repo/internal/bigcited/c001.go",
+			"repo/internal/bigcited/c002.go",
+			"repo/internal/bigcited/c003.go",
+			"repo/internal/bigcited/c004.go",
+			"repo/internal/bigcited/c005.go",
+			"repo/internal/focuspkg/f00.go",
+			"repo/internal/focuspkg/f01.go",
+			"repo/internal/focuspkg/f02.go",
+			"repo/internal/focuspkg/f03.go",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("citedDir overflow leaked ahead of Tier 4b/4c:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("diff_touched_dir_also_cited_keeps_same_package_test_in_tier_4a_ahead_of_4b_4c", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git not found in PATH")
+		}
+		repo := initTestGitRepo(t)
+		mustWriteFile(t, filepath.Join(repo, "internal", "pkg", "mod.go"), "package pkg\n// v1\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "pkg", "z_mod_test.go"), "package pkg\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "othercited", "a0.go"), "package othercited\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "othercited", "a1.go"), "package othercited\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "focuspkg", "f0.go"), "package focuspkg\n")
+		mustWriteFile(t, filepath.Join(repo, "internal", "focuspkg", "f1.go"), "package focuspkg\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+
+		// Modify internal/pkg/mod.go so internal/pkg is diff-touched.
+		mustWriteFile(t, filepath.Join(repo, "internal", "pkg", "mod.go"), "package pkg\n// v2\n")
+
+		extDir := t.TempDir()
+		planPath := filepath.Join(extDir, "plan.md")
+		// Cite both internal/pkg/ (the diff-touched dir) and internal/othercited/.
+		mustWriteFile(t, planPath, "Cites `internal/pkg/` and `internal/othercited/`.\n")
+
+		caps := DefaultCaps()
+		// 1 diff + 1 target + 1 diffFile (mod.go) + 1 Tier 4a (z_mod_test.go) + 1 Tier 4b (a0.go) + 1 Tier 4c (f0.go) = 6 slots.
+		caps.MaxStagedFiles = 6
+		ws, err := Stage(ctx, StageRequest{
+			Mode:       ModeCAR,
+			RepoRoot:   repo,
+			DiffSpec:   "working",
+			Targets:    []string{planPath},
+			FocusPaths: []string{"internal/focuspkg"},
+			Caps:       caps,
+		})
+		if err != nil {
+			t.Fatalf("Stage failed: %v", err)
+		}
+		defer ws.Close()
+
+		got := stagedPaths(ws.Manifest)
+		want := []string{
+			"diff/changes.patch",
+			"targets/01-plan.md",
+			"repo/internal/pkg/mod.go",        // Tier 1a: diff file
+			"repo/internal/pkg/z_mod_test.go", // Tier 4a: untouched same-package test stays ahead of Tier 4b/4c!
+			"repo/internal/othercited/a0.go",  // Tier 4b: citedDirCodeFiles
+			"repo/internal/focuspkg/f0.go",    // Tier 4c: focusDirCodeFiles
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("diff-touched dir also cited demoted same-package test:\n got: %v\nwant: %v", got, want)
+		}
+	})
+
+	t.Run("exclude_globs_empty_diff_fail_closed_diff_only_vs_warn_with_target", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git not found in PATH")
+		}
+		repo := initTestGitRepo(t)
+		appPath := filepath.Join(repo, "app.go")
+		mustWriteFile(t, appPath, "package app\n")
+		mustWriteFile(t, filepath.Join(repo, "fixtures", "only.json"), "{\"v\":1}\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+
+		mustWriteFile(t, filepath.Join(repo, "fixtures", "only.json"), "{\"v\":2}\n")
+
+		// diffOnly == true must fail closed with secerr.ErrValidation mentioning exclude_globs.
+		wsFail, err := Stage(ctx, StageRequest{
+			Mode:              ModeCAR,
+			RepoRoot:          repo,
+			DiffSpec:          "working",
+			ExtraExcludeGlobs: []string{"fixtures/*.json"},
+		})
+		if wsFail != nil {
+			_ = wsFail.Close()
+		}
+		if !errors.Is(err, secerr.ErrValidation) || !strings.Contains(err.Error(), "exclude_globs") {
+			t.Fatalf("diffOnly with all changes excluded: got %v, want ErrValidation mentioning exclude_globs", err)
+		}
+
+		// !diffOnly (explicit target + diff) must succeed with empty-diff warning and ExcludedItem.
+		ws, err := Stage(ctx, StageRequest{
+			Mode:              ModeCAR,
+			RepoRoot:          repo,
+			DiffSpec:          "working",
+			Targets:           []string{appPath},
+			ExtraExcludeGlobs: []string{"fixtures/*.json"},
+		})
+		if err != nil {
+			t.Fatalf("target + diff with all diff changes excluded: unexpected error: %v", err)
+		}
+		defer ws.Close()
+
+		var sawWarn, sawExcluded bool
+		for _, w := range ws.Manifest.Warnings {
+			lower := strings.ToLower(w)
+			if strings.Contains(lower, "empty") && strings.Contains(lower, "exclude_globs") {
+				sawWarn = true
+				break
+			}
+		}
+		for _, ex := range ws.Manifest.Excluded {
+			if ex.Path == "diff/changes.patch" && strings.Contains(ex.Reason, "exclude_globs") {
+				sawExcluded = true
+				break
+			}
+		}
+		if !sawWarn {
+			t.Fatalf("expected empty-diff warning mentioning exclude_globs, got %v", ws.Manifest.Warnings)
+		}
+		if !sawExcluded {
+			t.Fatalf("expected ExcludedItem for diff/changes.patch mentioning exclude_globs, got %+v", ws.Manifest.Excluded)
 		}
 	})
 }

@@ -2403,3 +2403,104 @@ func TestMCP_RepoRelativeCollisionAndCWDFallbackWarning(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPExcludeGlobsForwarding(t *testing.T) {
+	wantGlobs := []string{"fixtures/*.json", "*.snap.json"}
+
+	var gotReviewGlobs, gotEstimateGlobs, gotStartEstimateGlobs, gotStartReviewGlobs []string
+	reviewDone := make(chan struct{}, 2)
+
+	fb := &fakeBackend{
+		reviewFn: func(_ context.Context, req service.ReviewRequest, _ io.Writer) (service.ReviewOutput, error) {
+			gotReviewGlobs = append([]string(nil), req.ExcludeGlobs...)
+			gotStartReviewGlobs = append([]string(nil), req.ExcludeGlobs...)
+			reviewDone <- struct{}{}
+			return service.ReviewOutput{Result: review.Result{Mode: evidence.ModeCAR, Provider: "mock"}}, nil
+		},
+		estimateFn: func(_ context.Context, req service.EstimateRequest, _ io.Writer) (service.EstimateJSON, error) {
+			gotEstimateGlobs = append([]string(nil), req.ExcludeGlobs...)
+			gotStartEstimateGlobs = append([]string(nil), req.ExcludeGlobs...)
+			return service.EstimateJSON{Mode: "car", Provider: "mock"}, nil
+		},
+	}
+
+	env := startInMemoryTestServer(t, Config{}, fb)
+	ctx := context.Background()
+
+	t.Run("schema_exposes_exclude_globs", func(t *testing.T) {
+		listRes, err := env.clientSession.ListTools(ctx, nil)
+		if err != nil {
+			t.Fatalf("ListTools failed: %v", err)
+		}
+		for _, tool := range listRes.Tools {
+			if tool.Name == "skeptics_review" || tool.Name == "skeptics_start_review" || tool.Name == "skeptics_estimate" {
+				schemaMap := tool.InputSchema.(map[string]any)
+				props := schemaMap["properties"].(map[string]any)
+				if _, ok := props["exclude_globs"]; !ok {
+					t.Fatalf("%s schema missing exclude_globs property", tool.Name)
+				}
+			}
+		}
+	})
+
+	t.Run("skeptics_estimate_forwards_exclude_globs", func(t *testing.T) {
+		gotEstimateGlobs = nil
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_estimate",
+			Arguments: map[string]any{
+				"mode":          "car",
+				"exclude_globs": wantGlobs,
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_estimate failed: err=%v res=%+v", err, res)
+		}
+		if !reflect.DeepEqual(gotEstimateGlobs, wantGlobs) {
+			t.Fatalf("EstimateRequest.ExcludeGlobs = %#v, want %#v", gotEstimateGlobs, wantGlobs)
+		}
+	})
+
+	t.Run("skeptics_review_forwards_exclude_globs", func(t *testing.T) {
+		gotReviewGlobs = nil
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_review",
+			Arguments: map[string]any{
+				"mode":          "car",
+				"exclude_globs": wantGlobs,
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_review failed: err=%v res=%+v", err, res)
+		}
+		<-reviewDone
+		if !reflect.DeepEqual(gotReviewGlobs, wantGlobs) {
+			t.Fatalf("ReviewRequest.ExcludeGlobs = %#v, want %#v", gotReviewGlobs, wantGlobs)
+		}
+	})
+
+	t.Run("skeptics_start_review_forwards_exclude_globs_to_preflight_estimate_and_async_review", func(t *testing.T) {
+		gotStartEstimateGlobs = nil
+		gotStartReviewGlobs = nil
+		res, err := env.clientSession.CallTool(ctx, &mcp.CallToolParams{
+			Name: "skeptics_start_review",
+			Arguments: map[string]any{
+				"mode":          "car",
+				"exclude_globs": wantGlobs,
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_start_review failed: err=%v res=%+v", err, res)
+		}
+		select {
+		case <-reviewDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for async review to run")
+		}
+		if !reflect.DeepEqual(gotStartEstimateGlobs, wantGlobs) {
+			t.Fatalf("start_review preflight EstimateRequest.ExcludeGlobs = %#v, want %#v", gotStartEstimateGlobs, wantGlobs)
+		}
+		if !reflect.DeepEqual(gotStartReviewGlobs, wantGlobs) {
+			t.Fatalf("start_review async ReviewRequest.ExcludeGlobs = %#v, want %#v", gotStartReviewGlobs, wantGlobs)
+		}
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/pruuk/council_of_skeptics/internal/evidence"
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
 
@@ -63,6 +64,9 @@ func (c *Config) Validate() error {
 
 	if err := c.StagingCaps.Validate(); err != nil {
 		return err
+	}
+	if _, err := evidence.ValidateExcludeGlobs(c.ExtraExcludeGlobs); err != nil {
+		return fmt.Errorf("extra_exclude_globs: %w", err)
 	}
 
 	if len(c.Profiles) == 0 {

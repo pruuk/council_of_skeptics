@@ -22,27 +22,29 @@ const (
 
 	// Shared domain-agnostic Stage 3 & Stage 4 protocol invariants emitted in
 	// both code/spec and TargetCopy system prompts.
+	stage2TaskQuestionsRule           = "- Task questions: when meta/task.md contains explicit or numbered verification questions relevant to your charter, examine each one and record its outcome in task_question_checks (status: \"defect_found\", \"verified_clean\", or \"blocked_unstaged\", with a concrete file:line or unstaged-path note); omit task_question_checks when meta/task.md has no explicit questions or none apply to your charter.\n"
 	stage3RealFindingIDRule           = "- Only reference real F-* IDs present in the anonymized findings list.\n"
 	stage4StrictPartitionRule         = "- STRICT PARTITION: When candidate findings exist, EVERY F-* and S3-* ID MUST appear in EXACTLY ONE entry across findings, concerns, observations, and dismissed (no silent drops, no overlap, no unknown or duplicate IDs).\n"
 	stage4ZeroFindingInvariantRule    = "- ZERO-FINDING INVARIANT: When Stage 2 produced 0 findings, findings, concerns, observations, and dismissed MUST ALL be empty arrays []; record any gaps strictly in coverage_audit.\n"
 	stage4CoverageAuditRule           = "- COVERAGE AUDIT: charter_coverage MUST include every selected charter_id exactly once with status in {covered, partial, gap, unrepairable} and concrete notes.\n"
 	stage4TimedOutReviewersRule       = "- TIMED-OUT REVIEWERS: Mark any charter in stage2_timed_out with status \"gap\" in charter_coverage and record any Stage 2 or Stage 3 timeouts in blind_spots.\n"
-	stage4UnansweredTaskQuestionsRule = "- UNANSWERED TASK QUESTIONS: When meta/task.md asks explicit verification questions that no reviewer examined or answered, list each unanswered question concisely in coverage_audit.unanswered_task_questions (omit or [] when all task questions were answered or none were asked).\n"
+	stage4UnansweredTaskQuestionsRule = "- UNANSWERED TASK QUESTIONS: When meta/task.md asks explicit verification questions, treat questions recorded in stage2_task_question_checks with status \"defect_found\" or \"verified_clean\" as answered; list only unexamined or \"blocked_unstaged\" questions concisely in coverage_audit.unanswered_task_questions (omit or [] when all task questions were answered or none were asked).\n"
 )
 
 // Stage4PromptInput bundles all inputs needed to build the Stage 4 Adjudicator UserPrompt.
 type Stage4PromptInput struct {
-	EvidenceContext   string
-	ToolsEnabled      bool
-	SelectedCharters  []charter.Charter
-	Stage2Findings    []IndexedFinding
-	Stage3Challenges  []CharterChallenges
-	Stage3NewFindings []IndexedFinding
-	FlaggedOutputs    []FlaggedOutput
-	Warnings          []string
-	Stage2TimedOut    []string
-	Stage3TimedOut    []string
-	LiteStage3Skipped bool
+	EvidenceContext    string
+	ToolsEnabled       bool
+	SelectedCharters   []charter.Charter
+	Stage2Findings     []IndexedFinding
+	TaskQuestionChecks []AnonymizedTaskCheck
+	Stage3Challenges   []CharterChallenges
+	Stage3NewFindings  []IndexedFinding
+	FlaggedOutputs     []FlaggedOutput
+	Warnings           []string
+	Stage2TimedOut     []string
+	Stage3TimedOut     []string
+	LiteStage3Skipped  bool
 }
 
 // formatStagingTruncations formats the neutral staging-truncation notice
@@ -206,6 +208,7 @@ func BuildStage2SystemPrompt(c charter.Charter, mode evidence.Mode, toolsEnabled
 	b.WriteString("- Never use blank strings or placeholders (n/a, none, tbd, todo, -, ..., unknown) in any required field.\n")
 	b.WriteString("- If you find no qualifying defects, set no_findings=true, findings=[], and provide a concrete no_findings_rationale explaining what you verified.\n")
 	b.WriteString("- If you report findings, set no_findings=false and leave no_findings_rationale=\"\".\n")
+	b.WriteString(stage2TaskQuestionsRule)
 	b.WriteString("- Never fabricate evidence or file paths.\n")
 	return b.String()
 }
@@ -382,23 +385,25 @@ func BuildStage4UserPrompt(in Stage4PromptInput) (string, error) {
 	}
 
 	packet := struct {
-		SelectedCharters  []rosterEntry       `json:"selected_charters"`
-		Stage2Findings    []IndexedFinding    `json:"stage2_findings"`
-		Stage3Challenges  []CharterChallenges `json:"stage3_challenges"`
-		Stage3NewFindings []IndexedFinding    `json:"stage3_new_findings"`
-		FlaggedOutputs    []FlaggedOutput     `json:"flagged_outputs"`
-		Warnings          []string            `json:"warnings"`
-		Stage2TimedOut    []string            `json:"stage2_timed_out,omitempty"`
-		Stage3TimedOut    []string            `json:"stage3_timed_out,omitempty"`
+		SelectedCharters         []rosterEntry         `json:"selected_charters"`
+		Stage2Findings           []IndexedFinding      `json:"stage2_findings"`
+		Stage2TaskQuestionChecks []AnonymizedTaskCheck `json:"stage2_task_question_checks,omitempty"`
+		Stage3Challenges         []CharterChallenges   `json:"stage3_challenges"`
+		Stage3NewFindings        []IndexedFinding      `json:"stage3_new_findings"`
+		FlaggedOutputs           []FlaggedOutput       `json:"flagged_outputs"`
+		Warnings                 []string              `json:"warnings"`
+		Stage2TimedOut           []string              `json:"stage2_timed_out,omitempty"`
+		Stage3TimedOut           []string              `json:"stage3_timed_out,omitempty"`
 	}{
-		SelectedCharters:  roster,
-		Stage2Findings:    nonNilSlice(in.Stage2Findings),
-		Stage3Challenges:  nonNilSlice(in.Stage3Challenges),
-		Stage3NewFindings: nonNilSlice(in.Stage3NewFindings),
-		FlaggedOutputs:    nonNilSlice(in.FlaggedOutputs),
-		Warnings:          nonNilSlice(in.Warnings),
-		Stage2TimedOut:    in.Stage2TimedOut,
-		Stage3TimedOut:    in.Stage3TimedOut,
+		SelectedCharters:         roster,
+		Stage2Findings:           nonNilSlice(in.Stage2Findings),
+		Stage2TaskQuestionChecks: in.TaskQuestionChecks,
+		Stage3Challenges:         nonNilSlice(in.Stage3Challenges),
+		Stage3NewFindings:        nonNilSlice(in.Stage3NewFindings),
+		FlaggedOutputs:           nonNilSlice(in.FlaggedOutputs),
+		Warnings:                 nonNilSlice(in.Warnings),
+		Stage2TimedOut:           in.Stage2TimedOut,
+		Stage3TimedOut:           in.Stage3TimedOut,
 	}
 
 	packetJSON, err := json.Marshal(packet)

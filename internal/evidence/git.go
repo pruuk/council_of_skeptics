@@ -750,15 +750,23 @@ func validateDiffRef(ref string) error {
 	return nil
 }
 
-// Diff runs a hardened git diff for spec ("staged", "working", or a validated
-// ref/range), excluding secret paths and killing git immediately if stdout
-// exceeds maxBytes.
-func (r *safeGitRunner) Diff(ctx context.Context, repoRoot, spec string, maxBytes int64) ([]byte, error) {
-	if maxBytes <= 0 {
-		return nil, fmt.Errorf("%w: maxBytes must be positive", secerr.ErrValidation)
+func buildDiffBaseArgs(spec string, quiet bool) ([]string, error) {
+	var args []string
+	if quiet {
+		switch spec {
+		case "staged":
+			args = []string{"diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"}
+		case "working":
+			args = []string{"diff", "--quiet", "--no-ext-diff", "--no-textconv"}
+		default:
+			if err := validateDiffRef(spec); err != nil {
+				return nil, err
+			}
+			args = []string{"diff", "--quiet", "--no-ext-diff", "--no-textconv", spec}
+		}
+		return args, nil
 	}
 
-	var args []string
 	switch spec {
 	case "staged":
 		args = []string{"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"}
@@ -770,9 +778,29 @@ func (r *safeGitRunner) Diff(ctx context.Context, repoRoot, spec string, maxByte
 		}
 		args = []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", spec}
 	}
+	return args, nil
+}
+
+// Diff runs a hardened git diff for spec ("staged", "working", or a validated
+// ref/range), excluding secret paths and any validated extraExcludes globs, and
+// killing git immediately if stdout exceeds maxBytes.
+func (r *safeGitRunner) Diff(ctx context.Context, repoRoot, spec string, maxBytes int64, extraExcludes []string) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("%w: maxBytes must be positive", secerr.ErrValidation)
+	}
+	validatedExcludes, err := ValidateExcludeGlobs(extraExcludes)
+	if err != nil {
+		return nil, err
+	}
+
+	args, err := buildDiffBaseArgs(spec, false)
+	if err != nil {
+		return nil, err
+	}
 
 	args = append(args, "--", ".")
 	args = append(args, secretGitPathspecExcludes()...)
+	args = append(args, excludeGlobsToGitPathspecs(validatedExcludes)...)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -797,6 +825,43 @@ func (r *safeGitRunner) Diff(ctx context.Context, repoRoot, spec string, maxByte
 		return nil, fmt.Errorf("git diff %q failed: %w", spec, err)
 	}
 	return stdout, nil
+}
+
+// HasDiffChanges reports whether git diff for spec has any non-secret changes
+// using `git diff --quiet` (zero stdout bytes: exit 0 = false, exit 1 = true,
+// exit > 1 = error).
+func (r *safeGitRunner) HasDiffChanges(ctx context.Context, repoRoot, spec string) (bool, error) {
+	args, err := buildDiffBaseArgs(spec, true)
+	if err != nil {
+		return false, err
+	}
+	args = append(args, "--", ".")
+	args = append(args, secretGitPathspecExcludes()...)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd, err := r.newCmd(runCtx, repoRoot, args...)
+	if err != nil {
+		return false, err
+	}
+
+	_, stderr, _, err := runBounded(cmd, cancel, 1024, maxGitStderrBytes)
+	if err == nil {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return true, nil
+	}
+	msg := strings.TrimSpace(string(stderr))
+	if msg != "" {
+		return false, fmt.Errorf("git diff --quiet %q failed: %w (%s)", spec, err, msg)
+	}
+	return false, fmt.Errorf("git diff --quiet %q failed: %w", spec, err)
 }
 
 // ListFiles enumerates tracked and non-ignored untracked files via

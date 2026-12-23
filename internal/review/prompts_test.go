@@ -752,8 +752,9 @@ func TestBuildManifestSummary_PromptSourceAndStage4UnansweredQuestions(t *testin
 }
 
 // TestCodeSpecPrompts_ByteIdenticalToPreM15Golden guards against unintended
-// drift in code/spec prompts by comparing against golden snapshots captured
-// from pre-M15 commit af4d06c.
+// drift in code/spec prompts by comparing against golden snapshots (originally
+// captured pre-M15 commit af4d06c; Stage 2 & Stage 4 goldens updated in M19 for
+// stage2TaskQuestionsRule and stage4UnansweredTaskQuestionsRule).
 func TestCodeSpecPrompts_ByteIdenticalToPreM15Golden(t *testing.T) {
 	builtins, err := charter.LoadBuiltins()
 	if err != nil {
@@ -996,6 +997,127 @@ func TestSectionedPromptsAndSchemas_Under24KiBBudget(t *testing.T) {
 		p4Sec := BuildStage4SectionedSystemPrompt(mode)
 		if total := len(p4Sec) + len(s4Schema); total > provider.MaxClaudeFlagBytes {
 			t.Errorf("Stage 4 sectioned prompt+schema (%s) = %d > %d", mode, total, provider.MaxClaudeFlagBytes)
+		}
+	}
+}
+
+func TestStage2TaskQuestionsRule_AllNonCopyChartersAndCopyOmitted(t *testing.T) {
+	builtins, err := charter.LoadBuiltins()
+	if err != nil {
+		t.Fatalf("LoadBuiltins: %v", err)
+	}
+	customCharter := charter.Charter{
+		ID:          "custom-domain-audit",
+		Name:        "Custom Domain Audit",
+		Group:       charter.GroupSpecialist,
+		Targets:     charter.TargetBoth,
+		Mission:     "Audit domain invariants.",
+		KeyQuestion: "Are domain invariants upheld?",
+		Checklist:   []string{"Check domain state transitions"},
+		Exclusions:  []string{"Formatting nits"},
+	}
+
+	s2Schema := Stage2Schema()
+	allNonCopy := append([]charter.Charter{}, customCharter)
+	var copyCharters []charter.Charter
+	for _, c := range builtins {
+		if c.Targets == charter.TargetCopy {
+			copyCharters = append(copyCharters, c)
+		} else {
+			allNonCopy = append(allNonCopy, c)
+		}
+	}
+	if len(allNonCopy) < 2 || len(copyCharters) == 0 {
+		t.Fatalf("unexpected charter partition: nonCopy=%d copy=%d", len(allNonCopy), len(copyCharters))
+	}
+
+	for _, c := range allNonCopy {
+		for _, tk := range []charter.TargetKind{"", charter.TargetCode, charter.TargetSpec} {
+			for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+				for _, tools := range []bool{false, true} {
+					p := BuildStage2SystemPrompt(c, mode, tools, tk)
+					if !strings.Contains(p, stage2TaskQuestionsRule) {
+						t.Errorf("charter %s (group=%s, mode=%s, tools=%v, targetKind=%q) missing stage2TaskQuestionsRule",
+							c.ID, c.Group, mode, tools, tk)
+					}
+					if total := len(p) + len(s2Schema); total > provider.MaxClaudeFlagBytes {
+						t.Errorf("charter %s (mode=%s, tools=%v, targetKind=%q) prompt+schema = %d > %d",
+							c.ID, mode, tools, tk, total, provider.MaxClaudeFlagBytes)
+					}
+				}
+			}
+		}
+	}
+
+	for _, c := range copyCharters {
+		for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+			for _, tools := range []bool{false, true} {
+				p := BuildStage2SystemPrompt(c, mode, tools, charter.TargetCopy)
+				if strings.Contains(p, stage2TaskQuestionsRule) || strings.Contains(p, "task_question_checks") {
+					t.Errorf("TargetCopy charter %s (mode=%s, tools=%v) must omit stage2TaskQuestionsRule", c.ID, mode, tools)
+				}
+			}
+		}
+	}
+}
+
+func TestStage4Prompts_TaskQuestionChecksSerializationAndRule(t *testing.T) {
+	// Stage 4 user prompt omits stage2_task_question_checks when empty.
+	emptyPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
+		EvidenceContext: "EVIDENCE",
+	})
+	if err != nil {
+		t.Fatalf("BuildStage4UserPrompt(empty): %v", err)
+	}
+	if strings.Contains(emptyPrompt, "stage2_task_question_checks") {
+		t.Fatalf("BuildStage4UserPrompt must omit stage2_task_question_checks when empty:\n%s", emptyPrompt)
+	}
+
+	// Stage 4 user prompt serializes anonymized task_question_checks when present.
+	popPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
+		EvidenceContext: "EVIDENCE",
+		TaskQuestionChecks: []AnonymizedTaskCheck{
+			{
+				ReviewerSlot: "R-01",
+				Question:     "1. Does handler check nil user?",
+				Status:       TaskQuestionDefectFound,
+				Note:         "Missing guard at handler.go:42",
+			},
+			{
+				ReviewerSlot: "R-01",
+				Question:     "2. Does cleanup close temp files?",
+				Status:       TaskQuestionVerifiedClean,
+				Note:         "Verified defer close at handler.go:88",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildStage4UserPrompt(populated): %v", err)
+	}
+	for _, want := range []string{
+		`"stage2_task_question_checks"`,
+		`"reviewer_slot":"R-01"`,
+		`"status":"defect_found"`,
+		`"status":"verified_clean"`,
+		"1. Does handler check nil user?",
+		"2. Does cleanup close temp files?",
+	} {
+		if !strings.Contains(popPrompt, want) {
+			t.Fatalf("BuildStage4UserPrompt missing %q:\n%s", want, popPrompt)
+		}
+	}
+
+	// Stage 4 system prompt instructs Stage 4 to treat defect_found / verified_clean as answered.
+	for _, tk := range []charter.TargetKind{charter.TargetCode, charter.TargetCopy} {
+		for _, mode := range []evidence.Mode{evidence.ModeBAR, evidence.ModeCAR} {
+			for _, tools := range []bool{false, true} {
+				p4 := BuildStage4SystemPrompt(mode, tools, tk)
+				for _, tok := range []string{"stage2_task_question_checks", "defect_found", "verified_clean", "blocked_unstaged", "unanswered_task_questions"} {
+					if !strings.Contains(p4, tok) {
+						t.Errorf("BuildStage4SystemPrompt(%s, tools=%v, targetKind=%s) missing %q", mode, tools, tk, tok)
+					}
+				}
+			}
 		}
 	}
 }

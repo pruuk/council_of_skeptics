@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1785,6 +1786,78 @@ profiles:
 			}
 		})
 	}
+}
+
+func TestExtraExcludeGlobsValidation(t *testing.T) {
+	badGlobs := []struct {
+		name string
+		glob string
+	}{
+		{"leading_dash", "--output=/tmp/x"},
+		{"pathspec_magic", ":(top)foo"},
+		{"brace_alternation", "*.{a,b}"},
+		{"leading_slash", "/abs/path"},
+		{"backslash", `a\\b`},
+		{"traversal", "../secret"},
+	}
+
+	for _, tc := range badGlobs {
+		t.Run("user_config/"+tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "user.yaml")
+			writeTestFile(t, cfgPath, "extra_exclude_globs:\n  - \""+tc.glob+"\"\n")
+			_, err := Load(LoadOptions{
+				UserConfigPath: cfgPath,
+				Getenv:         emptyGetenv,
+			})
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("user config bad glob %q: got err = %v, want ErrValidation", tc.glob, err)
+			}
+		})
+
+		t.Run("repo_config/"+tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			writeTestFile(t, filepath.Join(repo, "skeptics.yaml"), "extra_exclude_globs:\n  - \""+tc.glob+"\"\n")
+			_, err := Load(LoadOptions{
+				DisableUserConfig: true,
+				RepoRoot:          repo,
+				AllowRepoConfig:   true,
+				Getenv:            emptyGetenv,
+			})
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("repo config bad glob %q: got err = %v, want ErrValidation", tc.glob, err)
+			}
+		})
+	}
+
+	t.Run("repo_config_invalid_glob_rejected_even_with_bar_downgrade", func(t *testing.T) {
+		repo := t.TempDir()
+		writeTestFile(t, filepath.Join(repo, "skeptics.yaml"), "default_mode: bar\nextra_exclude_globs:\n  - \":(top)*.go\"\n")
+		_, err := Load(LoadOptions{
+			DisableUserConfig: true,
+			RepoRoot:          repo,
+			AllowRepoConfig:   true,
+			Getenv:            emptyGetenv,
+		})
+		if !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("repo config with default_mode: bar and invalid glob must still fail with ErrValidation, got %v", err)
+		}
+	})
+
+	t.Run("valid_extra_exclude_globs_normalized", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "user.yaml")
+		writeTestFile(t, cfgPath, "extra_exclude_globs:\n  - \"fixtures/\"\n  - \"*.snap.json\"\n")
+		cfg, err := Load(LoadOptions{
+			UserConfigPath: cfgPath,
+			Getenv:         emptyGetenv,
+		})
+		if err != nil {
+			t.Fatalf("Load valid extra_exclude_globs failed: %v", err)
+		}
+		want := []string{"fixtures/**", "*.snap.json"}
+		if !slices.Equal(cfg.ExtraExcludeGlobs, want) {
+			t.Fatalf("ExtraExcludeGlobs = %#v, want %#v", cfg.ExtraExcludeGlobs, want)
+		}
+	})
 }
 
 func emptyGetenv(string) string { return "" }

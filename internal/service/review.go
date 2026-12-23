@@ -18,9 +18,10 @@ type ReviewRequest struct {
 	RepoRoot       string
 	Targets        []string
 	DiffSpec       string
-	Rules          []string
-	FocusPaths     []string
-	Task           string
+	Rules           []string
+	FocusPaths      []string
+	ExcludeGlobs    []string
+	Task            string
 	TaskFile        string // CLI-only; left empty by MCP
 	MaxInlineBytes  int64  // CLI-only; left 0 by MCP
 	SectionMaxBytes int64
@@ -50,6 +51,9 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 	if err := validateStageInputs(req.RepoRoot, req.Targets, req.Rules, req.Task, req.TaskFile, req.MaxInlineBytes); err != nil {
 		return ReviewOutput{}, err
 	}
+	if _, err := evidence.ValidateExcludeGlobs(req.ExcludeGlobs); err != nil {
+		return ReviewOutput{}, err
+	}
 	if err := evidence.ValidateSectionMaxBytes(req.SectionMaxBytes); err != nil {
 		return ReviewOutput{}, err
 	}
@@ -75,8 +79,9 @@ func (s *Service) Review(ctx context.Context, req ReviewRequest, stderr io.Write
 			diffSpec:        req.DiffSpec,
 			task:            req.Task,
 			taskFile:        req.TaskFile,
-			rules:           req.Rules,
-			focusPaths:      req.FocusPaths,
+			rules:          req.Rules,
+			focusPaths:     req.FocusPaths,
+			excludeGlobs:   req.ExcludeGlobs,
 			repoRoot:       req.RepoRoot,
 			maxInlineBytes: req.MaxInlineBytes,
 			keepStage:      req.KeepStage,

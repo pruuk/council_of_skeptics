@@ -168,6 +168,7 @@ type reviewInput struct {
 	Diff           string   `json:"diff,omitempty"`
 	Rules          []string `json:"rules,omitempty"`
 	FocusPaths     []string `json:"focus_paths,omitempty"`
+	ExcludeGlobs   []string `json:"exclude_globs,omitempty"`
 	Task           string   `json:"task,omitempty"`
 	Mode           string   `json:"mode,omitempty"`
 	Kind           string   `json:"kind,omitempty"`
@@ -192,6 +193,7 @@ type estimateInput struct {
 	Diff         string   `json:"diff,omitempty"`
 	Rules        []string `json:"rules,omitempty"`
 	FocusPaths   []string `json:"focus_paths,omitempty"`
+	ExcludeGlobs []string `json:"exclude_globs,omitempty"`
 	Task         string   `json:"task,omitempty"`
 	Mode         string   `json:"mode,omitempty"`
 	Kind         string   `json:"kind,omitempty"`
@@ -317,6 +319,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 			DiffSpec:        in.Diff,
 			Rules:           resolvedRules,
 			FocusPaths:      in.FocusPaths,
+			ExcludeGlobs:    in.ExcludeGlobs,
 			Task:            in.Task,
 			SectionMaxBytes: in.SectionBytes,
 			Profile:         in.Profile,
@@ -452,6 +455,7 @@ func (s *Server) handleEstimate(ctx context.Context, _ *mcp.CallToolRequest, in 
 		DiffSpec:        in.Diff,
 		Rules:           resolvedRules,
 		FocusPaths:      in.FocusPaths,
+		ExcludeGlobs:    in.ExcludeGlobs,
 		Task:            in.Task,
 		SectionMaxBytes: in.SectionBytes,
 		Profile:         in.Profile,
@@ -831,6 +835,11 @@ func reviewInputSchema() map[string]any {
 				"items":       map[string]any{"type": "string"},
 				"description": "Optional repo-relative file or directory paths (CAR mode only) to prioritize in Tier 1 before general repo staging (max 200 entries).",
 			},
+			"exclude_globs": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional portable glob patterns (CAR mode only, max 64 total including config) to exclude from git diff and CAR repo staging (explicit targets and rules are never excluded).",
+			},
 			"task": map[string]any{
 				"type":        "string",
 				"description": "Inline task description or acceptance criteria for the review.",
@@ -925,6 +934,11 @@ func estimateInputSchema() map[string]any {
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
 				"description": "Optional repo-relative file or directory paths (CAR mode only) to prioritize in Tier 1 before general repo staging (max 200 entries).",
+			},
+			"exclude_globs": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional portable glob patterns (CAR mode only, max 64 total including config) to exclude from git diff and CAR repo staging (explicit targets and rules are never excluded).",
 			},
 			"task": map[string]any{
 				"type":        "string",

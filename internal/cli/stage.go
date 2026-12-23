@@ -46,6 +46,7 @@ func (r *Runner) runStage(ctx context.Context, args []string, stdout, stderr io.
 		DiffSpec:       sf.diffSpec,
 		Rules:          []string(sf.rules),
 		FocusPaths:     []string(sf.focusPaths),
+		ExcludeGlobs:   []string(sf.excludeGlobs),
 		Task:           sf.task,
 		TaskFile:       sf.taskFile,
 		MaxInlineBytes: sf.maxInlineBytes,

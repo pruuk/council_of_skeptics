@@ -118,13 +118,14 @@ const (
 )
 
 type stageParams struct {
-	mode            string
-	targets         []string
-	diffSpec        string
-	task            string
-	taskFile        string
-	rules           []string
-	focusPaths      []string
+	mode           string
+	targets        []string
+	diffSpec       string
+	task           string
+	taskFile       string
+	rules          []string
+	focusPaths     []string
+	excludeGlobs   []string
 	repoRoot       string
 	maxInlineBytes int64
 	keepStage      bool
@@ -310,9 +311,29 @@ func loadTwoPhaseConfig(s *Service, opts twoPhaseConfigOptions) (loadedConfig, e
 	}, nil
 }
 
+func resolveEffectiveExcludeGlobs(mode evidence.Mode, configGlobs, callGlobs []string) ([]string, error) {
+	validatedCall, err := evidence.ValidateExcludeGlobs(callGlobs)
+	if err != nil {
+		return nil, err
+	}
+	if mode == evidence.ModeBAR {
+		if len(validatedCall) > 0 {
+			return nil, fmt.Errorf("%w: exclude_globs is only valid in CAR mode", secerr.ErrValidation)
+		}
+		// Inherited valid config/repo extra_exclude_globs are safely ignored in BAR mode.
+		return nil, nil
+	}
+	return evidence.MergeExcludeGlobs(configGlobs, validatedCall)
+}
+
 // stageWorkspace stages an isolated evidence workspace using loaded config and
 // returns a cleanup function that closes the workspace (unless keepStage is set).
 func stageWorkspace(ctx context.Context, s *Service, sp stageParams, loaded loadedConfig) (*evidence.StagedWorkspace, func(io.Writer), error) {
+	effectiveExcludeGlobs, err := resolveEffectiveExcludeGlobs(loaded.effectiveMode, loaded.cfg.ExtraExcludeGlobs, sp.excludeGlobs)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	stageRepoRoot := loaded.effectiveRepoRoot
 	if loaded.effectiveMode == evidence.ModeBAR {
 		// In BAR mode, only pass repoRoot if diff was explicitly requested.
@@ -341,7 +362,7 @@ func stageWorkspace(ctx context.Context, s *Service, sp stageParams, loaded load
 		TaskFile:          sp.taskFile,
 		Rules:             loaded.effectiveRules,
 		FocusPaths:        sp.focusPaths,
-		ExtraExcludeGlobs: loaded.cfg.ExtraExcludeGlobs,
+		ExtraExcludeGlobs: effectiveExcludeGlobs,
 		RootPolicy:        sp.rootPolicy,
 		Caps:              caps,
 	}

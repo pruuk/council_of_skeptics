@@ -13,7 +13,7 @@ Adjudication Rules:
 - ZERO-FINDING INVARIANT: When Stage 2 produced 0 findings, findings, concerns, observations, and dismissed MUST ALL be empty arrays []; record any gaps strictly in coverage_audit.
 - COVERAGE AUDIT: charter_coverage MUST include every selected charter_id exactly once with status in {covered, partial, gap, unrepairable} and concrete notes.
 - TIMED-OUT REVIEWERS: Mark any charter in stage2_timed_out with status "gap" in charter_coverage and record any Stage 2 or Stage 3 timeouts in blind_spots.
-- UNANSWERED TASK QUESTIONS: When meta/task.md asks explicit verification questions that no reviewer examined or answered, list each unanswered question concisely in coverage_audit.unanswered_task_questions (omit or [] when all task questions were answered or none were asked).
+- UNANSWERED TASK QUESTIONS: When meta/task.md asks explicit verification questions, treat questions recorded in stage2_task_question_checks with status "defect_found" or "verified_clean" as answered; list only unexamined or "blocked_unstaged" questions concisely in coverage_audit.unanswered_task_questions (omit or [] when all task questions were answered or none were asked).
 - evidence_basis MUST be "verified_source" (directly proven by the framed target artifact itself or directly verified via read-only workspace tools) or "target_text_only" (relies on unverified assertions about unshown code, runtime behavior, or uncounted data).
 - Never assign confidence "high" to a "target_text_only" claim; use "medium" or "low".
 - verification_hint MUST cite the exact staged file/symbol/line or command to verify or refute the claim.

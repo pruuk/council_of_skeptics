@@ -16,6 +16,7 @@ type StageRequest struct {
 	DiffSpec       string
 	Rules          []string
 	FocusPaths     []string
+	ExcludeGlobs   []string
 	Task           string
 	TaskFile       string
 	MaxInlineBytes int64
@@ -33,6 +34,9 @@ type StageOutput struct {
 // manifest and directory path, and cleans up the workspace unless KeepStage is true.
 func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer) (StageOutput, error) {
 	if err := validateStageInputs(req.RepoRoot, req.Targets, req.Rules, req.Task, req.TaskFile, req.MaxInlineBytes); err != nil {
+		return StageOutput{}, err
+	}
+	if _, err := evidence.ValidateExcludeGlobs(req.ExcludeGlobs); err != nil {
 		return StageOutput{}, err
 	}
 
@@ -65,6 +69,7 @@ func (s *Service) Stage(ctx context.Context, req StageRequest, stderr io.Writer)
 		taskFile:       req.TaskFile,
 		rules:          rules,
 		focusPaths:     req.FocusPaths,
+		excludeGlobs:   req.ExcludeGlobs,
 		repoRoot:       req.RepoRoot,
 		maxInlineBytes: req.MaxInlineBytes,
 		keepStage:      req.KeepStage,

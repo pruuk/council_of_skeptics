@@ -82,7 +82,7 @@ func TestGitDiffModesAndSecretExclusion(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Range diff HEAD~1..HEAD
-	rangeDiff, err := runner.Diff(ctx, repo, "HEAD~1..HEAD", 1<<20)
+	rangeDiff, err := runner.Diff(ctx, repo, "HEAD~1..HEAD", 1<<20, nil)
 	if err != nil {
 		t.Fatalf("Diff(HEAD~1..HEAD) failed: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestGitDiffModesAndSecretExclusion(t *testing.T) {
 	}
 
 	// 2. Staged diff
-	stagedDiff, err := runner.Diff(ctx, repo, "staged", 1<<20)
+	stagedDiff, err := runner.Diff(ctx, repo, "staged", 1<<20, nil)
 	if err != nil {
 		t.Fatalf("Diff(staged) failed: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestGitDiffModesAndSecretExclusion(t *testing.T) {
 	}
 
 	// 3. Working diff
-	workingDiff, err := runner.Diff(ctx, repo, "working", 1<<20)
+	workingDiff, err := runner.Diff(ctx, repo, "working", 1<<20, nil)
 	if err != nil {
 		t.Fatalf("Diff(working) failed: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestGitScanConfigFailsClosedOnDangerousDirectives(t *testing.T) {
 			}
 			f.Close()
 
-			_, err = runner.Diff(ctx, repo, "working", 1<<20)
+			_, err = runner.Diff(ctx, repo, "working", 1<<20, nil)
 			if !errors.Is(err, secerr.ErrTrustBoundary) {
 				t.Fatalf("Diff with %s: got %v, want ErrTrustBoundary", tc.name, err)
 			}
@@ -217,7 +217,7 @@ func TestGitStripsInheritedGitEnv(t *testing.T) {
 	t.Setenv("GIT_CONFIG_PARAMETERS", "'diff.external=false'")
 
 	runner := newSafeGitRunner(RootPolicy{})
-	diff, err := runner.Diff(context.Background(), repo, "working", 1<<20)
+	diff, err := runner.Diff(context.Background(), repo, "working", 1<<20, nil)
 	if err != nil {
 		t.Fatalf("Diff failed when hostile GIT_EXTERNAL_DIFF was in env: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestGitDiffOverflowKillsPromptly(t *testing.T) {
 
 	runner := newSafeGitRunner(RootPolicy{})
 	start := time.Now()
-	_, err := runner.Diff(context.Background(), repo, "working", 64<<10)
+	_, err := runner.Diff(context.Background(), repo, "working", 64<<10, nil)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, secerr.ErrValidation) {
@@ -1050,7 +1050,7 @@ func TestGitCoreHooksPathAllowed(t *testing.T) {
 
 	runner := newSafeGitRunner(RootPolicy{})
 	ctx := context.Background()
-	diff, err := runner.Diff(ctx, repo, "working", 1<<20)
+	diff, err := runner.Diff(ctx, repo, "working", 1<<20, nil)
 	if err != nil {
 		t.Fatalf("Diff with core.hooksPath=.githooks failed: %v", err)
 	}

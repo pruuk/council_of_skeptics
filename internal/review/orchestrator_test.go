@@ -5524,3 +5524,106 @@ func TestRun_LiteSkipAttributionPrecedence(t *testing.T) {
 		})
 	}
 }
+
+func TestRun_MixedOutcomeTaskQuestionChecksForwardedToStage4(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "spec.md")
+	if err := os.WriteFile(target, []byte("# API Spec\n\nHandler processes POST /items.\n"), 0o600); err != nil {
+		t.Fatalf("write spec.md: %v", err)
+	}
+	ws, err := evidence.Stage(context.Background(), evidence.StageRequest{
+		Mode:    evidence.ModeBAR,
+		Targets: []string{target},
+		Task:    "Verify:\n1. Does handler check nil user?\n2. Does cleanup close temp files?\n",
+	})
+	if err != nil {
+		t.Fatalf("evidence.Stage: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+	charters := testCharters(t, "intent-requirements", "ruleset-compliance")
+
+	var mu sync.Mutex
+	var stage4UserPrompt string
+
+	prov := provider.NewMockProvider(provider.MockConfig{
+		ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+			switch {
+			case bytes.Equal(req.JSONSchema, s2Schema):
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				if cid == "intent-requirements" {
+					return mustJSONString(t, Stage2Output{
+						NoFindings: false,
+						Findings: []Finding{
+							makeValidFinding("Missing nil user check in handler", "spec.md:3", SeverityHigh, ConfidenceHigh, "correctness"),
+						},
+						TaskQuestionChecks: []TaskQuestionCheck{
+							{
+								Question: "1. Does handler check nil user?",
+								Status:   TaskQuestionDefectFound,
+								Note:     "Missing nil guard\nat spec.md:3",
+							},
+							{
+								Question: "2. Does cleanup close temp files?",
+								Status:   TaskQuestionVerifiedClean,
+								Note:     "Verified defer cleanup in spec.md:3",
+							},
+						},
+					}), nil
+				}
+				return mustJSONString(t, Stage2Output{
+					NoFindings:          true,
+					NoFindingsRationale: "Verified ruleset compliance; no defects found.",
+					Findings:            []Finding{},
+				}), nil
+			case bytes.Equal(req.JSONSchema, s3Schema):
+				return mustJSONString(t, Stage3Output{Challenges: []Challenge{}}), nil
+			case bytes.Equal(req.JSONSchema, s4Schema):
+				mu.Lock()
+				stage4UserPrompt = req.UserPrompt
+				mu.Unlock()
+				return mustJSONString(t, Stage4Output{
+					Findings: []AdjudicatedItem{
+						makeAdjudicatedItem("Missing nil user check in handler", "spec.md:3", SeverityHigh, ConfidenceHigh, []string{"F-001"}),
+					},
+					Concerns:      []AdjudicatedItem{},
+					Observations:  []AdjudicatedItem{},
+					Dismissed:     []DismissedItem{},
+					CoverageAudit: makeCoverageAudit([]string{"intent-requirements", "ruleset-compliance"}, nil),
+				}), nil
+			default:
+				return "", fmt.Errorf("unexpected schema")
+			}
+		},
+	})
+
+	_, err = Run(context.Background(), Request{
+		Mode:          evidence.ModeBAR,
+		TargetKind:    charter.TargetSpec,
+		TargetSummary: "spec.md",
+		Workspace:     ws,
+		Provider:      prov,
+		Charters:      charters,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	for _, want := range []string{
+		`"stage2_task_question_checks"`,
+		`"reviewer_slot":"R-01"`,
+		`"question":"1. Does handler check nil user?"`,
+		`"status":"defect_found"`,
+		`"note":"Missing nil guard at spec.md:3"`,
+		`"question":"2. Does cleanup close temp files?"`,
+		`"status":"verified_clean"`,
+		`"note":"Verified defer cleanup in spec.md:3"`,
+	} {
+		if !strings.Contains(stage4UserPrompt, want) {
+			t.Fatalf("Stage 4 user prompt missing expected %q:\n%s", want, stage4UserPrompt)
+		}
+	}
+}

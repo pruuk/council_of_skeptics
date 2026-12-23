@@ -269,7 +269,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 	validStage2Charters := make([]charter.Charter, 0, len(req.Charters))
 	var rawFindings []IndexedFinding
-	for _, c := range req.Charters {
+	var taskQuestionChecks []AnonymizedTaskCheck
+	for i, c := range req.Charters {
 		out, ok := s2.valid[c.ID]
 		if !ok {
 			continue
@@ -279,6 +280,15 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			rawFindings = append(rawFindings, IndexedFinding{
 				CharterID: c.ID,
 				Finding:   f,
+			})
+		}
+		slotID := fmt.Sprintf("R-%02d", i+1)
+		for _, chk := range out.TaskQuestionChecks {
+			taskQuestionChecks = append(taskQuestionChecks, AnonymizedTaskCheck{
+				ReviewerSlot: slotID,
+				Question:     chk.Question,
+				Status:       chk.Status,
+				Note:         chk.Note,
 			})
 		}
 	}
@@ -340,7 +350,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			return runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		},
 		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, error) {
-			return runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, liteStage3Skipped, roleConfigs[adjudicatorRoleID], maxRepairRetries)
+			return runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, taskQuestionChecks, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, liteStage3Skipped, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 		},
 	})
 }
@@ -1214,6 +1224,7 @@ func runStage4(
 	diag *diagLogger,
 	selectedCharterIDs []string,
 	indexedFindings []IndexedFinding,
+	taskQuestionChecks []AnonymizedTaskCheck,
 	indexedS3 []IndexedFinding,
 	validFindingIDs map[string]struct{},
 	stage3Challenges []CharterChallenges,
@@ -1231,34 +1242,37 @@ func runStage4(
 	}
 
 	userPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
-		EvidenceContext:   evCtx,
-		ToolsEnabled:      rc.ToolsEnabled,
-		SelectedCharters:  req.Charters,
-		Stage2Findings:    indexedFindings,
-		Stage3Challenges:  stage3Challenges,
-		Stage3NewFindings: indexedS3,
-		FlaggedOutputs:    flagged,
-		Warnings:          warnings,
-		Stage2TimedOut:    stage2TimedOut,
-		Stage3TimedOut:    stage3TimedOut,
-		LiteStage3Skipped: liteStage3Skipped,
+		EvidenceContext:    evCtx,
+		ToolsEnabled:       rc.ToolsEnabled,
+		SelectedCharters:   req.Charters,
+		Stage2Findings:     indexedFindings,
+		TaskQuestionChecks: taskQuestionChecks,
+		Stage3Challenges:   stage3Challenges,
+		Stage3NewFindings:  indexedS3,
+		FlaggedOutputs:     flagged,
+		Warnings:           warnings,
+		Stage2TimedOut:     stage2TimedOut,
+		Stage3TimedOut:     stage3TimedOut,
+		LiteStage3Skipped:  liteStage3Skipped,
 	})
 	if err != nil {
 		return Stage4Output{}, nil, "", err
 	}
 
 	repairCtxPacket := struct {
-		SelectedCharters  []string            `json:"selected_charters"`
-		Stage2Findings    []IndexedFinding    `json:"stage2_findings"`
-		Stage3Challenges  []CharterChallenges `json:"stage3_challenges"`
-		Stage3NewFindings []IndexedFinding    `json:"stage3_new_findings"`
-		FlaggedOutputs    []FlaggedOutput     `json:"flagged_outputs"`
+		SelectedCharters         []string              `json:"selected_charters"`
+		Stage2Findings           []IndexedFinding      `json:"stage2_findings"`
+		Stage2TaskQuestionChecks []AnonymizedTaskCheck `json:"stage2_task_question_checks,omitempty"`
+		Stage3Challenges         []CharterChallenges   `json:"stage3_challenges"`
+		Stage3NewFindings        []IndexedFinding      `json:"stage3_new_findings"`
+		FlaggedOutputs           []FlaggedOutput       `json:"flagged_outputs"`
 	}{
-		SelectedCharters:  selectedCharterIDs,
-		Stage2Findings:    nonNilSlice(indexedFindings),
-		Stage3Challenges:  nonNilSlice(stage3Challenges),
-		Stage3NewFindings: nonNilSlice(indexedS3),
-		FlaggedOutputs:    nonNilSlice(flagged),
+		SelectedCharters:         selectedCharterIDs,
+		Stage2Findings:           nonNilSlice(indexedFindings),
+		Stage2TaskQuestionChecks: taskQuestionChecks,
+		Stage3Challenges:         nonNilSlice(stage3Challenges),
+		Stage3NewFindings:        nonNilSlice(indexedS3),
+		FlaggedOutputs:           nonNilSlice(flagged),
 	}
 	repairCtxJSON, err := json.Marshal(repairCtxPacket)
 	if err != nil {

@@ -3553,3 +3553,180 @@ func TestService_RepoRelativeTargetsRulesCollisionAndCWDFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestServiceExcludeGlobsForwardingAndValidation(t *testing.T) {
+	repo := t.TempDir()
+	codeFile := writeTestFile(t, filepath.Join(repo, "app.go"), "package app\n\nfunc Run() {}\n")
+	writeTestFile(t, filepath.Join(repo, "fixtures", "a.json"), "{\"a\":1}\n")
+	writeTestFile(t, filepath.Join(repo, "generated", "b.snap.json"), "{\"b\":2}\n")
+	specFile := writeTestFile(t, filepath.Join(repo, "spec.md"), "# Spec\n\nRequirements.\n")
+
+	cfgDir := t.TempDir()
+	cfgWithGlobs := writeTestFile(t, filepath.Join(cfgDir, "cfg.yaml"), "extra_exclude_globs:\n  - \"fixtures/\"\n")
+
+	t.Run("CAR_Stage_merges_config_and_per_call_globs", func(t *testing.T) {
+		s := newTestService(t)
+		out, err := s.Stage(context.Background(), StageRequest{
+			ConfigPath:   cfgWithGlobs,
+			Mode:         "car",
+			RepoRoot:     repo,
+			Targets:      []string{codeFile},
+			ExcludeGlobs: []string{"fixtures/**", "*.snap.json"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("CAR Stage failed: %v", err)
+		}
+		for _, sf := range out.Manifest.StagedFiles {
+			if sf.RelPath == "repo/fixtures/a.json" || sf.RelPath == "repo/generated/b.snap.json" {
+				t.Fatalf("excluded file %q should not be staged", sf.RelPath)
+			}
+		}
+	})
+
+	t.Run("CAR_Estimate_and_Review_forward_exclude_globs", func(t *testing.T) {
+		s := newTestService(t)
+		est, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath:   cfgWithGlobs,
+			Mode:         "car",
+			Profile:      "ci",
+			RepoRoot:     repo,
+			Targets:      []string{codeFile},
+			ExcludeGlobs: []string{"*.snap.json"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("CAR Estimate failed: %v", err)
+		}
+		if est.Mode != "car" {
+			t.Fatalf("est.Mode = %q, want car", est.Mode)
+		}
+
+		revOut, err := s.Review(context.Background(), ReviewRequest{
+			ConfigPath:   cfgWithGlobs,
+			Mode:         "car",
+			Profile:      "ci",
+			RepoRoot:     repo,
+			Targets:      []string{codeFile},
+			Charters:     []string{"intent-requirements"},
+			ExcludeGlobs: []string{"*.snap.json"},
+		}, io.Discard)
+		if err != nil {
+			t.Fatalf("CAR Review failed: %v", err)
+		}
+		if revOut.Result.Mode != evidence.ModeCAR {
+			t.Fatalf("revOut.Result.Mode = %q, want car", revOut.Result.Mode)
+		}
+	})
+
+	t.Run("CAR_post_merge_over_64_globs_rejected", func(t *testing.T) {
+		var cfgLines strings.Builder
+		cfgLines.WriteString("extra_exclude_globs:\n")
+		for i := 0; i < 40; i++ {
+			fmt.Fprintf(&cfgLines, "  - \"cfg%d/*.json\"\n", i)
+		}
+		bigCfg := writeTestFile(t, filepath.Join(t.TempDir(), "big.yaml"), cfgLines.String())
+
+		var callGlobs []string
+		for i := 0; i < 25; i++ {
+			callGlobs = append(callGlobs, fmt.Sprintf("call%d/*.json", i))
+		}
+
+		s := newTestService(t)
+		if _, err := s.Stage(context.Background(), StageRequest{
+			ConfigPath:   bigCfg,
+			Mode:         "car",
+			RepoRoot:     repo,
+			Targets:      []string{codeFile},
+			ExcludeGlobs: callGlobs,
+		}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+			t.Fatalf("expected ErrValidation for >64 merged globs, got %v", err)
+		}
+	})
+
+	t.Run("BAR_rejects_per_call_exclude_globs_with_or_without_repo_but_ignores_valid_config_globs", func(t *testing.T) {
+		s := newTestService(t)
+
+		// Valid inherited config ExtraExcludeGlobs MUST be ignored in BAR (no error).
+		if _, err := s.Stage(context.Background(), StageRequest{
+			ConfigPath: cfgWithGlobs,
+			Mode:       "bar",
+			Targets:    []string{specFile},
+		}, io.Discard); err != nil {
+			t.Fatalf("BAR Stage with valid inherited config globs failed: %v", err)
+		}
+		if _, err := s.Estimate(context.Background(), EstimateRequest{
+			ConfigPath: cfgWithGlobs,
+			Mode:       "bar",
+			Profile:    "ci",
+			Targets:    []string{specFile},
+		}, io.Discard); err != nil {
+			t.Fatalf("BAR Estimate with valid inherited config globs failed: %v", err)
+		}
+		if _, err := s.Review(context.Background(), ReviewRequest{
+			ConfigPath: cfgWithGlobs,
+			Mode:       "bar",
+			Profile:    "ci",
+			Targets:    []string{specFile},
+			Charters:   []string{"intent-requirements"},
+		}, io.Discard); err != nil {
+			t.Fatalf("BAR Review with valid inherited config globs failed: %v", err)
+		}
+
+		// Non-empty per-call ExcludeGlobs MUST fail with ErrValidation in BAR (both repo-absent and repo-present).
+		for _, repoArg := range []string{"", repo} {
+			label := "repo_absent"
+			if repoArg != "" {
+				label = "repo_present"
+			}
+			t.Run(label, func(t *testing.T) {
+				if _, err := s.Stage(context.Background(), StageRequest{
+					Mode:         "bar",
+					RepoRoot:     repoArg,
+					Targets:      []string{specFile},
+					ExcludeGlobs: []string{"*.json"},
+				}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("BAR Stage (%s) per-call exclude_globs: got %v, want ErrValidation", label, err)
+				}
+				if _, err := s.Estimate(context.Background(), EstimateRequest{
+					Mode:         "bar",
+					Profile:      "ci",
+					RepoRoot:     repoArg,
+					Targets:      []string{specFile},
+					ExcludeGlobs: []string{"*.json"},
+				}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("BAR Estimate (%s) per-call exclude_globs: got %v, want ErrValidation", label, err)
+				}
+				if _, err := s.Review(context.Background(), ReviewRequest{
+					Mode:         "bar",
+					Profile:      "ci",
+					RepoRoot:     repoArg,
+					Targets:      []string{specFile},
+					Charters:     []string{"intent-requirements"},
+					ExcludeGlobs: []string{"*.json"},
+				}, io.Discard); !errors.Is(err, secerr.ErrValidation) {
+					t.Fatalf("BAR Review (%s) per-call exclude_globs: got %v, want ErrValidation", label, err)
+				}
+			})
+		}
+	})
+
+	t.Run("malicious_globs_fail_fast_before_staging", func(t *testing.T) {
+		for _, bad := range []string{":(top)*.go", "--output=/tmp/pwn"} {
+			s := newTestService(t)
+			staged := false
+			s.OnWorkspace = func(string) { staged = true }
+			_, err := s.Estimate(context.Background(), EstimateRequest{
+				Mode:         "car",
+				Profile:      "ci",
+				RepoRoot:     repo,
+				Targets:      []string{codeFile},
+				ExcludeGlobs: []string{bad},
+			}, io.Discard)
+			if !errors.Is(err, secerr.ErrValidation) {
+				t.Fatalf("Estimate(%q): got %v, want ErrValidation", bad, err)
+			}
+			if staged {
+				t.Fatalf("Estimate(%q): workspace should not have been staged", bad)
+			}
+		}
+	})
+}

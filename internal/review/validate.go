@@ -28,6 +28,8 @@ const (
 	maxFollowups                   = 20
 	maxUnansweredTaskQuestions     = 20
 	maxUnansweredTaskQuestionRunes = 500
+	maxTaskQuestionChecks          = 20
+	maxTaskQuestionCheckRunes      = 500
 )
 
 func semanticErr(stage, format string, args ...any) error {
@@ -218,13 +220,13 @@ func ValidateStage2(raw []byte) (Stage2Output, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Stage2Output{}, semanticErr("stage2", "unmarshal validated JSON: %v", err)
 	}
-	if err := validateStage2Output("stage2", out); err != nil {
+	if err := validateStage2Output("stage2", &out); err != nil {
 		return Stage2Output{}, err
 	}
 	return out, nil
 }
 
-func validateStage2Output(stage string, out Stage2Output) error {
+func validateStage2Output(stage string, out *Stage2Output) error {
 	if len(out.Findings) > maxStage2Findings {
 		return semanticErr(stage, "findings count %d exceeds limit %d", len(out.Findings), maxStage2Findings)
 	}
@@ -236,22 +238,46 @@ func validateStage2Output(stage string, out Stage2Output) error {
 		if err := validateRequiredText(stage, "no_findings_rationale", out.NoFindingsRationale); err != nil {
 			return err
 		}
-		return nil
-	}
+	} else {
+		if len(out.Findings) == 0 {
+			return semanticErr(stage, "no_findings is false but findings array is empty")
+		}
+		if len(out.NoFindingsRationale) > maxFieldBytes {
+			return semanticErr(stage, "no_findings_rationale exceeds %d byte limit", maxFieldBytes)
+		}
 
-	if len(out.Findings) == 0 {
-		return semanticErr(stage, "no_findings is false but findings array is empty")
-	}
-	if len(out.NoFindingsRationale) > maxFieldBytes {
-		return semanticErr(stage, "no_findings_rationale exceeds %d byte limit", maxFieldBytes)
-	}
-
-	for i, f := range out.Findings {
-		if err := validateFindingFields(stage, fmt.Sprintf("findings[%d]", i), f, false); err != nil {
-			return err
+		for i, f := range out.Findings {
+			if err := validateFindingFields(stage, fmt.Sprintf("findings[%d]", i), f, false); err != nil {
+				return err
+			}
 		}
 	}
 
+	if err := validateTaskQuestionChecks(stage, out.TaskQuestionChecks); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateTaskQuestionChecks(stage string, checks []TaskQuestionCheck) error {
+	if len(checks) > maxTaskQuestionChecks {
+		return semanticErr(stage, "task_question_checks count %d exceeds limit %d", len(checks), maxTaskQuestionChecks)
+	}
+	for i := range checks {
+		label := fmt.Sprintf("task_question_checks[%d]", i)
+		if err := checks[i].Status.Validate(); err != nil {
+			return semanticErr(stage, "%s.status: %v", label, err)
+		}
+		checks[i].Question = SanitizeSingleLineRunes(checks[i].Question, maxTaskQuestionCheckRunes)
+		if err := validateRequiredText(stage, label+".question", checks[i].Question); err != nil {
+			return err
+		}
+		checks[i].Note = SanitizeSingleLineRunes(checks[i].Note, maxTaskQuestionCheckRunes)
+		if err := validateRequiredText(stage, label+".note", checks[i].Note); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

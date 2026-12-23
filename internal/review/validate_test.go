@@ -77,6 +77,45 @@ func TestPortableMinifiedSchemas(t *testing.T) {
 		t.Fatalf("Stage2Schema no_findings_rationale must omit minLength, got %v", nfr)
 	}
 
+	// Stage2Schema task_question_checks must be optional (NOT in required),
+	// maxItems == 20, additionalProperties == false, status enum exact, and non-empty question/note.
+	s2Req := s2["required"].([]any)
+	for _, r := range s2Req {
+		if r == "task_question_checks" {
+			t.Fatalf("Stage2Schema required must NOT include task_question_checks")
+		}
+	}
+	tqcRaw, ok := s2Props["task_question_checks"]
+	if !ok {
+		t.Fatalf("Stage2Schema properties missing task_question_checks")
+	}
+	tqc := tqcRaw.(map[string]any)
+	if tqc["type"] != "array" {
+		t.Fatalf("Stage2Schema task_question_checks.type = %v, want array", tqc["type"])
+	}
+	if maxItems, ok := tqc["maxItems"]; !ok || maxItems != float64(20) {
+		t.Fatalf("Stage2Schema task_question_checks.maxItems = %v, want 20", maxItems)
+	}
+	tqcItems := tqc["items"].(map[string]any)
+	if tqcItems["type"] != "object" {
+		t.Fatalf("Stage2Schema task_question_checks.items.type = %v, want object", tqcItems["type"])
+	}
+	if ap, ok := tqcItems["additionalProperties"]; !ok || ap != false {
+		t.Fatalf("Stage2Schema task_question_checks.items.additionalProperties = %v, want false", ap)
+	}
+	tqcItemProps := tqcItems["properties"].(map[string]any)
+	for _, fld := range []string{"question", "note"} {
+		fp := tqcItemProps[fld].(map[string]any)
+		if fp["type"] != "string" || fp["minLength"] != float64(1) {
+			t.Fatalf("Stage2Schema task_question_checks.items.properties.%s = %v, want string with minLength 1", fld, fp)
+		}
+	}
+	statusProp := tqcItemProps["status"].(map[string]any)
+	gotEnum, ok := statusProp["enum"].([]any)
+	if !ok || len(gotEnum) != 3 || gotEnum[0] != "defect_found" || gotEnum[1] != "verified_clean" || gotEnum[2] != "blocked_unstaged" {
+		t.Fatalf("Stage2Schema task_question_checks.items.properties.status.enum = %v, want [defect_found verified_clean blocked_unstaged]", statusProp["enum"])
+	}
+
 	// Stage4Schema must use a distinct item schema for observations omitting minLength on failure_scenario,
 	// while findings and concerns keep minLength: 1 on failure_scenario.
 	var s4 map[string]any
@@ -325,6 +364,177 @@ func TestValidateStage2(t *testing.T) {
 		fDirect.EvidenceBasis = EvidenceBasis("invalid")
 		if err := validateFindingFields("stage2", "findings[0]", fDirect, false); !errors.Is(err, ErrSemanticValidation) {
 			t.Fatalf("expected ErrSemanticValidation from validateFindingFields for invalid evidence_basis, got %v", err)
+		}
+	})
+}
+
+func TestValidateStage2_TaskQuestionChecks(t *testing.T) {
+	t.Run("omitted task_question_checks passes", func(t *testing.T) {
+		raw := []byte(`{"no_findings":true,"no_findings_rationale":"Verified all invariants cleanly.","findings":[]}`)
+		out, err := ValidateStage2(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(out.TaskQuestionChecks) != 0 {
+			t.Fatalf("expected 0 task_question_checks, got %d", len(out.TaskQuestionChecks))
+		}
+	})
+
+	t.Run("mixed-outcome populated checks alongside non-empty findings pass and sanitize multi-line text", func(t *testing.T) {
+		raw := mustJSON(t, Stage2Output{
+			NoFindings: false,
+			Findings:   []Finding{sampleFinding()},
+			TaskQuestionChecks: []TaskQuestionCheck{
+				{
+					Question: "1. Does handler check nil user?\nLine two",
+					Status:   TaskQuestionDefectFound,
+					Note:     "Missing nil guard\r\nat internal/api/handler.go:42",
+				},
+				{
+					Question: "2. Are temp files cleaned up?",
+					Status:   TaskQuestionVerifiedClean,
+					Note:     "Verified defer os.RemoveAll in internal/api/handler.go:88",
+				},
+				{
+					Question: "3. Does billing worker retry?",
+					Status:   TaskQuestionBlockedUnstaged,
+					Note:     "internal/billing/worker.go was not staged",
+				},
+			},
+		})
+		out, err := ValidateStage2(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(out.TaskQuestionChecks) != 3 {
+			t.Fatalf("expected 3 task_question_checks, got %d", len(out.TaskQuestionChecks))
+		}
+		if out.TaskQuestionChecks[0].Question != "1. Does handler check nil user? Line two" {
+			t.Fatalf("expected single-line sanitized question, got %q", out.TaskQuestionChecks[0].Question)
+		}
+		if out.TaskQuestionChecks[0].Note != "Missing nil guard at internal/api/handler.go:42" {
+			t.Fatalf("expected single-line sanitized note, got %q", out.TaskQuestionChecks[0].Note)
+		}
+	})
+
+	t.Run("no_findings true still validates and sanitizes task_question_checks", func(t *testing.T) {
+		raw := mustJSON(t, Stage2Output{
+			NoFindings:          true,
+			NoFindingsRationale: "Verified all task questions cleanly.",
+			Findings:            []Finding{},
+			TaskQuestionChecks: []TaskQuestionCheck{
+				{
+					Question: "1. Does cleanup run?\nExtra",
+					Status:   TaskQuestionVerifiedClean,
+					Note:     "Checked handler.go:88\tclean",
+				},
+			},
+		})
+		out, err := ValidateStage2(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(out.TaskQuestionChecks) != 1 || out.TaskQuestionChecks[0].Question != "1. Does cleanup run? Extra" || out.TaskQuestionChecks[0].Note != "Checked handler.go:88 clean" {
+			t.Fatalf("unexpected sanitized checks: %+v", out.TaskQuestionChecks)
+		}
+	})
+
+	t.Run("more than 20 items rejected by schema and semantic validator", func(t *testing.T) {
+		checks := make([]TaskQuestionCheck, 21)
+		for i := range checks {
+			checks[i] = TaskQuestionCheck{
+				Question: fmt.Sprintf("Question %d?", i+1),
+				Status:   TaskQuestionVerifiedClean,
+				Note:     fmt.Sprintf("Verified at file.go:%d", i+1),
+			}
+		}
+		raw := mustJSON(t, Stage2Output{
+			NoFindings:          true,
+			NoFindingsRationale: "All verified.",
+			Findings:            []Finding{},
+			TaskQuestionChecks:  checks,
+		})
+		if _, err := ValidateStage2(raw); !errors.Is(err, provider.ErrSchemaValidation) {
+			t.Fatalf("expected ErrSchemaValidation for 21 checks, got %v", err)
+		}
+		s2 := Stage2Output{
+			NoFindings:          true,
+			NoFindingsRationale: "All verified.",
+			Findings:            []Finding{},
+			TaskQuestionChecks:  checks,
+		}
+		if err := validateStage2Output("stage2", &s2); !errors.Is(err, ErrSemanticValidation) {
+			t.Fatalf("expected ErrSemanticValidation from validateStage2Output for 21 checks, got %v", err)
+		}
+	})
+
+	t.Run("invalid status rejected by schema and semantic validator", func(t *testing.T) {
+		raw := mustJSON(t, Stage2Output{
+			NoFindings:          true,
+			NoFindingsRationale: "Checked.",
+			Findings:            []Finding{},
+			TaskQuestionChecks: []TaskQuestionCheck{
+				{
+					Question: "1. Check auth?",
+					Status:   TaskQuestionStatus("maybe"),
+					Note:     "Not sure",
+				},
+			},
+		})
+		if _, err := ValidateStage2(raw); !errors.Is(err, provider.ErrSchemaValidation) {
+			t.Fatalf("expected ErrSchemaValidation for invalid status, got %v", err)
+		}
+		s2 := Stage2Output{
+			NoFindings:          true,
+			NoFindingsRationale: "Checked.",
+			Findings:            []Finding{},
+			TaskQuestionChecks: []TaskQuestionCheck{
+				{
+					Question: "1. Check auth?",
+					Status:   TaskQuestionStatus("maybe"),
+					Note:     "Not sure",
+				},
+			},
+		}
+		if err := validateStage2Output("stage2", &s2); !errors.Is(err, ErrSemanticValidation) {
+			t.Fatalf("expected ErrSemanticValidation from validateStage2Output for invalid status, got %v", err)
+		}
+	})
+
+	t.Run("blank control-only or placeholder question and note rejected semantically", func(t *testing.T) {
+		for _, bad := range []string{"   ", "\r\n\t", "n/a", "NA", "none", "TBD", "todo", "-", "...", "unknown"} {
+			rawQ := mustJSON(t, Stage2Output{
+				NoFindings: false,
+				Findings:   []Finding{sampleFinding()},
+				TaskQuestionChecks: []TaskQuestionCheck{
+					{Question: bad, Status: TaskQuestionVerifiedClean, Note: "Verified at handler.go:10"},
+				},
+			})
+			if _, err := ValidateStage2(rawQ); err == nil {
+				t.Fatalf("expected rejection for bad question %q", bad)
+			} else {
+				assertSemanticError(t, err)
+			}
+
+			rawN := mustJSON(t, Stage2Output{
+				NoFindings: false,
+				Findings:   []Finding{sampleFinding()},
+				TaskQuestionChecks: []TaskQuestionCheck{
+					{Question: "1. Is handler safe?", Status: TaskQuestionVerifiedClean, Note: bad},
+				},
+			})
+			if _, err := ValidateStage2(rawN); err == nil {
+				t.Fatalf("expected rejection for bad note %q", bad)
+			} else {
+				assertSemanticError(t, err)
+			}
+		}
+	})
+
+	t.Run("additionalProperties rejected on task_question_checks item", func(t *testing.T) {
+		raw := []byte(`{"no_findings":true,"no_findings_rationale":"All clean.","findings":[],"task_question_checks":[{"question":"Q1?","status":"verified_clean","note":"Checked a.go:1","extra":"nope"}]}`)
+		if _, err := ValidateStage2(raw); !errors.Is(err, provider.ErrSchemaValidation) {
+			t.Fatalf("expected ErrSchemaValidation for extra field, got %v", err)
 		}
 	})
 }

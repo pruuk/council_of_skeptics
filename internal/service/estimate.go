@@ -108,6 +108,7 @@ type EstimateRequest struct {
 	DiffSpec        string
 	Rules           []string
 	FocusPaths      []string
+	ExcludeGlobs    []string
 	Task            string
 	TaskFile        string // CLI-only; left empty by MCP
 	MaxInlineBytes  int64  // CLI-only; left 0 by MCP
@@ -130,6 +131,9 @@ type EstimateRequest struct {
 // selection with zero LLM calls and automatic workspace cleanup.
 func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.Writer) (EstimateJSON, error) {
 	if err := validateStageInputs(req.RepoRoot, req.Targets, req.Rules, req.Task, req.TaskFile, req.MaxInlineBytes); err != nil {
+		return EstimateJSON{}, err
+	}
+	if _, err := evidence.ValidateExcludeGlobs(req.ExcludeGlobs); err != nil {
 		return EstimateJSON{}, err
 	}
 	if err := evidence.ValidateSectionMaxBytes(req.SectionMaxBytes); err != nil {
@@ -157,8 +161,9 @@ func (s *Service) Estimate(ctx context.Context, req EstimateRequest, stderr io.W
 			diffSpec:        req.DiffSpec,
 			task:            req.Task,
 			taskFile:        req.TaskFile,
-			rules:           req.Rules,
-			focusPaths:      req.FocusPaths,
+			rules:          req.Rules,
+			focusPaths:     req.FocusPaths,
+			excludeGlobs:   req.ExcludeGlobs,
 			repoRoot:       req.RepoRoot,
 			maxInlineBytes: req.MaxInlineBytes,
 			keepStage:      req.KeepStage,

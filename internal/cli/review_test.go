@@ -1718,8 +1718,10 @@ func TestCLILinkedWorktreeEstimateAndReview(t *testing.T) {
 type capturingCLIService struct {
 	gotReviewReq   service.ReviewRequest
 	gotEstimateReq service.EstimateRequest
+	gotStageReq    service.StageRequest
 	reviewCalled   bool
 	estimateCalled bool
+	stageCalled    bool
 	estimateResp   *service.EstimateJSON
 }
 
@@ -1746,8 +1748,10 @@ func (c *capturingCLIService) Probe(context.Context, service.ProbeRequest, io.Wr
 func (c *capturingCLIService) ListCharters(service.ListChartersRequest) (service.ListChartersResult, error) {
 	return service.ListChartersResult{}, nil
 }
-func (c *capturingCLIService) Stage(context.Context, service.StageRequest, io.Writer) (service.StageOutput, error) {
-	return service.StageOutput{}, nil
+func (c *capturingCLIService) Stage(_ context.Context, req service.StageRequest, _ io.Writer) (service.StageOutput, error) {
+	c.stageCalled = true
+	c.gotStageReq = req
+	return service.StageOutput{Manifest: evidence.Manifest{Mode: evidence.ModeCAR}}, nil
 }
 
 func TestCLIFocusFlagForwarding(t *testing.T) {
@@ -2141,6 +2145,87 @@ func TestCLILiteFlagForwardingAndEstimateOutput(t *testing.T) {
 			if _, exists := wire[key]; exists {
 				t.Fatalf("estimate --json without --lite must omit %q, got:\n%s", key, stdout.String())
 			}
+		}
+	})
+}
+
+func TestCLIExcludeGlobForwarding(t *testing.T) {
+	wantGlobs := []string{"fixtures/*.json", "*.snap.json"}
+
+	t.Run("review_forwards_repeatable_exclude_glob", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"review", "--mode", "car", "--exclude-glob", "fixtures/*.json", "--exclude-glob", "*.snap.json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli review --exclude-glob failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.reviewCalled {
+			t.Fatal("expected service.Review to be called")
+		}
+		if !reflect.DeepEqual(capSvc.gotReviewReq.ExcludeGlobs, wantGlobs) {
+			t.Fatalf("ReviewRequest.ExcludeGlobs = %#v, want %#v", capSvc.gotReviewReq.ExcludeGlobs, wantGlobs)
+		}
+	})
+
+	t.Run("estimate_forwards_repeatable_exclude_glob", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--mode", "car", "--exclude-glob", "fixtures/*.json", "--exclude-glob", "*.snap.json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli estimate --exclude-glob failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.estimateCalled {
+			t.Fatal("expected service.Estimate to be called")
+		}
+		if !reflect.DeepEqual(capSvc.gotEstimateReq.ExcludeGlobs, wantGlobs) {
+			t.Fatalf("EstimateRequest.ExcludeGlobs = %#v, want %#v", capSvc.gotEstimateReq.ExcludeGlobs, wantGlobs)
+		}
+	})
+
+	t.Run("stage_forwards_repeatable_exclude_glob", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"stage", "--mode", "car", "--exclude-glob", "fixtures/*.json", "--exclude-glob", "*.snap.json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("cli stage --exclude-glob failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		if !capSvc.stageCalled {
+			t.Fatal("expected service.Stage to be called")
+		}
+		if !reflect.DeepEqual(capSvc.gotStageReq.ExcludeGlobs, wantGlobs) {
+			t.Fatalf("StageRequest.ExcludeGlobs = %#v, want %#v", capSvc.gotStageReq.ExcludeGlobs, wantGlobs)
+		}
+	})
+
+	t.Run("rejects_malicious_exclude_glob_upfront", func(t *testing.T) {
+		capSvc := &capturingCLIService{}
+		r := newTestRunner(t)
+		r.svcOverride = capSvc
+
+		var stdout, stderr bytes.Buffer
+		err := r.Run(context.Background(), []string{
+			"estimate", "--mode", "car", "--exclude-glob", ":(top)*.go",
+		}, &stdout, &stderr)
+		if !errors.Is(err, secerr.ErrValidation) || secerr.ExitCode(err) != 2 {
+			t.Fatalf("expected exit 2 ErrValidation, got err=%v (exit=%d)", err, secerr.ExitCode(err))
+		}
+		if capSvc.estimateCalled {
+			t.Fatal("service.Estimate must not be called for invalid --exclude-glob")
 		}
 	})
 }

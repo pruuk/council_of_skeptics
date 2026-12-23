@@ -116,6 +116,7 @@ skeptics version
 - `--mode auto|bar|car`: Override Estimator mode selection.
 - `--lite`: Low-token mode (`<= 3` reviewers, skips Stage 3 challenge round, uses cheaper models).
 - `--rules <file>`: Pass a style guide, story bible, or engineering ruleset (repeatable; promotes `ruleset-compliance` / grounds canon checks).
+- `--exclude-glob <pattern>`: Exclude matching paths from CAR git diff and surrounding repo staging (repeatable, portable forward-slash globs, max 64 total; explicit `--target` and `--rules` files are never excluded).
 - `--profile <name>`: Choose a named profile (`daytime`, `gemini`, `overnight`, `ci`, or a custom profile from `config.yaml`).
 - `--provider claude|gemini|ollama|mock` + `--model <name>`: Override provider/model directly.
 - `--max-reviewers <N>` / `--charters <id1,id2>`: Cap panel size or pin exact charters.

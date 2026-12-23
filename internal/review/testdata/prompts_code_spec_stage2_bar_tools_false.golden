@@ -33,4 +33,5 @@ Anti-Noise & Output Contract:
 - Never use blank strings or placeholders (n/a, none, tbd, todo, -, ..., unknown) in any required field.
 - If you find no qualifying defects, set no_findings=true, findings=[], and provide a concrete no_findings_rationale explaining what you verified.
 - If you report findings, set no_findings=false and leave no_findings_rationale="".
+- Task questions: when meta/task.md contains explicit or numbered verification questions relevant to your charter, examine each one and record its outcome in task_question_checks (status: "defect_found", "verified_clean", or "blocked_unstaged", with a concrete file:line or unstaged-path note); omit task_question_checks when meta/task.md has no explicit questions or none apply to your charter.
 - Never fabricate evidence or file paths.
