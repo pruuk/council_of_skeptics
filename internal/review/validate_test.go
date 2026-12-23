@@ -1805,3 +1805,114 @@ func FuzzTruncateTitleWordBoundary(f *testing.F) {
 		}
 	})
 }
+
+func TestValidateStage4AllowMissing(t *testing.T) {
+	validIDs := map[string]struct{}{
+		"F-001": {},
+		"F-002": {},
+	}
+	charters := []string{"security-abuse"}
+
+	t.Run("schema-valid draft missing F-002 returns sanitized draft and missingIDs", func(t *testing.T) {
+		longTitle := strings.Repeat("word ", 40) // > 120 runes, triggers title truncation warning
+		raw := mustJSON(t, Stage4Output{
+			Findings: []AdjudicatedItem{{
+				Title:                 longTitle,
+				Finding:               "Missing auth check",
+				Location:              "api.go:10",
+				Severity:              SeverityHigh,
+				Category:              "security",
+				Evidence:              "api.go:10 skips auth middleware.",
+				FailureScenario:       "Unauthenticated caller hits admin endpoint.",
+				Impact:                "Privilege escalation.",
+				Recommendation:        "Require auth middleware.",
+				Confidence:            ConfidenceHigh,
+				EvidenceBasis:         EvidenceBasisVerifiedSource,
+				VerificationHint:      "Inspect api.go:10.",
+				SourceFindingIDs:      []string{"F-001"},
+				AdjudicationRationale: "Directly verified in staged diff.",
+			}},
+			Concerns:     []AdjudicatedItem{},
+			Observations: []AdjudicatedItem{},
+			Dismissed:    []DismissedItem{},
+			CoverageAudit: CoverageAudit{
+				OverallAssessment: "Reviewed api.go.",
+				CharterCoverage: []CharterCoverage{{
+					CharterID: "security-abuse",
+					Status:    CoverageCovered,
+					Notes:     "Checked auth paths.",
+				}},
+				BlindSpots:              []string{},
+				RecommendedFollowups:    []string{},
+				UnansweredTaskQuestions: []string{"Line 1\nLine 2"},
+			},
+		})
+
+		out, warns, missingIDs, err := validateStage4Draft(raw, validIDs, charters)
+		if err != nil {
+			t.Fatalf("validateStage4Draft returned unexpected error: %v", err)
+		}
+		if len(missingIDs) != 1 || missingIDs[0] != "F-002" {
+			t.Fatalf("missingIDs = %v, want [F-002]", missingIDs)
+		}
+		if len(warns) == 0 {
+			t.Fatalf("expected title truncation warning to be returned")
+		}
+		if utf8.RuneCountInString(out.Findings[0].Title) > MaxTitleRunes {
+			t.Fatalf("expected sanitized title <= %d runes, got %d", MaxTitleRunes, utf8.RuneCountInString(out.Findings[0].Title))
+		}
+		if out.CoverageAudit.UnansweredTaskQuestions[0] != "Line 1 Line 2" {
+			t.Fatalf("expected sanitized single-line UnansweredTaskQuestions, got %q", out.CoverageAudit.UnansweredTaskQuestions[0])
+		}
+
+		// ValidateStage4 must still reject missingIDs with ErrSemanticValidation.
+		_, _, strictErr := ValidateStage4(raw, validIDs, charters)
+		assertSemanticError(t, strictErr)
+	})
+
+	t.Run("fabricated source_finding_ids returns immediate error", func(t *testing.T) {
+		raw := mustJSON(t, Stage4Output{
+			Findings: []AdjudicatedItem{{
+				Title:                 "Fabricated ref",
+				Finding:               "Fabricated finding",
+				Location:              "api.go:10",
+				Severity:              SeverityHigh,
+				Category:              "security",
+				Evidence:              "api.go:10",
+				FailureScenario:       "Crash.",
+				Impact:                "Downtime.",
+				Recommendation:        "Fix it.",
+				Confidence:            ConfidenceHigh,
+				EvidenceBasis:         EvidenceBasisVerifiedSource,
+				VerificationHint:      "Inspect api.go:10.",
+				SourceFindingIDs:      []string{"F-999"},
+				AdjudicationRationale: "Claimed.",
+			}},
+			Concerns:     []AdjudicatedItem{},
+			Observations: []AdjudicatedItem{},
+			Dismissed:    []DismissedItem{},
+			CoverageAudit: CoverageAudit{
+				OverallAssessment: "Reviewed.",
+				CharterCoverage: []CharterCoverage{{
+					CharterID: "security-abuse",
+					Status:    CoverageCovered,
+					Notes:     "Checked.",
+				}},
+				BlindSpots:           []string{},
+				RecommendedFollowups: []string{},
+			},
+		})
+		_, _, missingIDs, err := validateStage4Draft(raw, validIDs, charters)
+		if err == nil {
+			t.Fatalf("expected error for fabricated F-999, got nil (missingIDs=%v)", missingIDs)
+		}
+		assertSemanticError(t, err)
+	})
+
+	t.Run("malformed JSON returns immediate error", func(t *testing.T) {
+		_, _, missingIDs, err := validateStage4Draft([]byte(`{"findings": [`), validIDs, charters)
+		if err == nil {
+			t.Fatalf("expected error for malformed JSON, got nil (missingIDs=%v)", missingIDs)
+		}
+	})
+}

@@ -214,6 +214,9 @@ func DefaultLiteModel(provider ProviderType) string {
 	}
 }
 
+// MaxTimeout is the upper ceiling for automatically scaled per-call timeouts.
+const MaxTimeout = 30 * time.Minute
+
 const (
 	defaultProfileTimeout      = 3 * time.Minute
 	defaultOllamaHost          = "http://localhost:11434"
@@ -225,6 +228,36 @@ const (
 	defaultRetryMaxBackoff     = 30 * time.Second
 )
 
+// DefaultProfiles returns a fresh map of the built-in named provider profiles.
+func DefaultProfiles() map[string]Profile {
+	return map[string]Profile{
+		"daytime": {
+			Provider: ProviderClaude,
+			Timeout:  3 * time.Minute,
+		},
+		"gemini": {
+			Provider: ProviderGemini,
+			Timeout:  3 * time.Minute,
+		},
+		"agy": {
+			Provider: ProviderAgy,
+			Timeout:  6 * time.Minute,
+		},
+		"overnight": {
+			Provider: ProviderOllama,
+			Model:    defaultOllamaModel,
+			Timeout:  5 * time.Minute,
+			Ollama: OllamaOptions{
+				Host: defaultOllamaHost,
+			},
+		},
+		"ci": {
+			Provider: ProviderMock,
+			Timeout:  30 * time.Second,
+		},
+	}
+}
+
 // DefaultConfig returns the built-in configuration defaults.
 func DefaultConfig() Config {
 	return Config{
@@ -235,32 +268,7 @@ func DefaultConfig() Config {
 		MaxRepairRetries: defaultMaxRepairRetries,
 		Retry:            DefaultRetryConfig(),
 		StagingCaps:      DefaultStagingCaps(),
-		Profiles: map[string]Profile{
-			"daytime": {
-				Provider: ProviderClaude,
-				Timeout:  3 * time.Minute,
-			},
-			"gemini": {
-				Provider: ProviderGemini,
-				Timeout:  3 * time.Minute,
-			},
-			"agy": {
-				Provider: ProviderAgy,
-				Timeout:  3 * time.Minute,
-			},
-			"overnight": {
-				Provider: ProviderOllama,
-				Model:    defaultOllamaModel,
-				Timeout:  5 * time.Minute,
-				Ollama: OllamaOptions{
-					Host: defaultOllamaHost,
-				},
-			},
-			"ci": {
-				Provider: ProviderMock,
-				Timeout:  30 * time.Second,
-			},
-		},
+		Profiles:         DefaultProfiles(),
 	}
 }
 

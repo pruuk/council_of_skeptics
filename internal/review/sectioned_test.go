@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1862,5 +1863,100 @@ func TestSectionedRun_LiteSkipsStage3PreservingInventoryAndProvenance(t *testing
 	}
 	if !reflect.DeepEqual(liteRes.SourceCharterByID, stdRes.SourceCharterByID) {
 		t.Fatalf("lite SourceCharterByID diverged from standard:\nlite=%v\nstd =%v", liteRes.SourceCharterByID, stdRes.SourceCharterByID)
+	}
+}
+
+func TestSectionedRun_Stage4DegradedFallback(t *testing.T) {
+	ws, sections := stageSectionedCopyWorkspace(t, []string{
+		"# Chapter 1\nMara opened the brass door.\n",
+		"# Chapter 2\nCorin lit the lamp.\n",
+	})
+	charters := copyTestCharters(t, "copy-ai-tells", "copy-continuity-canon")
+	plan := buildSimpleSectionedPlan(sections, charters)
+
+	var s4Attempt int32
+	prov := &sectionedFakeProvider{
+		name: "fake-sectioned-degraded",
+		handler: func(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+			switch {
+			case isStage4Prompt(req.SystemPrompt) || isRepairPrompt(req.SystemPrompt):
+				if atomic.AddInt32(&s4Attempt, 1) == 1 {
+					// Parse full pass-through response and drop the last finding (<= 50%).
+					full := makeStage4PassThroughResponse(t, req.UserPrompt, charters)
+					var out Stage4Output
+					if err := json.Unmarshal([]byte(full), &out); err != nil {
+						t.Fatalf("unmarshal pass-through Stage4Output: %v", err)
+					}
+					if len(out.Findings) < 2 {
+						t.Fatalf("expected >= 2 findings for sectioned degraded test, got %d", len(out.Findings))
+					}
+					out.Findings = out.Findings[:len(out.Findings)-1]
+					return provider.InvokeResponse{Content: mustJSONString(t, out), Model: "sec-m1"}, nil
+				}
+				return provider.InvokeResponse{}, fmt.Errorf("sectioned repair timeout: %w", provider.ErrTimeout)
+			case isStage3Prompt(req.SystemPrompt):
+				return provider.InvokeResponse{Content: `{"challenges":[],"new_findings":[]}`, Model: "sec-m1"}, nil
+			case isStage2BPrompt(req.SystemPrompt):
+				return provider.InvokeResponse{
+					Content: mustJSONString(t, Stage2Output{
+						NoFindings:          true,
+						NoFindingsRationale: "No cross-section issues.",
+						Findings:            []Finding{},
+					}),
+					Model: "sec-m1",
+				}, nil
+			default:
+				secID := extractSectionIDFromPrompt(req.UserPrompt)
+				cid := charterIDFromSystemPrompt(req.SystemPrompt)
+				f := makeValidFinding("Defect in "+secID+" by "+cid, "["+secID+"] line 2", SeverityHigh, ConfidenceMedium, "copy")
+				f.EvidenceBasis = EvidenceBasisTargetTextOnly
+				if IsLedgerProducerCharter(cid) {
+					out := Stage2SectionLedgerOutput{
+						NoFindings: false,
+						Findings:   []Finding{f},
+						SectionLedger: SectionLedger{
+							SectionID:      secID,
+							Characters:     []string{"Mara"},
+							Objects:        []string{},
+							Locations:      []string{},
+							TimelineEvents: []string{},
+							PlotThreads:    []string{},
+						},
+					}
+					return provider.InvokeResponse{Content: mustJSONString(t, out), Model: "sec-m1"}, nil
+				}
+				return provider.InvokeResponse{Content: mustJSONString(t, Stage2Output{NoFindings: false, Findings: []Finding{f}}), Model: "sec-m1"}, nil
+			}
+		},
+	}
+
+	res, err := Run(context.Background(), Request{
+		Mode:          evidence.ModeBAR,
+		TargetKind:    charter.TargetCopy,
+		AccessPolicy:  AccessInline,
+		TargetSummary: "novel.md",
+		Workspace:     ws,
+		Provider:      prov,
+		Charters:      charters,
+		SectionedPlan: plan,
+	})
+	if err != nil {
+		t.Fatalf("expected sectioned Stage 4 degraded fallback to succeed, got: %v", err)
+	}
+	if len(res.Concerns) != 1 || res.Concerns[0].ID != "A-DEGRADED-001" {
+		t.Fatalf("expected synthetic concern A-DEGRADED-001, got %+v", res.Concerns)
+	}
+	foundWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "DEGRADED STAGE 4") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Errorf("expected DEGRADED STAGE 4 warning in sectioned result, got %v", res.Warnings)
+	}
+	if !reflect.DeepEqual(res.DegradedDroppedSeverities, []Severity{SeverityHigh}) {
+		t.Errorf("DegradedDroppedSeverities = %v, want [high]", res.DegradedDroppedSeverities)
 	}
 }

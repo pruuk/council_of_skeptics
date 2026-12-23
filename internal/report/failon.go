@@ -19,7 +19,8 @@ func ParseFailOn(raw string) (review.Severity, error) {
 }
 
 // CheckFailOn evaluates whether any Tier 1 Actionable Finding in res.Findings
-// meets or exceeds threshold. Concerns and Observations are strictly excluded.
+// OR any degraded-Stage-4 dropped candidate severity in res.DegradedDroppedSeverities
+// meets or exceeds threshold. Normal Concerns and Observations are excluded.
 // Returns wrapped secerr.ErrFindingsThreshold if triggered, secerr.ErrValidation
 // if threshold is invalid, or nil otherwise.
 func CheckFailOn(res review.Result, threshold review.Severity) error {
@@ -44,7 +45,25 @@ func CheckFailOn(res review.Result, threshold review.Severity) error {
 		}
 	}
 
-	if count > 0 {
+	droppedCount := 0
+	for _, sev := range res.DegradedDroppedSeverities {
+		rank := review.SeverityRank(sev)
+		if rank <= thresholdRank {
+			droppedCount++
+			if rank < highestRank {
+				highestRank = rank
+				highestSev = sev
+			}
+		}
+	}
+
+	if count+droppedCount > 0 {
+		if droppedCount > 0 && count == 0 {
+			return fmt.Errorf("%w: %d degraded-Stage-4 dropped candidate(s) at or above %s (highest: %s)", secerr.ErrFindingsThreshold, droppedCount, validThreshold, highestSev)
+		}
+		if droppedCount > 0 {
+			return fmt.Errorf("%w: %d actionable finding(s) and %d degraded-Stage-4 dropped candidate(s) at or above %s (highest: %s)", secerr.ErrFindingsThreshold, count, droppedCount, validThreshold, highestSev)
+		}
 		return fmt.Errorf("%w: %d actionable finding(s) at or above %s (highest: %s)", secerr.ErrFindingsThreshold, count, validThreshold, highestSev)
 	}
 	return nil

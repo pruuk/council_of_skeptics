@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pruuk/council_of_skeptics/internal/secerr"
 )
@@ -231,6 +232,125 @@ func (w *StagedWorkspace) InlinePack(maxBytes int64) (InlinePackResult, error) {
 		Truncated: truncated,
 		Warnings:  warnings,
 	}, nil
+}
+
+// InlinePackBounded assembles a bounded inline evidence string in a single pass
+// using the same randomized untrusted-data framing delimiters as InlinePack.
+// Unlike InlinePack, if primary evidence exceeds maxBytes, it truncates cleanly
+// on a UTF-8 rune boundary inside the nonce delimiters with an inline truncation
+// notice so len(pack.Text) <= maxBytes and returns truncated=true.
+func (w *StagedWorkspace) InlinePackBounded(maxBytes int64) (InlinePackResult, bool, error) {
+	resolvedMax, err := w.resolveMaxInlineBytes(maxBytes)
+	if err != nil {
+		return InlinePackResult{}, false, err
+	}
+
+	nonce, err := generateNonce128()
+	if err != nil {
+		return InlinePackResult{}, false, fmt.Errorf("generate inline pack nonce: %w", err)
+	}
+
+	header, footer := buildInlineFraming(nonce)
+	baseOverhead := int64(len(header) + len(footer))
+	if baseOverhead > resolvedMax {
+		return InlinePackResult{}, false, fmt.Errorf("%w: inline budget %d bytes is smaller than framing overhead (%d bytes)", secerr.ErrValidation, resolvedMax, baseOverhead)
+	}
+
+	var body strings.Builder
+	var warnings []string
+	truncated := false
+	totalFiles := len(w.Manifest.StagedFiles)
+
+	for i, sf := range w.Manifest.StagedFiles {
+		fullPath := filepath.Join(w.Dir, filepath.FromSlash(sf.RelPath))
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			return InlinePackResult{}, false, fmt.Errorf("read staged file %q: %w", sf.RelPath, err)
+		}
+
+		section := formatInlineSection(sf, data)
+		projected := baseOverhead + int64(body.Len()) + int64(len(section))
+		if projected <= resolvedMax {
+			body.WriteString(section)
+			continue
+		}
+
+		truncated = true
+		if !isPrimaryRole(sf.Role) {
+			omitted := totalFiles - i
+			marker := fmt.Sprintf(
+				"\n[TRUNCATED: inline budget of %d bytes reached; %d lower-priority file(s) omitted starting at %s]\n",
+				resolvedMax, omitted, sf.RelPath,
+			)
+			if baseOverhead+int64(body.Len())+int64(len(marker)) <= resolvedMax {
+				body.WriteString(marker)
+			} else {
+				shortMarker := "\n[TRUNCATED: inline budget reached]\n"
+				if baseOverhead+int64(body.Len())+int64(len(shortMarker)) <= resolvedMax {
+					body.WriteString(shortMarker)
+				}
+			}
+			warnings = append(warnings, fmt.Sprintf(
+				"inline pack truncated at %d bytes: omitted %d lower-priority file(s) starting at %s",
+				resolvedMax, omitted, sf.RelPath,
+			))
+			break
+		}
+
+		notice := fmt.Sprintf("\n[TRUNCATED: evidence context capped at %d bytes]", resolvedMax)
+		if baseOverhead+int64(len(notice)) > resolvedMax {
+			shortNotice := "\n[TRUNCATED]"
+			if baseOverhead+int64(len(shortNotice)) <= resolvedMax {
+				notice = shortNotice
+			} else {
+				notice = ""
+			}
+		}
+
+		maxBodyBytes := int(resolvedMax - baseOverhead - int64(len(notice)))
+		if maxBodyBytes < 0 {
+			maxBodyBytes = 0
+		}
+		if body.Len() > maxBodyBytes {
+			trimmed := truncateUTF8(body.String(), maxBodyBytes)
+			body.Reset()
+			body.WriteString(trimmed)
+		} else {
+			rem := maxBodyBytes - body.Len()
+			if rem > 0 {
+				body.WriteString(truncateUTF8(section, rem))
+			}
+		}
+		body.WriteString(notice)
+		warnings = append(warnings, fmt.Sprintf(
+			"inline pack truncated at %d bytes: primary evidence capped at %s",
+			resolvedMax, sf.RelPath,
+		))
+		break
+	}
+
+	text := header + body.String() + footer
+	return InlinePackResult{
+		Text:      text,
+		Nonce:     nonce,
+		Bytes:     int64(len(text)),
+		Truncated: truncated,
+		Warnings:  warnings,
+	}, truncated, nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func formatInlineSection(sf StagedFile, data []byte) string {

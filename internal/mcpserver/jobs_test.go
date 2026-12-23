@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -1965,4 +1966,103 @@ func (f *fakeReadOnlyProvider) Capabilities() provider.Capabilities {
 func (f *fakeReadOnlyProvider) Invoke(ctx context.Context, _ provider.InvokeRequest) (provider.InvokeResponse, error) {
 	<-ctx.Done()
 	return provider.InvokeResponse{}, ctx.Err()
+}
+
+func TestMCPLeanInlineReport_AsyncGetReview(t *testing.T) {
+	largeRes := makeLargeReviewResult(30)
+	fullLargeMD := report.RenderMarkdown(largeRes)
+	if len(fullLargeMD) <= MaxInlineMCPReportBytes {
+		t.Fatalf("test fixture must exceed MaxInlineMCPReportBytes (%d), got %d bytes", MaxInlineMCPReportBytes, len(fullLargeMD))
+	}
+
+	t.Run("save_reports_true_over_24KiB_returns_lean_summary_via_get_review", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(target, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fb := &fakeBackend{
+			reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+				return service.ReviewOutput{Result: largeRes}, nil
+			},
+		}
+		env := startInMemoryTestServer(t, Config{Roots: []string{dir}, SaveReports: true}, fb)
+		started := mustStartAsyncReview(t, env.clientSession, map[string]any{
+			"targets": []string{target},
+			"mode":    "bar",
+		})
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_get_review",
+			Arguments: map[string]any{
+				"job_id":       started.JobID,
+				"wait_seconds": 5,
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_get_review failed: err=%v res=%+v", err, res)
+		}
+		got := firstText(t, res)
+		if len(got) > MaxInlineMCPReportBytes {
+			t.Fatalf("async inline MCP text len = %d, exceeds MaxInlineMCPReportBytes (%d)", len(got), MaxInlineMCPReportBytes)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("async inline MCP text contains invalid UTF-8")
+		}
+
+		savedPath := extractSavedReportPath(t, got)
+		diskBytes, err := os.ReadFile(savedPath)
+		if err != nil {
+			t.Fatalf("failed to read saved report at %q: %v", savedPath, err)
+		}
+		if string(diskBytes) != fullLargeMD {
+			t.Fatalf("on-disk saved report (%d bytes) does not match full pure Markdown (%d bytes)", len(diskBytes), len(fullLargeMD))
+		}
+		for _, want := range []string{
+			savedPath,
+			"## Run Metadata",
+			"## Panel Snapshot",
+			"## Triage Summary",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("expected async lean inline MCP response to contain %q", want)
+			}
+		}
+		if strings.Contains(got, "## Findings (Actionable)") {
+			t.Errorf("expected async lean inline MCP response to omit verbose Findings section")
+		}
+	})
+
+	t.Run("save_reports_false_over_24KiB_returns_full_markdown_via_get_review", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(target, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fb := &fakeBackend{
+			reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+				return service.ReviewOutput{Result: largeRes}, nil
+			},
+		}
+		env := startInMemoryTestServer(t, Config{Roots: []string{dir}, SaveReports: false}, fb)
+		started := mustStartAsyncReview(t, env.clientSession, map[string]any{
+			"targets": []string{target},
+			"mode":    "bar",
+		})
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "skeptics_get_review",
+			Arguments: map[string]any{
+				"job_id":       started.JobID,
+				"wait_seconds": 5,
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_get_review failed: err=%v res=%+v", err, res)
+		}
+		got := firstText(t, res)
+		if got != fullLargeMD {
+			t.Fatalf("expected full Markdown unchanged via get_review when SaveReports=false (got %d bytes, want %d bytes)", len(got), len(fullLargeMD))
+		}
+	})
 }

@@ -433,80 +433,97 @@ func stage4TitleWarnings(truncatedCount int) []string {
 
 // ValidateStage4 validates raw JSON against Stage4Schema and Stage 4 semantic invariants.
 func ValidateStage4(raw []byte, validFindingIDs map[string]struct{}, selectedCharters []string) (Stage4Output, []string, error) {
+	out, warnings, missingIDs, err := validateStage4Draft(raw, validFindingIDs, selectedCharters)
+	if err != nil {
+		return Stage4Output{}, warnings, err
+	}
+	if len(missingIDs) > 0 {
+		return Stage4Output{}, warnings, semanticErr("stage4", "candidate finding(s) silently dropped: %s", strings.Join(missingIDs, ", "))
+	}
+	return out, warnings, nil
+}
+
+// validateStage4Draft runs JSON Schema validation, structural/fabricated-ID
+// checks, title normalization/truncation, and coverage_audit sanitization
+// BEFORE computing silently dropped candidate IDs. Any structural, schema,
+// fabricated-ID, duplicate-ID, or coverage-audit failure returns a non-nil err
+// immediately (never recoverable).
+func validateStage4Draft(raw []byte, validFindingIDs map[string]struct{}, selectedCharterIDs []string) (Stage4Output, []string, []string, error) {
 	if err := provider.ValidateJSON(Stage4Schema(), raw); err != nil {
-		return Stage4Output{}, nil, err
+		return Stage4Output{}, nil, nil, err
 	}
 
 	var out Stage4Output
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return Stage4Output{}, nil, semanticErr("stage4", "unmarshal validated JSON: %v", err)
+		return Stage4Output{}, nil, nil, semanticErr("stage4", "unmarshal validated JSON: %v", err)
 	}
 
 	totalVerdicts := len(out.Findings) + len(out.Concerns) + len(out.Observations) + len(out.Dismissed)
 	if totalVerdicts > maxStage4Verdicts {
-		return Stage4Output{}, nil, semanticErr("stage4", "total verdict count %d exceeds limit %d", totalVerdicts, maxStage4Verdicts)
+		return Stage4Output{}, nil, nil, semanticErr("stage4", "total verdict count %d exceeds limit %d", totalVerdicts, maxStage4Verdicts)
 	}
 	if len(out.CoverageAudit.BlindSpots) > maxBlindSpots {
-		return Stage4Output{}, nil, semanticErr("stage4", "coverage_audit.blind_spots count %d exceeds limit %d", len(out.CoverageAudit.BlindSpots), maxBlindSpots)
+		return Stage4Output{}, nil, nil, semanticErr("stage4", "coverage_audit.blind_spots count %d exceeds limit %d", len(out.CoverageAudit.BlindSpots), maxBlindSpots)
 	}
 	if len(out.CoverageAudit.RecommendedFollowups) > maxFollowups {
-		return Stage4Output{}, nil, semanticErr("stage4", "coverage_audit.recommended_followups count %d exceeds limit %d", len(out.CoverageAudit.RecommendedFollowups), maxFollowups)
+		return Stage4Output{}, nil, nil, semanticErr("stage4", "coverage_audit.recommended_followups count %d exceeds limit %d", len(out.CoverageAudit.RecommendedFollowups), maxFollowups)
 	}
 	if len(out.CoverageAudit.UnansweredTaskQuestions) > maxUnansweredTaskQuestions {
-		return Stage4Output{}, nil, semanticErr("stage4", "coverage_audit.unanswered_task_questions count %d exceeds limit %d", len(out.CoverageAudit.UnansweredTaskQuestions), maxUnansweredTaskQuestions)
+		return Stage4Output{}, nil, nil, semanticErr("stage4", "coverage_audit.unanswered_task_questions count %d exceeds limit %d", len(out.CoverageAudit.UnansweredTaskQuestions), maxUnansweredTaskQuestions)
 	}
 
 	truncatedCount := 0
+	var seenGlobal map[string]string
 	if len(validFindingIDs) == 0 {
 		if totalVerdicts > 0 {
-			return Stage4Output{}, nil, semanticErr("stage4", "no Stage 2 findings exist, but adjudicator emitted %d verdict item(s)", totalVerdicts)
+			return Stage4Output{}, nil, nil, semanticErr("stage4", "no Stage 2 findings exist, but adjudicator emitted %d verdict item(s)", totalVerdicts)
 		}
 	} else {
-		seenGlobal := make(map[string]string, len(validFindingIDs))
+		seenGlobal = make(map[string]string, len(validFindingIDs))
 
 		n, err := validateAdjudicatedTier("findings", out.Findings, false, validFindingIDs, seenGlobal)
 		truncatedCount += n
 		if err != nil {
-			return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
+			return Stage4Output{}, stage4TitleWarnings(truncatedCount), nil, err
 		}
 		n, err = validateAdjudicatedTier("concerns", out.Concerns, false, validFindingIDs, seenGlobal)
 		truncatedCount += n
 		if err != nil {
-			return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
+			return Stage4Output{}, stage4TitleWarnings(truncatedCount), nil, err
 		}
 		n, err = validateAdjudicatedTier("observations", out.Observations, true, validFindingIDs, seenGlobal)
 		truncatedCount += n
 		if err != nil {
-			return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
+			return Stage4Output{}, stage4TitleWarnings(truncatedCount), nil, err
 		}
 
 		for i, d := range out.Dismissed {
 			label := fmt.Sprintf("dismissed[%d]", i)
 			if err := validateRequiredText("stage4", label+".reason", d.Reason); err != nil {
-				return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
+				return Stage4Output{}, stage4TitleWarnings(truncatedCount), nil, err
 			}
 			if err := validateSourceIDs("stage4", label, d.SourceFindingIDs, validFindingIDs, seenGlobal); err != nil {
-				return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
+				return Stage4Output{}, stage4TitleWarnings(truncatedCount), nil, err
 			}
-		}
-
-		if len(seenGlobal) < len(validFindingIDs) {
-			missing := make([]string, 0, len(validFindingIDs)-len(seenGlobal))
-			for id := range validFindingIDs {
-				if _, ok := seenGlobal[id]; !ok {
-					missing = append(missing, id)
-				}
-			}
-			sort.Strings(missing)
-			return Stage4Output{}, stage4TitleWarnings(truncatedCount), semanticErr("stage4", "candidate finding(s) silently dropped: %s", strings.Join(missing, ", "))
 		}
 	}
 
-	if err := validateCoverageAudit(&out.CoverageAudit, selectedCharters); err != nil {
-		return Stage4Output{}, stage4TitleWarnings(truncatedCount), err
+	if err := validateCoverageAudit(&out.CoverageAudit, selectedCharterIDs); err != nil {
+		return Stage4Output{}, stage4TitleWarnings(truncatedCount), nil, err
 	}
 
-	return out, stage4TitleWarnings(truncatedCount), nil
+	var missingIDs []string
+	if len(validFindingIDs) > 0 && len(seenGlobal) < len(validFindingIDs) {
+		missingIDs = make([]string, 0, len(validFindingIDs)-len(seenGlobal))
+		for id := range validFindingIDs {
+			if _, ok := seenGlobal[id]; !ok {
+				missingIDs = append(missingIDs, id)
+			}
+		}
+		sort.Strings(missingIDs)
+	}
+
+	return out, stage4TitleWarnings(truncatedCount), missingIDs, nil
 }
 
 func validateAdjudicatedTier(tier string, items []AdjudicatedItem, allowEmptyFailureScenario bool, validFindingIDs map[string]struct{}, seenGlobal map[string]string) (int, error) {

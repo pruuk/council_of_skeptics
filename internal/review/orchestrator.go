@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	adjudicatorRoleID      = "adjudicator"
-	maxRepairRetriesLimit  = 3
-	maxTimeoutRetriesLimit = 1
+	adjudicatorRoleID           = "adjudicator"
+	degradedConcernIDPrefix     = "A-DEGRADED-"
+	stage4RepairDeadlineReserve = 15 * time.Second
+	maxRepairRetriesLimit       = 3
+	maxTimeoutRetriesLimit      = 1
 )
 
 type resolvedRole struct {
@@ -33,12 +35,16 @@ func resolveRoleProvider(req Request, roleID string) RoleProvider {
 		if rp.Timeout == 0 {
 			rp.Timeout = req.Timeout
 		}
+		if rp.RepairTimeout == 0 {
+			rp.RepairTimeout = rp.Timeout
+		}
 		return rp
 	}
 	return RoleProvider{
-		Provider: req.Provider,
-		Model:    req.Model,
-		Timeout:  req.Timeout,
+		Provider:      req.Provider,
+		Model:         req.Model,
+		Timeout:       req.Timeout,
+		RepairTimeout: req.Timeout,
 	}
 }
 
@@ -349,7 +355,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		runS3: func(validFindingIDs map[string]struct{}) (stage3Outcome, error) {
 			return runStage3(ctx, req, diag, validStage2Charters, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		},
-		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, error) {
+		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, []Severity, error) {
 			return runStage4(ctx, req, diag, selectedCharterIDs, indexedFindings, taskQuestionChecks, indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, s2.timedOut, stage3TimedOut, liteStage3Skipped, roleConfigs[adjudicatorRoleID], maxRepairRetries)
 		},
 	})
@@ -370,7 +376,7 @@ type stage34TailParams struct {
 	adjudicatorToolsEnabled bool
 	extraAuditBlindSpots    []string
 	runS3                   func(validFindingIDs map[string]struct{}) (stage3Outcome, error)
-	runS4                   func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, error)
+	runS4                   func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, []Severity, error)
 }
 
 func finalizeStage34Tail(p stage34TailParams) (Result, error) {
@@ -469,7 +475,7 @@ func finalizeStage34Tail(p stage34TailParams) (Result, error) {
 		Stage:   "stage4",
 		Message: "Running Stage 4 adjudication and coverage audit",
 	})
-	stage4Out, stage4Warnings, stage4Model, err := p.runS4(indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, stage3TimedOut, liteSkipped)
+	stage4Out, stage4Warnings, stage4Model, degradedDroppedSeverities, err := p.runS4(indexedS3, validFindingIDs, stage3Challenges, flagged, warnings, stage3TimedOut, liteSkipped)
 	if err != nil {
 		return Result{}, err
 	}
@@ -521,10 +527,11 @@ func finalizeStage34Tail(p stage34TailParams) (Result, error) {
 		Concerns:          stage4Out.Concerns,
 		Observations:      stage4Out.Observations,
 		Dismissed:         stage4Out.Dismissed,
-		CoverageAudit:     stage4Out.CoverageAudit,
-		Flagged:           flagged,
-		SourceCharterByID: sourceCharters,
-		RuleAliases:       ruleAliases,
+		CoverageAudit:             stage4Out.CoverageAudit,
+		Flagged:                   flagged,
+		SourceCharterByID:         sourceCharters,
+		RuleAliases:               ruleAliases,
+		DegradedDroppedSeverities: degradedDroppedSeverities,
 	}
 	normRes, cappedIDs := normalizeResult(res)
 	if len(cappedIDs) > 0 {
@@ -680,6 +687,9 @@ func validateRequest(req Request) error {
 		if rp.Timeout < 0 {
 			return fmt.Errorf("%w: role %q timeout must be >= 0 (got %v)", secerr.ErrValidation, roleID, rp.Timeout)
 		}
+		if rp.RepairTimeout < 0 {
+			return fmt.Errorf("%w: role %q repair timeout must be >= 0 (got %v)", secerr.ErrValidation, roleID, rp.RepairTimeout)
+		}
 	}
 	if len(req.Charters) == 0 {
 		return fmt.Errorf("%w: at least one charter must be selected", secerr.ErrValidation)
@@ -723,21 +733,43 @@ func validateRequest(req Request) error {
 }
 
 func buildEvidenceContext(ws *evidence.StagedWorkspace, toolsEnabled bool) (string, error) {
+	evCtx, _, err := buildEvidenceContextWithBudget(ws, toolsEnabled, 0)
+	return evCtx, err
+}
+
+func buildEvidenceContextWithBudget(ws *evidence.StagedWorkspace, toolsEnabled bool, maxBytes int64) (string, bool, error) {
 	if toolsEnabled {
-		return BuildManifestSummary(ws.Manifest)
+		summary, err := BuildManifestSummary(ws.Manifest)
+		return summary, false, err
 	}
-	pack, err := ws.InlinePack(0)
-	if err != nil {
-		return "", err
-	}
+
+	var trPrefix string
 	if trBlock := formatStagingTruncations(ws.Manifest.Truncations); trBlock != "" {
 		framed, err := WrapUntrustedData("staging truncations", trBlock)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
-		return framed + "\n\n" + pack.Text, nil
+		trPrefix = framed + "\n\n"
 	}
-	return pack.Text, nil
+
+	if maxBytes <= 0 {
+		pack, err := ws.InlinePack(0)
+		if err != nil {
+			return "", false, err
+		}
+		return trPrefix + pack.Text, pack.Truncated, nil
+	}
+
+	packBudget := maxBytes - int64(len(trPrefix))
+	if packBudget <= 0 {
+		return "", false, fmt.Errorf("%w: inline evidence budget %d bytes exhausted by staging truncations prefix (%d bytes)", secerr.ErrValidation, maxBytes, len(trPrefix))
+	}
+
+	pack, truncated, err := ws.InlinePackBounded(packBudget)
+	if err != nil {
+		return "", false, err
+	}
+	return trPrefix + pack.Text, truncated, nil
 }
 
 func sortAndIndexFindingsWithPrefix(in []IndexedFinding, prefix string) []IndexedFinding {
@@ -1218,6 +1250,37 @@ type stage4Validated struct {
 	warnings []string
 }
 
+type stage4DegradedDraft struct {
+	draft      Stage4Output
+	warnings   []string
+	droppedIDs []string
+	model      string
+}
+
+type stage4ExecParams struct {
+	req                    Request
+	diag                   *diagLogger
+	selectedCharterIDs     []string
+	indexedFindings        []IndexedFinding
+	taskQuestionChecks     []AnonymizedTaskCheck
+	indexedS3              []IndexedFinding
+	validFindingIDs        map[string]struct{}
+	stage3Challenges       []CharterChallenges
+	flagged                []FlaggedOutput
+	warnings               []string
+	stage2TimedOut         []string
+	stage3TimedOut         []string
+	liteStage3Skipped      bool
+	rc                     resolvedRole
+	maxRepairRetries       int
+	evCtx                  string
+	evidenceTruncated      bool
+	systemPrompt           string
+	toolPolicy             provider.ToolPolicy
+	toolsEnabled           bool
+	enforceMaxInlinePrompt bool
+}
+
 func runStage4(
 	ctx context.Context,
 	req Request,
@@ -1235,28 +1298,69 @@ func runStage4(
 	liteStage3Skipped bool,
 	rc resolvedRole,
 	maxRepairRetries int,
-) (Stage4Output, []string, string, error) {
-	evCtx, err := buildEvidenceContext(req.Workspace, rc.ToolsEnabled)
+) (Stage4Output, []string, string, []Severity, error) {
+	evCtx, evidenceTruncated, err := buildEvidenceContextWithBudget(req.Workspace, rc.ToolsEnabled, maxStage4EvidenceBytes)
 	if err != nil {
-		return Stage4Output{}, nil, "", err
+		return Stage4Output{}, nil, "", nil, err
+	}
+
+	return executeStage4(ctx, stage4ExecParams{
+		req:                req,
+		diag:               diag,
+		selectedCharterIDs: selectedCharterIDs,
+		indexedFindings:    indexedFindings,
+		taskQuestionChecks: taskQuestionChecks,
+		indexedS3:          indexedS3,
+		validFindingIDs:    validFindingIDs,
+		stage3Challenges:   stage3Challenges,
+		flagged:            flagged,
+		warnings:           warnings,
+		stage2TimedOut:     stage2TimedOut,
+		stage3TimedOut:     stage3TimedOut,
+		liteStage3Skipped:  liteStage3Skipped,
+		rc:                 rc,
+		maxRepairRetries:   maxRepairRetries,
+		evCtx:              evCtx,
+		evidenceTruncated:  evidenceTruncated,
+		systemPrompt:       BuildStage4SystemPrompt(req.Mode, rc.ToolsEnabled, req.TargetKind),
+		toolPolicy:         rc.ToolPolicy,
+		toolsEnabled:       rc.ToolsEnabled,
+	})
+}
+
+func executeStage4(ctx context.Context, p stage4ExecParams) (Stage4Output, []string, string, []Severity, error) {
+	var stage4ExtraWarnings []string
+	if p.evidenceTruncated {
+		stage4ExtraWarnings = append(stage4ExtraWarnings, fmt.Sprintf(
+			"stage4 evidence context truncated to %d bytes; Stage 2/3 findings were preserved in full",
+			maxStage4EvidenceBytes,
+		))
 	}
 
 	userPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
-		EvidenceContext:    evCtx,
-		ToolsEnabled:       rc.ToolsEnabled,
-		SelectedCharters:   req.Charters,
-		Stage2Findings:     indexedFindings,
-		TaskQuestionChecks: taskQuestionChecks,
-		Stage3Challenges:   stage3Challenges,
-		Stage3NewFindings:  indexedS3,
-		FlaggedOutputs:     flagged,
-		Warnings:           warnings,
-		Stage2TimedOut:     stage2TimedOut,
-		Stage3TimedOut:     stage3TimedOut,
-		LiteStage3Skipped:  liteStage3Skipped,
+		EvidenceContext:    p.evCtx,
+		ToolsEnabled:       p.toolsEnabled,
+		SelectedCharters:   p.req.Charters,
+		Stage2Findings:     p.indexedFindings,
+		TaskQuestionChecks: p.taskQuestionChecks,
+		Stage3Challenges:   p.stage3Challenges,
+		Stage3NewFindings:  p.indexedS3,
+		FlaggedOutputs:     p.flagged,
+		Warnings:           p.warnings,
+		Stage2TimedOut:     p.stage2TimedOut,
+		Stage3TimedOut:     p.stage3TimedOut,
+		LiteStage3Skipped:  p.liteStage3Skipped,
 	})
 	if err != nil {
-		return Stage4Output{}, nil, "", err
+		return Stage4Output{}, nil, "", nil, err
+	}
+	if p.enforceMaxInlinePrompt {
+		if maxInline := maxInlineBudget(p.req.Workspace); len(userPrompt) > maxInline {
+			return Stage4Output{}, nil, "", nil, fmt.Errorf(
+				"%w: stage4 assembled user prompt (%d bytes) exceeds max inline budget (%d bytes)",
+				secerr.ErrValidation, len(userPrompt), maxInline,
+			)
+		}
 	}
 
 	repairCtxPacket := struct {
@@ -1267,73 +1371,173 @@ func runStage4(
 		Stage3NewFindings        []IndexedFinding      `json:"stage3_new_findings"`
 		FlaggedOutputs           []FlaggedOutput       `json:"flagged_outputs"`
 	}{
-		SelectedCharters:         selectedCharterIDs,
-		Stage2Findings:           nonNilSlice(indexedFindings),
-		Stage2TaskQuestionChecks: taskQuestionChecks,
-		Stage3Challenges:         nonNilSlice(stage3Challenges),
-		Stage3NewFindings:        nonNilSlice(indexedS3),
-		FlaggedOutputs:           nonNilSlice(flagged),
+		SelectedCharters:         p.selectedCharterIDs,
+		Stage2Findings:           nonNilSlice(p.indexedFindings),
+		Stage2TaskQuestionChecks: p.taskQuestionChecks,
+		Stage3Challenges:         nonNilSlice(p.stage3Challenges),
+		Stage3NewFindings:        nonNilSlice(p.indexedS3),
+		FlaggedOutputs:           nonNilSlice(p.flagged),
 	}
 	repairCtxJSON, err := json.Marshal(repairCtxPacket)
 	if err != nil {
-		return Stage4Output{}, nil, "", fmt.Errorf("stage4: marshal repair context: %w", err)
+		return Stage4Output{}, nil, "", nil, fmt.Errorf("stage4: marshal repair context: %w", err)
 	}
 
 	invReq := provider.InvokeRequest{
-		SystemPrompt: BuildStage4SystemPrompt(req.Mode, rc.ToolsEnabled, req.TargetKind),
+		SystemPrompt: p.systemPrompt,
 		UserPrompt:   userPrompt,
 		JSONSchema:   Stage4Schema(),
-		ToolPolicy:   rc.ToolPolicy,
-		WorkspaceDir: req.Workspace.Dir,
-		Model:        rc.Model,
-		Timeout:      rc.Timeout,
+		ToolPolicy:   p.toolPolicy,
+		WorkspaceDir: p.req.Workspace.Dir,
+		Model:        p.rc.Model,
+		Timeout:      p.rc.Timeout,
 	}
 
+	var bestDegraded *stage4DegradedDraft
 	callStart := time.Now()
 	val, model, flaggedOut, _, err := invokeWithRepair(
 		ctx,
-		rc.Provider,
-		diag,
+		p.rc.Provider,
+		p.diag,
 		"stage4",
 		adjudicatorRoleID,
 		invReq,
-		func(raw []byte) (stage4Validated, error) {
-			out, warns, verr := ValidateStage4(raw, validFindingIDs, selectedCharterIDs)
+		func(raw []byte, attemptModel string) (stage4Validated, error) {
+			out, warns, missingIDs, verr := validateStage4Draft(raw, p.validFindingIDs, p.selectedCharterIDs)
 			if verr != nil {
 				return stage4Validated{}, verr
 			}
-			return stage4Validated{output: out, warnings: warns}, nil
+			if len(missingIDs) == 0 {
+				return stage4Validated{output: out, warnings: warns}, nil
+			}
+			if bestDegraded == nil || len(missingIDs) <= len(bestDegraded.droppedIDs) {
+				bestDegraded = &stage4DegradedDraft{
+					draft:      out,
+					warnings:   warns,
+					droppedIDs: missingIDs,
+					model:      attemptModel,
+				}
+			}
+			return stage4Validated{}, semanticErr("stage4", "candidate finding(s) silently dropped: %s", strings.Join(missingIDs, ", "))
 		},
 		string(repairCtxJSON),
-		maxRepairRetries,
+		p.maxRepairRetries,
+		p.rc.RepairTimeout,
+		stage4RepairDeadlineReserve,
 	)
 	elapsed := time.Since(callStart)
+
+	if err == nil && flaggedOut == nil {
+		mergedWarnings := append(stage4ExtraWarnings, val.warnings...)
+		return val.output, mergedWarnings, model, nil, nil
+	}
+
+	// Bounded degraded Stage 4 fallback: ONLY when repair was enabled and failed
+	// while outer ctx is still alive, a schema-valid/sanitized/provenance-safe
+	// draft was captured, and the completeness bound holds (not all dropped,
+	// and <= 50% dropped).
+	if p.maxRepairRetries > 0 &&
+		ctx.Err() == nil &&
+		bestDegraded != nil &&
+		len(bestDegraded.droppedIDs) > 0 &&
+		len(bestDegraded.droppedIDs) < len(p.validFindingIDs) &&
+		len(bestDegraded.droppedIDs)*2 <= len(p.validFindingIDs) {
+
+		candidateByID := make(map[string]IndexedFinding, len(p.indexedFindings)+len(p.indexedS3))
+		for _, f := range p.indexedFindings {
+			candidateByID[f.ID] = f
+		}
+		for _, f := range p.indexedS3 {
+			candidateByID[f.ID] = f
+		}
+
+		draft := bestDegraded.draft
+		concerns := make([]AdjudicatedItem, len(draft.Concerns), len(draft.Concerns)+len(bestDegraded.droppedIDs))
+		copy(concerns, draft.Concerns)
+		droppedSeverities := make([]Severity, 0, len(bestDegraded.droppedIDs))
+
+		for i, id := range bestDegraded.droppedIDs {
+			cand, ok := candidateByID[id]
+			if !ok {
+				continue
+			}
+			droppedSeverities = append(droppedSeverities, cand.Severity)
+			title := SanitizeSingleLineRunes(fmt.Sprintf("[Degraded Stage 4] %s: %s", id, cand.Finding.Finding), MaxTitleRunes)
+			concerns = append(concerns, AdjudicatedItem{
+				ID:                    fmt.Sprintf("%s%03d", degradedConcernIDPrefix, i+1),
+				Title:                 title,
+				Finding:               cand.Finding.Finding,
+				Location:              cand.Location,
+				Severity:              cand.Severity,
+				Category:              cand.Category,
+				Evidence:              cand.Evidence,
+				FailureScenario:       cand.FailureScenario,
+				Impact:                cand.Impact,
+				Recommendation:        cand.Recommendation,
+				Confidence:            cand.Confidence,
+				EvidenceBasis:         cand.EvidenceBasis,
+				VerificationHint:      cand.VerificationHint,
+				SourceFindingIDs:      []string{id},
+				AdjudicationRationale: fmt.Sprintf("Preserved verbatim from %s after Stage 4 repair failed; not independently adjudicated in Stage 4.", id),
+			})
+		}
+		draft.Concerns = concerns
+
+		var rawReason string
+		if err != nil {
+			rawReason = err.Error()
+		} else if flaggedOut != nil {
+			rawReason = flaggedOut.Error
+		}
+		reason := SanitizeSingleLineRunes(rawReason, 200)
+		if reason == "" {
+			reason = "unknown error"
+		}
+		degradedWarn := fmt.Sprintf(
+			"DEGRADED STAGE 4: repair failed (%s); preserved %d unaddressed candidate(s) as Tier 2 concerns: %s",
+			reason, len(bestDegraded.droppedIDs), strings.Join(bestDegraded.droppedIDs, ", "),
+		)
+
+		mergedWarnings := make([]string, 0, len(stage4ExtraWarnings)+len(bestDegraded.warnings)+1)
+		mergedWarnings = append(mergedWarnings, stage4ExtraWarnings...)
+		mergedWarnings = append(mergedWarnings, bestDegraded.warnings...)
+		mergedWarnings = append(mergedWarnings, degradedWarn)
+
+		p.diag.log(diagEvent{
+			Stage:    "stage4",
+			Charter:  adjudicatorRoleID,
+			Provider: p.rc.Provider.Name(),
+			Model:    bestDegraded.model,
+			Duration: elapsed,
+			Status:   "degraded",
+			Note:     degradedWarn,
+		})
+		return draft, mergedWarnings, bestDegraded.model, droppedSeverities, nil
+	}
+
 	if err != nil {
 		if errors.Is(err, provider.ErrTimeout) && ctx.Err() == nil {
-			cfgTimeout := formatConfiguredTimeout(rc.Timeout)
+			cfgTimeout := formatConfiguredTimeout(p.rc.Timeout)
 			err = fmt.Errorf(
 				"stage=stage4 charter=%s: provider timeout after %s (configured timeout %s); raise timeout to allow more time: %w",
 				adjudicatorRoleID, elapsed.Round(time.Millisecond), cfgTimeout, err,
 			)
 		}
-		diag.log(diagEvent{
+		p.diag.log(diagEvent{
 			Stage:    "stage4",
 			Charter:  adjudicatorRoleID,
-			Provider: rc.Provider.Name(),
-			Model:    rc.Model,
+			Provider: p.rc.Provider.Name(),
+			Model:    p.rc.Model,
 			Duration: elapsed,
 			Status:   "error",
 			Err:      err,
 		})
-		return Stage4Output{}, nil, "", err
+		return Stage4Output{}, nil, "", nil, err
 	}
-	if flaggedOut != nil {
-		if maxRepairRetries == 0 {
-			return Stage4Output{}, nil, "", fmt.Errorf("stage4 adjudicator failed validation: %s", flaggedOut.Error)
-		}
-		return Stage4Output{}, nil, "", fmt.Errorf("stage4 adjudicator failed validation after repair retry: %s", flaggedOut.Error)
+	if p.maxRepairRetries == 0 {
+		return Stage4Output{}, nil, "", nil, fmt.Errorf("stage4 adjudicator failed validation: %s", flaggedOut.Error)
 	}
-	return val.output, val.warnings, model, nil
+	return Stage4Output{}, nil, "", nil, fmt.Errorf("stage4 adjudicator failed validation after repair retry: %s", flaggedOut.Error)
 }
 
 func acquireSemaphore(
@@ -1419,9 +1623,13 @@ func invokeWithTimeoutRetry[T any](
 			stage,
 			charterID,
 			invReq,
-			validate,
+			func(raw []byte, _ string) (T, error) {
+				return validate(raw)
+			},
 			repairContext,
 			maxRepairRetries,
+			invReq.Timeout,
+			0,
 		)
 		if err == nil {
 			return val, model, flagged, rawForRepair, nil
@@ -1501,6 +1709,31 @@ func extractRawFromValidationError(err error, fallback string) string {
 	return err.Error()
 }
 
+// clampRepairTimeout bounds a repair attempt's per-call timeout against ctx's
+// remaining deadline when repairReserve > 0 (e.g., Stage 4's 15s reservation
+// for graceful teardown/fallback). When repairReserve <= 0, it returns
+// (repairTimeout, true) unchanged so Stage 2/3 repairs are unaffected. When
+// repairReserve > 0 and ctx has a deadline with remaining - repairReserve <= 5s,
+// it returns (0, false) so invokeWithRepair skips dispatching a doomed repair
+// attempt and returns a local provider.ErrTimeout while ctx.Err() == nil.
+func clampRepairTimeout(ctx context.Context, repairTimeout, repairReserve time.Duration) (time.Duration, bool) {
+	if repairReserve <= 0 {
+		return repairTimeout, true
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return repairTimeout, true
+	}
+	rem := time.Until(deadline) - repairReserve
+	if rem <= 5*time.Second {
+		return 0, false
+	}
+	if repairTimeout <= 0 || rem < repairTimeout {
+		return rem, true
+	}
+	return repairTimeout, true
+}
+
 func invokeWithRepair[T any](
 	ctx context.Context,
 	prov provider.Provider,
@@ -1508,9 +1741,11 @@ func invokeWithRepair[T any](
 	stage string,
 	charterID string,
 	invokeReq provider.InvokeRequest,
-	validate func(raw []byte) (T, error),
+	validate func(raw []byte, model string) (T, error),
 	repairStageContext string,
 	maxRepairRetries int,
+	repairTimeout time.Duration,
+	repairReserve time.Duration,
 ) (T, string, *FlaggedOutput, string, error) {
 	var zero T
 	start := time.Now()
@@ -1525,7 +1760,7 @@ func invokeWithRepair[T any](
 	}
 
 	if err == nil {
-		val, verr := validate([]byte(resp.Content))
+		val, verr := validate([]byte(resp.Content), model)
 		if verr == nil {
 			diag.log(diagEvent{
 				Stage:    stage,
@@ -1565,6 +1800,15 @@ func invokeWithRepair[T any](
 			return zero, model, nil, rawForRepair, berr
 		}
 
+		effRepairTimeout := repairTimeout
+		if effRepairTimeout <= 0 {
+			effRepairTimeout = invokeReq.Timeout
+		}
+		clampedTimeout, ok := clampRepairTimeout(ctx, effRepairTimeout, repairReserve)
+		if !ok {
+			return zero, model, nil, rawForRepair, fmt.Errorf("%w: insufficient remaining context deadline for %s repair attempt", provider.ErrTimeout, stage)
+		}
+
 		repairReq := provider.InvokeRequest{
 			SystemPrompt: BuildRepairSystemPrompt(stage),
 			UserPrompt:   repairUser,
@@ -1572,18 +1816,20 @@ func invokeWithRepair[T any](
 			ToolPolicy:   provider.ToolPolicyNone,
 			WorkspaceDir: invokeReq.WorkspaceDir,
 			Model:        invokeReq.Model,
-			Timeout:      invokeReq.Timeout,
+			Timeout:      clampedTimeout,
 		}
 
 		repairStart := time.Now()
 		repairResp, rerr := prov.Invoke(ctx, repairReq)
 		lastDur = time.Since(repairStart)
+		attemptModel := invokeReq.Model
 		if repairResp.Model != "" {
+			attemptModel = repairResp.Model
 			model = repairResp.Model
 		}
 
 		if rerr == nil {
-			val, verr := validate([]byte(repairResp.Content))
+			val, verr := validate([]byte(repairResp.Content), attemptModel)
 			if verr == nil {
 				diag.log(diagEvent{
 					Stage:    stage,

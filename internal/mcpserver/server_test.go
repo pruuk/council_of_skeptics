@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -2501,6 +2502,237 @@ func TestMCPExcludeGlobsForwarding(t *testing.T) {
 		}
 		if !reflect.DeepEqual(gotStartReviewGlobs, wantGlobs) {
 			t.Fatalf("start_review async ReviewRequest.ExcludeGlobs = %#v, want %#v", gotStartReviewGlobs, wantGlobs)
+		}
+	})
+}
+
+func makeLargeReviewResult(numFindings int) review.Result {
+	findings := make([]review.AdjudicatedItem, numFindings)
+	for i := range findings {
+		findings[i] = review.AdjudicatedItem{
+			Title:                 fmt.Sprintf("Finding %03d: subtle edge case", i+1),
+			Finding:               fmt.Sprintf("Detailed finding %03d: %s", i+1, strings.Repeat("verbose finding explanation ", 20)),
+			Location:              fmt.Sprintf("internal/pkg/file_%02d.go:%d", i%10, i+1),
+			Severity:              review.SeverityHigh,
+			Category:              "correctness",
+			Evidence:              strings.Repeat("concrete evidence line ", 15),
+			FailureScenario:       strings.Repeat("failure scenario details ", 12),
+			Impact:                "Production outage or data corruption",
+			Recommendation:        strings.Repeat("remediation step ", 12),
+			Confidence:            review.ConfidenceHigh,
+			EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+			SourceFindingIDs:      []string{fmt.Sprintf("F-%03d", i+1)},
+			AdjudicationRationale: "Corroborated across reviewers",
+		}
+	}
+	return review.Result{
+		Mode:          evidence.ModeCAR,
+		TargetSummary: "docs/spec.md",
+		Provider:      "mock",
+		Model:         "mock-v1",
+		Charters:      []string{"intent-requirements", "hostile-generalist"},
+		Duration:      3 * time.Second,
+		Findings:      findings,
+		CoverageAudit: review.CoverageAudit{
+			OverallAssessment: "Thorough coverage across active charters.",
+			CharterCoverage: []review.CharterCoverage{
+				{CharterID: "intent-requirements", Status: review.CoverageCovered, Notes: "All requirements checked"},
+				{CharterID: "hostile-generalist", Status: review.CoverageCovered, Notes: "Failure modes audited"},
+			},
+		},
+	}
+}
+
+func extractSavedReportPath(t *testing.T, text string) string {
+	t.Helper()
+	firstLine, _, _ := strings.Cut(text, "\n")
+	start := strings.IndexByte(firstLine, '`')
+	if start < 0 {
+		t.Fatalf("expected backtick-quoted saved report path in banner line %q", firstLine)
+	}
+	end := strings.IndexByte(firstLine[start+1:], '`')
+	if end < 0 {
+		t.Fatalf("expected closing backtick in banner line %q", firstLine)
+	}
+	return firstLine[start+1 : start+1+end]
+}
+
+func TestMCPLeanInlineReport(t *testing.T) {
+	largeRes := makeLargeReviewResult(30)
+	fullLargeMD := report.RenderMarkdown(largeRes)
+	if len(fullLargeMD) <= MaxInlineMCPReportBytes {
+		t.Fatalf("test fixture must exceed MaxInlineMCPReportBytes (%d), got %d bytes", MaxInlineMCPReportBytes, len(fullLargeMD))
+	}
+
+	smallRes := makeLargeReviewResult(1)
+	fullSmallMD := report.RenderMarkdown(smallRes)
+	if len(fullSmallMD) >= MaxInlineMCPReportBytes-512 {
+		t.Fatalf("small test fixture must be well under MaxInlineMCPReportBytes (%d), got %d bytes", MaxInlineMCPReportBytes, len(fullSmallMD))
+	}
+
+	t.Run("save_reports_true_over_24KiB_returns_lean_summary_and_saves_full_md", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(target, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fb := &fakeBackend{
+			reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+				return service.ReviewOutput{Result: largeRes}, nil
+			},
+		}
+		env := startInMemoryTestServer(t, Config{Roots: []string{dir}, SaveReports: true}, fb)
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"targets": []string{target}, "mode": "bar"},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_review failed: err=%v res=%+v", err, res)
+		}
+		got := firstText(t, res)
+		if len(got) > MaxInlineMCPReportBytes {
+			t.Fatalf("inline MCP text len = %d, exceeds MaxInlineMCPReportBytes (%d)", len(got), MaxInlineMCPReportBytes)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("inline MCP text contains invalid UTF-8")
+		}
+
+		savedPath := extractSavedReportPath(t, got)
+		diskBytes, err := os.ReadFile(savedPath)
+		if err != nil {
+			t.Fatalf("failed to read saved report at %q: %v", savedPath, err)
+		}
+		if string(diskBytes) != fullLargeMD {
+			t.Fatalf("on-disk saved report (%d bytes) does not match full pure Markdown (%d bytes)", len(diskBytes), len(fullLargeMD))
+		}
+		for _, want := range []string{
+			savedPath,
+			"## Run Metadata",
+			"## Panel Snapshot",
+			"## Triage Summary",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("expected lean inline MCP response to contain %q", want)
+			}
+		}
+		if strings.Contains(got, "## Findings (Actionable)") {
+			t.Errorf("expected lean inline MCP response to omit verbose Findings section")
+		}
+	})
+
+	t.Run("save_reports_true_under_24KiB_returns_full_markdown_unchanged", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(target, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fb := &fakeBackend{
+			reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+				return service.ReviewOutput{Result: smallRes}, nil
+			},
+		}
+		env := startInMemoryTestServer(t, Config{Roots: []string{dir}, SaveReports: true}, fb)
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"targets": []string{target}, "mode": "bar"},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_review failed: err=%v res=%+v", err, res)
+		}
+		got := firstText(t, res)
+		savedPath := extractSavedReportPath(t, got)
+		want := fmt.Sprintf("> Saved report: `%s`\n\n%s", savedPath, fullSmallMD)
+		if got != want {
+			t.Fatalf("expected full Markdown unchanged for <= 24 KiB report:\n got len=%d\nwant len=%d", len(got), len(want))
+		}
+		diskBytes, err := os.ReadFile(savedPath)
+		if err != nil {
+			t.Fatalf("failed to read saved report at %q: %v", savedPath, err)
+		}
+		if string(diskBytes) != fullSmallMD {
+			t.Fatalf("on-disk saved report mismatch")
+		}
+	})
+
+	t.Run("save_reports_false_over_24KiB_returns_full_markdown_unchanged", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(target, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fb := &fakeBackend{
+			reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+				return service.ReviewOutput{Result: largeRes}, nil
+			},
+		}
+		env := startInMemoryTestServer(t, Config{Roots: []string{dir}, SaveReports: false}, fb)
+		res, err := env.clientSession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"targets": []string{target}, "mode": "bar"},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_review failed: err=%v res=%+v", err, res)
+		}
+		got := firstText(t, res)
+		if got != fullLargeMD {
+			t.Fatalf("expected full Markdown unchanged when SaveReports=false (got %d bytes, want %d bytes)", len(got), len(fullLargeMD))
+		}
+	})
+
+	t.Run("save_reports_true_save_failure_returns_full_markdown_unchanged", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "spec.md")
+		if err := os.WriteFile(target, []byte("# Spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Place a regular file where the skeptics-reviews/ directory would be created
+		// so saveReviewReport fails deterministically on both Windows and Unix.
+		if err := os.WriteFile(filepath.Join(dir, reviewReportsSubdir), []byte("blocker"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fb := &fakeBackend{
+			reviewFn: func(context.Context, service.ReviewRequest, io.Writer) (service.ReviewOutput, error) {
+				return service.ReviewOutput{Result: largeRes}, nil
+			},
+		}
+		var stderrBuf bytes.Buffer
+		srv, err := NewServer(Config{Roots: []string{dir}, SaveReports: true}, fb, &stderrBuf)
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() { errCh <- srv.Run(ctx, serverTransport) }()
+		client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+		cs, err := client.Connect(ctx, clientTransport, nil)
+		if err != nil {
+			cancel()
+			t.Fatalf("client.Connect failed: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = cs.Close()
+			cancel()
+			<-errCh
+		})
+
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "skeptics_review",
+			Arguments: map[string]any{"targets": []string{target}, "mode": "bar"},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("skeptics_review failed: err=%v res=%+v", err, res)
+		}
+		got := firstText(t, res)
+		if got != fullLargeMD {
+			t.Fatalf("expected full Markdown unchanged on saveReviewReport failure (got %d bytes, want %d bytes)", len(got), len(fullLargeMD))
+		}
+		if !strings.Contains(stderrBuf.String(), "warning: failed to auto-save review report") {
+			t.Errorf("expected auto-save warning on stderr, got: %q", stderrBuf.String())
 		}
 	})
 }

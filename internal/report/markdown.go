@@ -160,18 +160,276 @@ func formatSourceIDs(ids []string, charters map[string]string) string {
 	return strings.Join(formatted, ", ")
 }
 
+func formatTriageRow(tier string, item review.AdjudicatedItem, aliases map[string]string) string {
+	return fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s |\n",
+		escapeTableCell(item.ID),
+		escapeTableCell(tier),
+		escapeTableCell(string(item.Severity)),
+		escapeTableCell(string(item.Confidence)),
+		escapeTableCell(string(item.EvidenceBasis)),
+		escapeTableCell(itemHeadline(item, aliases)),
+		escapeTableCell(RewriteRuleAliases(item.Location, aliases)),
+	)
+}
+
 func writeTriageRows(b *strings.Builder, tier string, items []review.AdjudicatedItem, aliases map[string]string) {
 	for _, item := range items {
-		fmt.Fprintf(b, "| %s | %s | %s | %s | %s | %s | %s |\n",
-			escapeTableCell(item.ID),
-			escapeTableCell(tier),
-			escapeTableCell(string(item.Severity)),
-			escapeTableCell(string(item.Confidence)),
-			escapeTableCell(string(item.EvidenceBasis)),
-			escapeTableCell(itemHeadline(item, aliases)),
-			escapeTableCell(RewriteRuleAliases(item.Location, aliases)),
-		)
+		b.WriteString(formatTriageRow(tier, item, aliases))
 	}
+}
+
+func writeBoundedWarnings(b *strings.Builder, warnings []string, maxBytes int) {
+	if len(warnings) == 0 || maxBytes <= 0 {
+		return
+	}
+	const header = "\n### Warnings\n"
+	if len(header) >= maxBytes {
+		return
+	}
+	var wb strings.Builder
+	wb.WriteString(header)
+	used := len(header)
+	written := 0
+	for i, w := range warnings {
+		line := fmt.Sprintf("- %s\n", w)
+		remAfter := len(warnings) - (i + 1)
+		needed := len(line)
+		if remAfter > 0 {
+			needed += len(fmt.Sprintf("- ... (%d more in saved report)\n", remAfter))
+		}
+		if used+needed > maxBytes {
+			break
+		}
+		wb.WriteString(line)
+		used += len(line)
+		written++
+	}
+	if written < len(warnings) {
+		notice := fmt.Sprintf("- ... (%d more in saved report)\n", len(warnings)-written)
+		if used+len(notice) <= maxBytes {
+			wb.WriteString(notice)
+		} else if written == 0 {
+			return
+		}
+	}
+	b.WriteString(wb.String())
+}
+
+func writeRunMetadata(b *strings.Builder, norm review.Result, maxWarningBytes int) {
+	b.WriteString("# Skeptics' Council Review Report\n\n")
+	b.WriteString("## Run Metadata\n")
+	fmt.Fprintf(b, "- **Mode:** `%s`\n", norm.Mode)
+	if norm.Lite {
+		b.WriteString("- **Lite Mode:** true (Stage 3 skipped)\n")
+	}
+	if norm.TargetSummary != "" {
+		fmt.Fprintf(b, "- **Target:** `%s`\n", norm.TargetSummary)
+	}
+	if norm.Model != "" {
+		fmt.Fprintf(b, "- **Provider:** `%s` (`%s`)\n", norm.Provider, norm.Model)
+	} else {
+		fmt.Fprintf(b, "- **Provider:** `%s`\n", norm.Provider)
+	}
+	if len(norm.Charters) > 0 {
+		fmt.Fprintf(b, "- **Charters:** %s\n", strings.Join(norm.Charters, ", "))
+	} else {
+		b.WriteString("- **Charters:** none\n")
+	}
+	if len(norm.RuleAliases) > 0 {
+		keys := make([]string, 0, len(norm.RuleAliases))
+		for k := range norm.RuleAliases {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		formatted := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if display := review.SanitizeSingleLineRunes(norm.RuleAliases[k], maxSingleLineDisplayRunes); display != "" {
+				formatted = append(formatted, fmt.Sprintf("`%s`", display))
+			}
+		}
+		if len(formatted) > 0 {
+			fmt.Fprintf(b, "- **Rules:** %s\n", strings.Join(formatted, ", "))
+		}
+	}
+	if norm.Estimate != nil {
+		fmt.Fprintf(b, "- **Target Kind:** `%s`\n", norm.Estimate.TargetKind)
+		fmt.Fprintf(b, "- **Scope Tier:** `%s`\n", norm.Estimate.ScopeTier)
+		fmt.Fprintf(b, "- **Panel Cap:** %d\n", norm.Estimate.MaxReviewers)
+		if len(norm.Estimate.MatchedSignals) > 0 {
+			fmt.Fprintf(b, "- **Matched Signals:** %s\n", strings.Join(norm.Estimate.MatchedSignals, ", "))
+		} else {
+			b.WriteString("- **Matched Signals:** none\n")
+		}
+	}
+	fmt.Fprintf(b, "- **Duration:** %s\n", formatDuration(norm.Duration))
+	if !norm.CompletedAt.IsZero() {
+		fmt.Fprintf(b, "- **Completed At:** `%s`\n", norm.CompletedAt.UTC().Format(time.RFC3339))
+	}
+	if len(norm.Flagged) > 0 {
+		fmt.Fprintf(b, "- **Summary:** %d Findings (Actionable), %d Concerns (Investigate), %d Observations (Informational), %d Dismissed, %d Flagged\n",
+			len(norm.Findings), len(norm.Concerns), len(norm.Observations), len(norm.Dismissed), len(norm.Flagged))
+	} else {
+		fmt.Fprintf(b, "- **Summary:** %d Findings (Actionable), %d Concerns (Investigate), %d Observations (Informational), %d Dismissed\n",
+			len(norm.Findings), len(norm.Concerns), len(norm.Observations), len(norm.Dismissed))
+	}
+
+	if len(norm.Warnings) > 0 {
+		if maxWarningBytes < 0 {
+			b.WriteString("\n### Warnings\n")
+			for _, w := range norm.Warnings {
+				fmt.Fprintf(b, "- %s\n", w)
+			}
+		} else {
+			writeBoundedWarnings(b, norm.Warnings, maxWarningBytes)
+		}
+	}
+}
+
+func writePanelSnapshot(b *strings.Builder, norm review.Result) {
+	if len(norm.CoverageAudit.CharterCoverage) == 0 {
+		return
+	}
+	b.WriteString("\n## Panel Snapshot\n\n")
+	for _, c := range norm.CoverageAudit.CharterCoverage {
+		charterID := sanitizePanelSnapshotField(c.CharterID, true)
+		status := sanitizePanelSnapshotField(string(c.Status), true)
+		notes := review.SanitizeSingleLineRunes(RewriteRuleAliases(c.Notes, norm.RuleAliases), maxSingleLineDisplayRunes)
+		fmt.Fprintf(b, "- **%s** (`%s`): %s\n", charterID, status, notes)
+	}
+}
+
+func writeTriageSummary(b *strings.Builder, norm review.Result, aliases map[string]string, maxBytes int) {
+	total := len(norm.Findings) + len(norm.Concerns) + len(norm.Observations)
+	if total == 0 {
+		return
+	}
+	const header = "\n## Triage Summary\n\n| ID | Tier | Severity | Confidence | Basis | Title | Location |\n| --- | --- | --- | --- | --- | --- | --- |\n"
+	if maxBytes < 0 {
+		b.WriteString(header)
+		writeTriageRows(b, "Finding", norm.Findings, aliases)
+		writeTriageRows(b, "Concern", norm.Concerns, aliases)
+		writeTriageRows(b, "Observation", norm.Observations, aliases)
+		return
+	}
+	if maxBytes == 0 {
+		return
+	}
+	if len(header) > maxBytes {
+		fallback := fmt.Sprintf("\n## Triage Summary\n\n... (%d more in saved report)\n", total)
+		if len(fallback) <= maxBytes {
+			b.WriteString(fallback)
+		}
+		return
+	}
+
+	var tb strings.Builder
+	tb.WriteString(header)
+	used := len(header)
+	written := 0
+	stopped := false
+
+	groups := []struct {
+		tier  string
+		items []review.AdjudicatedItem
+	}{
+		{tier: "Finding", items: norm.Findings},
+		{tier: "Concern", items: norm.Concerns},
+		{tier: "Observation", items: norm.Observations},
+	}
+
+	for _, g := range groups {
+		for _, item := range g.items {
+			row := formatTriageRow(g.tier, item, aliases)
+			remAfter := total - (written + 1)
+			needed := len(row)
+			if remAfter > 0 {
+				needed += len(fmt.Sprintf("\n... (%d more in saved report)\n", remAfter))
+			}
+			if used+needed > maxBytes {
+				stopped = true
+				break
+			}
+			tb.WriteString(row)
+			used += len(row)
+			written++
+		}
+		if stopped {
+			break
+		}
+	}
+
+	if written < total {
+		notice := fmt.Sprintf("\n... (%d more in saved report)\n", total-written)
+		if used+len(notice) <= maxBytes {
+			tb.WriteString(notice)
+		} else if written == 0 {
+			fallback := fmt.Sprintf("\n## Triage Summary\n\n... (%d more in saved report)\n", total)
+			if len(fallback) <= maxBytes {
+				b.WriteString(fallback)
+			}
+			return
+		}
+	}
+	b.WriteString(tb.String())
+}
+
+func truncateLeanOutput(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	const notice = "\n... (truncated; see saved report)\n"
+	if maxBytes > len(notice) {
+		return review.TruncateUTF8(s, maxBytes-len(notice)) + notice
+	}
+	return review.TruncateUTF8(s, maxBytes)
+}
+
+// RenderLeanSummary renders a strictly byte-bounded Markdown summary of res
+// containing Run Metadata, byte-budgeted Warnings, Panel Snapshot, and capped
+// Triage Summary rows (omitting verbose Findings/Concerns/Observations bodies).
+// It guarantees len(out) <= maxBytes and valid UTF-8 for all maxBytes (returning
+// "" when maxBytes <= 0).
+func RenderLeanSummary(res review.Result, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	norm := review.NormalizeResult(res)
+
+	var metaBuf strings.Builder
+	writeRunMetadata(&metaBuf, norm, 0)
+	var snapBuf strings.Builder
+	writePanelSnapshot(&snapBuf, norm)
+
+	remaining := maxBytes - metaBuf.Len() - snapBuf.Len()
+	hasTriage := len(norm.Findings)+len(norm.Concerns)+len(norm.Observations) > 0
+	warnBudget := 0
+	if remaining > 0 && len(norm.Warnings) > 0 {
+		if hasTriage {
+			warnBudget = remaining / 4
+			if warnBudget > 2048 {
+				warnBudget = 2048
+			}
+		} else {
+			warnBudget = remaining
+		}
+	}
+
+	var b strings.Builder
+	writeRunMetadata(&b, norm, warnBudget)
+	writePanelSnapshot(&b, norm)
+
+	if triageBudget := maxBytes - b.Len(); triageBudget > 0 {
+		writeTriageSummary(&b, norm, norm.RuleAliases, triageBudget)
+	}
+
+	out := b.String()
+	if len(out) > maxBytes {
+		out = truncateLeanOutput(out, maxBytes)
+	}
+	return out
 }
 
 // dynamicCodeFence returns a backtick fence strictly longer than any contiguous
@@ -204,80 +462,10 @@ func RenderMarkdown(res review.Result) string {
 
 	var b strings.Builder
 
-	// 1. Header & Run Metadata
-	b.WriteString("# Skeptics' Council Review Report\n\n")
-	b.WriteString("## Run Metadata\n")
-	fmt.Fprintf(&b, "- **Mode:** `%s`\n", norm.Mode)
-	if norm.Lite {
-		b.WriteString("- **Lite Mode:** true (Stage 3 skipped)\n")
-	}
-	if norm.TargetSummary != "" {
-		fmt.Fprintf(&b, "- **Target:** `%s`\n", norm.TargetSummary)
-	}
-	if norm.Model != "" {
-		fmt.Fprintf(&b, "- **Provider:** `%s` (`%s`)\n", norm.Provider, norm.Model)
-	} else {
-		fmt.Fprintf(&b, "- **Provider:** `%s`\n", norm.Provider)
-	}
-	if len(norm.Charters) > 0 {
-		fmt.Fprintf(&b, "- **Charters:** %s\n", strings.Join(norm.Charters, ", "))
-	} else {
-		b.WriteString("- **Charters:** none\n")
-	}
-	if len(norm.RuleAliases) > 0 {
-		keys := make([]string, 0, len(norm.RuleAliases))
-		for k := range norm.RuleAliases {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		formatted := make([]string, 0, len(keys))
-		for _, k := range keys {
-			if display := review.SanitizeSingleLineRunes(norm.RuleAliases[k], maxSingleLineDisplayRunes); display != "" {
-				formatted = append(formatted, fmt.Sprintf("`%s`", display))
-			}
-		}
-		if len(formatted) > 0 {
-			fmt.Fprintf(&b, "- **Rules:** %s\n", strings.Join(formatted, ", "))
-		}
-	}
-	if norm.Estimate != nil {
-		fmt.Fprintf(&b, "- **Target Kind:** `%s`\n", norm.Estimate.TargetKind)
-		fmt.Fprintf(&b, "- **Scope Tier:** `%s`\n", norm.Estimate.ScopeTier)
-		fmt.Fprintf(&b, "- **Panel Cap:** %d\n", norm.Estimate.MaxReviewers)
-		if len(norm.Estimate.MatchedSignals) > 0 {
-			fmt.Fprintf(&b, "- **Matched Signals:** %s\n", strings.Join(norm.Estimate.MatchedSignals, ", "))
-		} else {
-			b.WriteString("- **Matched Signals:** none\n")
-		}
-	}
-	fmt.Fprintf(&b, "- **Duration:** %s\n", formatDuration(norm.Duration))
-	if !norm.CompletedAt.IsZero() {
-		fmt.Fprintf(&b, "- **Completed At:** `%s`\n", norm.CompletedAt.UTC().Format(time.RFC3339))
-	}
-	if len(norm.Flagged) > 0 {
-		fmt.Fprintf(&b, "- **Summary:** %d Findings (Actionable), %d Concerns (Investigate), %d Observations (Informational), %d Dismissed, %d Flagged\n",
-			len(norm.Findings), len(norm.Concerns), len(norm.Observations), len(norm.Dismissed), len(norm.Flagged))
-	} else {
-		fmt.Fprintf(&b, "- **Summary:** %d Findings (Actionable), %d Concerns (Investigate), %d Observations (Informational), %d Dismissed\n",
-			len(norm.Findings), len(norm.Concerns), len(norm.Observations), len(norm.Dismissed))
-	}
+	// 1. Header & Run Metadata (unbounded warnings)
+	writeRunMetadata(&b, norm, -1)
 
-	if len(norm.Warnings) > 0 {
-		b.WriteString("\n### Warnings\n")
-		for _, w := range norm.Warnings {
-			fmt.Fprintf(&b, "- %s\n", w)
-		}
-	}
-
-	if len(norm.CoverageAudit.CharterCoverage) > 0 {
-		b.WriteString("\n## Panel Snapshot\n\n")
-		for _, c := range norm.CoverageAudit.CharterCoverage {
-			charterID := sanitizePanelSnapshotField(c.CharterID, true)
-			status := sanitizePanelSnapshotField(string(c.Status), true)
-			notes := review.SanitizeSingleLineRunes(RewriteRuleAliases(c.Notes, norm.RuleAliases), maxSingleLineDisplayRunes)
-			fmt.Fprintf(&b, "- **%s** (`%s`): %s\n", charterID, status, notes)
-		}
-	}
+	writePanelSnapshot(&b, norm)
 
 	if len(norm.CoverageAudit.UnansweredTaskQuestions) > 0 {
 		b.WriteString("\n## Unanswered Task Questions\n\n")
@@ -286,14 +474,7 @@ func RenderMarkdown(res review.Result) string {
 		}
 	}
 
-	if len(norm.Findings)+len(norm.Concerns)+len(norm.Observations) > 0 {
-		b.WriteString("\n## Triage Summary\n\n")
-		b.WriteString("| ID | Tier | Severity | Confidence | Basis | Title | Location |\n")
-		b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
-		writeTriageRows(&b, "Finding", norm.Findings, norm.RuleAliases)
-		writeTriageRows(&b, "Concern", norm.Concerns, norm.RuleAliases)
-		writeTriageRows(&b, "Observation", norm.Observations, norm.RuleAliases)
-	}
+	writeTriageSummary(&b, norm, norm.RuleAliases, -1)
 
 	// 2. Findings (Actionable)
 	b.WriteString("\n## Findings (Actionable)\n\n")

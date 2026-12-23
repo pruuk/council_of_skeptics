@@ -54,9 +54,16 @@ func normalizeResult(res Result) (Result, []string) {
 			cappedIDs = append(cappedIDs, id)
 		}
 	}
+	degradedSeq := 1
 	for i, e := range concernsEntries {
-		id := fmt.Sprintf("A-%03d", seq)
-		seq++
+		var id string
+		if strings.HasPrefix(e.item.ID, degradedConcernIDPrefix) {
+			id = fmt.Sprintf("%s%03d", degradedConcernIDPrefix, degradedSeq)
+			degradedSeq++
+		} else {
+			id = fmt.Sprintf("A-%03d", seq)
+			seq++
+		}
 		e.item.ID = id
 		out.Concerns[i] = e.item
 		if e.capped {
@@ -83,6 +90,11 @@ func normalizeResult(res Result) (Result, []string) {
 	}
 	out.SourceCharterByID = cloneStringMap(res.SourceCharterByID)
 	out.RuleAliases = cloneStringMap(res.RuleAliases)
+	if len(res.DegradedDroppedSeverities) > 0 {
+		out.DegradedDroppedSeverities = append([]Severity(nil), res.DegradedDroppedSeverities...)
+	} else {
+		out.DegradedDroppedSeverities = nil
+	}
 
 	return out, cappedIDs
 }

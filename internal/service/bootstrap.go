@@ -21,9 +21,21 @@ import (
 
 const adjudicatorRoleID = "adjudicator"
 
-// RecommendedTimeoutForScope returns the recommended per-provider-call timeout
-// floor for a detected Estimator scope tier.
-func RecommendedTimeoutForScope(tier estimator.ScopeTier) time.Duration {
+// RecommendedTimeoutForProviderScope returns the recommended per-provider-call
+// timeout floor for a provider and detected Estimator scope tier.
+func RecommendedTimeoutForProviderScope(providerName string, tier estimator.ScopeTier) time.Duration {
+	if providerName == string(config.ProviderAgy) {
+		switch tier {
+		case estimator.ScopeSmall:
+			return config.DefaultProfiles()["agy"].Timeout
+		case estimator.ScopeStandard:
+			return 8 * time.Minute
+		case estimator.ScopeLarge:
+			return 12 * time.Minute
+		default:
+			return 8 * time.Minute
+		}
+	}
 	switch tier {
 	case estimator.ScopeSmall:
 		return 3 * time.Minute
@@ -42,13 +54,13 @@ func RecommendedTimeoutForScope(tier estimator.ScopeTier) time.Duration {
 //
 // Rules:
 //   - providerName == "mock" never scales and never warns.
-//   - When explicit is false, returns max(base, RecommendedTimeoutForScope(tier)) with no warning.
+//   - When explicit is false, returns max(base, RecommendedTimeoutForProviderScope(providerName, tier)) with no warning.
 //   - When explicit is true, never bumps base; returns a warning iff base > 0 && base < recommended.
 func ResolveEffectiveTimeout(base time.Duration, providerName string, explicit bool, tier estimator.ScopeTier) (time.Duration, string) {
 	if providerName == string(config.ProviderMock) {
 		return base, ""
 	}
-	recommended := RecommendedTimeoutForScope(tier)
+	recommended := RecommendedTimeoutForProviderScope(providerName, tier)
 	if !explicit {
 		if base < recommended {
 			return recommended, ""
@@ -56,9 +68,35 @@ func ResolveEffectiveTimeout(base time.Duration, providerName string, explicit b
 		return base, ""
 	}
 	if base > 0 && base < recommended {
+		if providerName != "" {
+			return base, fmt.Sprintf("explicit timeout %s is below recommended %s for %s scope (%s); consider raising --timeout / timeout", base, recommended, tier, providerName)
+		}
 		return base, fmt.Sprintf("explicit timeout %s is below recommended %s for %s scope; consider raising --timeout / timeout", base, recommended, tier)
 	}
 	return base, ""
+}
+
+// ResolveStage4Timeouts resolves the initial and repair per-call timeouts for
+// Stage 4 adjudication.
+//
+// Rules:
+//   - providerName == "mock" or base <= 0: returns (base, base) unchanged.
+//   - repair is always base (never inflated by 1.5x).
+//   - When explicit is true: honors the pinned timeout and returns (base, base).
+//   - When explicit is false: scales initial by 1.5x, clamped to config.MaxTimeout.
+func ResolveStage4Timeouts(base time.Duration, providerName string, explicit bool) (initial, repair time.Duration) {
+	if providerName == string(config.ProviderMock) || base <= 0 {
+		return base, base
+	}
+	repair = base
+	if explicit {
+		return base, repair
+	}
+	initial = base + base/2
+	if initial > config.MaxTimeout {
+		initial = config.MaxTimeout
+	}
+	return initial, repair
 }
 
 func newRetryObserver(w io.Writer, roleName, provName string) provider.RetryObserver {
@@ -430,7 +468,7 @@ func resolveProviderConfig(cfg config.Config, pp providerParams, lite bool, gete
 			return provider.ProviderConfig{}, err
 		}
 		resolvedModel := config.Profile{Provider: pt}.ResolveEffectiveModel("", lite, pt, pp.model)
-		defaults := config.DefaultConfig().Profiles
+		defaults := config.DefaultProfiles()
 		provCfg := provider.ProviderConfig{
 			Provider: string(pt),
 			Model:    resolvedModel,
@@ -909,6 +947,35 @@ func prepareReviewPanel(ctx context.Context, s *Service, opts reviewPanelOptions
 	}
 	if rw, ok := roleWarnByName[adjudicatorRoleID]; ok {
 		addTimeoutWarning(rw)
+	}
+
+	// Stage 4 adjudicator timeout budget: scale unpinned non-mock initial timeout
+	// by 1.5x (clamped to config.MaxTimeout) while keeping RepairTimeout un-inflated.
+	if adjRP, ok := roleProviders[adjudicatorRoleID]; ok && adjRP.Provider != nil {
+		adjCfg := roleConfigs[adjudicatorRoleID]
+		adjInitial, adjRepair := ResolveStage4Timeouts(adjCfg.Timeout, adjCfg.Provider, roleTimeoutExplicit[adjudicatorRoleID])
+		adjCfg.Timeout = adjInitial
+		roleConfigs[adjudicatorRoleID] = adjCfg
+		adjRP.Timeout = adjInitial
+		adjRP.RepairTimeout = adjRepair
+		roleProviders[adjudicatorRoleID] = adjRP
+	} else {
+		adjInitial, adjRepair := ResolveStage4Timeouts(provCfg.Timeout, provCfg.Provider, provTimeoutExplicit)
+		if roleConfigs == nil {
+			roleConfigs = make(map[string]provider.ProviderConfig, 1)
+		}
+		if roleProviders == nil {
+			roleProviders = make(map[string]review.RoleProvider, 1)
+		}
+		adjCfg := provCfg
+		adjCfg.Timeout = adjInitial
+		roleConfigs[adjudicatorRoleID] = adjCfg
+		roleProviders[adjudicatorRoleID] = review.RoleProvider{
+			Provider:      prov,
+			Model:         provCfg.Model,
+			Timeout:       adjInitial,
+			RepairTimeout: adjRepair,
+		}
 	}
 
 	// Stage 2/3 provider-aware default MaxConcurrency: 1 if any active Stage 2/3

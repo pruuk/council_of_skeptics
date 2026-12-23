@@ -709,13 +709,14 @@ func writeLargeSpecFixture(t *testing.T, dir string) string {
 
 func TestResolveEffectiveTimeoutMatrix(t *testing.T) {
 	cases := []struct {
-		name        string
-		base        time.Duration
-		provider    string
-		explicit    bool
-		tier        estimator.ScopeTier
-		wantTimeout time.Duration
-		wantWarn    bool
+		name             string
+		base             time.Duration
+		provider         string
+		explicit         bool
+		tier             estimator.ScopeTier
+		wantTimeout      time.Duration
+		wantWarn         bool
+		wantWarnContains []string
 	}{
 		{
 			name:        "default claude small stays 3m",
@@ -740,6 +741,76 @@ func TestResolveEffectiveTimeoutMatrix(t *testing.T) {
 			explicit:    false,
 			tier:        estimator.ScopeLarge,
 			wantTimeout: 10 * time.Minute,
+		},
+		{
+			name:        "default agy small scales to 6m",
+			base:        6 * time.Minute,
+			provider:    "agy",
+			explicit:    false,
+			tier:        estimator.ScopeSmall,
+			wantTimeout: 6 * time.Minute,
+		},
+		{
+			name:        "default agy small low base auto-scales to 6m without warning",
+			base:        3 * time.Minute,
+			provider:    "agy",
+			explicit:    false,
+			tier:        estimator.ScopeSmall,
+			wantTimeout: 6 * time.Minute,
+		},
+		{
+			name:        "default agy standard scales 6m to 8m",
+			base:        6 * time.Minute,
+			provider:    "agy",
+			explicit:    false,
+			tier:        estimator.ScopeStandard,
+			wantTimeout: 8 * time.Minute,
+		},
+		{
+			name:        "default agy large scales 6m to 12m",
+			base:        6 * time.Minute,
+			provider:    "agy",
+			explicit:    false,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 12 * time.Minute,
+		},
+		{
+			name:             "explicit agy low timeout on small warns citing agy 6m floor without bumping",
+			base:             3 * time.Minute,
+			provider:         "agy",
+			explicit:         true,
+			tier:             estimator.ScopeSmall,
+			wantTimeout:      3 * time.Minute,
+			wantWarn:         true,
+			wantWarnContains: []string{"agy", "6m0s"},
+		},
+		{
+			name:             "explicit agy low timeout on standard warns citing agy 8m floor without bumping",
+			base:             5 * time.Minute,
+			provider:         "agy",
+			explicit:         true,
+			tier:             estimator.ScopeStandard,
+			wantTimeout:      5 * time.Minute,
+			wantWarn:         true,
+			wantWarnContains: []string{"agy", "8m0s"},
+		},
+		{
+			name:             "explicit agy low timeout on large warns citing agy 12m floor without bumping",
+			base:             10 * time.Minute,
+			provider:         "agy",
+			explicit:         true,
+			tier:             estimator.ScopeLarge,
+			wantTimeout:      10 * time.Minute,
+			wantWarn:         true,
+			wantWarnContains: []string{"agy", "12m0s"},
+		},
+		{
+			name:        "explicit agy equal to large floor is clean",
+			base:        12 * time.Minute,
+			provider:    "agy",
+			explicit:    true,
+			tier:        estimator.ScopeLarge,
+			wantTimeout: 12 * time.Minute,
 		},
 		{
 			name:        "overnight ollama large scales 5m to 10m",
@@ -812,6 +883,11 @@ func TestResolveEffectiveTimeoutMatrix(t *testing.T) {
 			if !tc.wantWarn && gotWarn != "" {
 				t.Errorf("expected empty warning, got %q", gotWarn)
 			}
+			for _, sub := range tc.wantWarnContains {
+				if !strings.Contains(gotWarn, sub) {
+					t.Errorf("warning %q missing expected substring %q", gotWarn, sub)
+				}
+			}
 		})
 	}
 
@@ -841,8 +917,8 @@ func TestResolveEffectiveTimeoutMatrix(t *testing.T) {
 				t.Errorf("selected %q Timeout = %q, want 10m0s", sel.CharterID, sel.Timeout)
 			}
 		}
-		if est.Adjudicator == nil || est.Adjudicator.Timeout != "10m0s" {
-			t.Errorf("Adjudicator = %+v, want Timeout=10m0s", est.Adjudicator)
+		if est.Adjudicator == nil || est.Adjudicator.Timeout != "15m0s" {
+			t.Errorf("Adjudicator = %+v, want Timeout=15m0s (1.5x Stage 4 scaling)", est.Adjudicator)
 		}
 	})
 
@@ -915,7 +991,7 @@ func TestReviewAppliesScaledTimeoutToNonMockProvider(t *testing.T) {
 		return s, &created
 	}
 
-	assertAllStageTimeouts := func(t *testing.T, providers []*recordingFakeProvider, want time.Duration) {
+	assertStageTimeouts := func(t *testing.T, providers []*recordingFakeProvider, wantS23, wantS4 time.Duration) {
 		t.Helper()
 		var s2, s3, s4 int
 		for _, p := range providers {
@@ -923,13 +999,19 @@ func TestReviewAppliesScaledTimeoutToNonMockProvider(t *testing.T) {
 				switch {
 				case bytes.Equal(req.JSONSchema, stage2Schema):
 					s2++
+					if req.Timeout != wantS23 {
+						t.Errorf("provider %q Stage 2 InvokeRequest.Timeout = %s, want %s", p.name, req.Timeout, wantS23)
+					}
 				case bytes.Equal(req.JSONSchema, stage3Schema):
 					s3++
+					if req.Timeout != wantS23 {
+						t.Errorf("provider %q Stage 3 InvokeRequest.Timeout = %s, want %s", p.name, req.Timeout, wantS23)
+					}
 				case bytes.Equal(req.JSONSchema, stage4Schema):
 					s4++
-				}
-				if req.Timeout != want {
-					t.Errorf("provider %q InvokeRequest.Timeout = %s, want %s", p.name, req.Timeout, want)
+					if req.Timeout != wantS4 {
+						t.Errorf("provider %q Stage 4 InvokeRequest.Timeout = %s, want %s", p.name, req.Timeout, wantS4)
+					}
 				}
 			}
 		}
@@ -938,7 +1020,7 @@ func TestReviewAppliesScaledTimeoutToNonMockProvider(t *testing.T) {
 		}
 	}
 
-	t.Run("default daytime profile scales to 10m on Stage 2, 3, and 4", func(t *testing.T) {
+	t.Run("default daytime profile scales to 10m on Stage 2/3 and 15m on Stage 4", func(t *testing.T) {
 		s, created := newRecordingService(t)
 		out, err := s.Review(context.Background(), ReviewRequest{
 			Profile:  "daytime",
@@ -949,7 +1031,7 @@ func TestReviewAppliesScaledTimeoutToNonMockProvider(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Review failed: %v", err)
 		}
-		assertAllStageTimeouts(t, *created, 10*time.Minute)
+		assertStageTimeouts(t, *created, 10*time.Minute, 15*time.Minute)
 		for _, w := range out.Result.Warnings {
 			if strings.Contains(w, "explicit timeout") {
 				t.Errorf("unexpected explicit timeout warning on default profile: %q", w)
@@ -957,7 +1039,7 @@ func TestReviewAppliesScaledTimeoutToNonMockProvider(t *testing.T) {
 		}
 	})
 
-	t.Run("per-role provider scales roleProviders Timeout to 10m on Stage 2, 3, and 4", func(t *testing.T) {
+	t.Run("per-role provider scales roleProviders Timeout to 10m on Stage 2/3 and 15m on Stage 4", func(t *testing.T) {
 		cfgPath := writeTestFile(t, filepath.Join(dir, "roles.yaml"), `
 profiles:
   daytime:
@@ -979,7 +1061,7 @@ profiles:
 		if err != nil {
 			t.Fatalf("Review failed: %v", err)
 		}
-		assertAllStageTimeouts(t, *created, 10*time.Minute)
+		assertStageTimeouts(t, *created, 10*time.Minute, 15*time.Minute)
 		for _, w := range out.Result.Warnings {
 			if strings.Contains(w, "explicit timeout") {
 				t.Errorf("unexpected explicit timeout warning on implicit-timeout role profile: %q", w)
@@ -987,7 +1069,7 @@ profiles:
 		}
 	})
 
-	t.Run("direct --provider claude scales to 10m on Stage 2, 3, and 4", func(t *testing.T) {
+	t.Run("direct --provider claude scales to 10m on Stage 2/3 and 15m on Stage 4", func(t *testing.T) {
 		s, created := newRecordingService(t)
 		out, err := s.Review(context.Background(), ReviewRequest{
 			Provider: "claude",
@@ -998,7 +1080,7 @@ profiles:
 		if err != nil {
 			t.Fatalf("Review failed: %v", err)
 		}
-		assertAllStageTimeouts(t, *created, 10*time.Minute)
+		assertStageTimeouts(t, *created, 10*time.Minute, 15*time.Minute)
 		for _, w := range out.Result.Warnings {
 			if strings.Contains(w, "explicit timeout") {
 				t.Errorf("unexpected explicit timeout warning on direct provider: %q", w)
@@ -1006,7 +1088,7 @@ profiles:
 		}
 	})
 
-	t.Run("explicit timeout 3m in YAML keeps 3m and surfaces warning in Result.Warnings", func(t *testing.T) {
+	t.Run("explicit timeout 3m in YAML keeps 3m across all stages and surfaces warning in Result.Warnings", func(t *testing.T) {
 		cfgPath := writeTestFile(t, filepath.Join(dir, "explicit_timeout.yaml"), `
 profiles:
   daytime:
@@ -1024,7 +1106,7 @@ profiles:
 		if err != nil {
 			t.Fatalf("Review failed: %v", err)
 		}
-		assertAllStageTimeouts(t, *created, 3*time.Minute)
+		assertStageTimeouts(t, *created, 3*time.Minute, 3*time.Minute)
 		foundWarn := false
 		for _, w := range out.Result.Warnings {
 			if strings.Contains(w, "explicit timeout 3m0s") && strings.Contains(w, "10m0s") {
@@ -1034,6 +1116,139 @@ profiles:
 		}
 		if !foundWarn {
 			t.Errorf("expected explicit timeout warning in Result.Warnings, got %v", out.Result.Warnings)
+		}
+	})
+}
+
+func TestStage4TimeoutScalingAndPinnedHonoring(t *testing.T) {
+	cases := []struct {
+		name        string
+		base        time.Duration
+		provider    string
+		explicit    bool
+		wantInitial time.Duration
+		wantRepair  time.Duration
+	}{
+		{
+			name:        "non-explicit agy standard scales 8m to 12m initial and keeps 8m repair",
+			base:        8 * time.Minute,
+			provider:    "agy",
+			explicit:    false,
+			wantInitial: 12 * time.Minute,
+			wantRepair:  8 * time.Minute,
+		},
+		{
+			name:        "non-explicit large 25m clamped to config.MaxTimeout (30m initial, 25m repair)",
+			base:        25 * time.Minute,
+			provider:    "agy",
+			explicit:    false,
+			wantInitial: config.MaxTimeout,
+			wantRepair:  25 * time.Minute,
+		},
+		{
+			name:        "explicitly pinned adjudicator timeout 2m honored without 1.5x expansion",
+			base:        2 * time.Minute,
+			provider:    "agy",
+			explicit:    true,
+			wantInitial: 2 * time.Minute,
+			wantRepair:  2 * time.Minute,
+		},
+		{
+			name:        "mock provider unchanged when non-explicit",
+			base:        30 * time.Second,
+			provider:    "mock",
+			explicit:    false,
+			wantInitial: 30 * time.Second,
+			wantRepair:  30 * time.Second,
+		},
+		{
+			name:        "mock provider unchanged when explicit",
+			base:        15 * time.Second,
+			provider:    "mock",
+			explicit:    true,
+			wantInitial: 15 * time.Second,
+			wantRepair:  15 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotInitial, gotRepair := ResolveStage4Timeouts(tc.base, tc.provider, tc.explicit)
+			if gotInitial != tc.wantInitial || gotRepair != tc.wantRepair {
+				t.Errorf("ResolveStage4Timeouts(%s, %q, explicit=%v) = (%s, %s), want (%s, %s)",
+					tc.base, tc.provider, tc.explicit, gotInitial, gotRepair, tc.wantInitial, tc.wantRepair)
+			}
+		})
+	}
+
+	// End-to-end prepareReviewPanel verification: adjudicator RoleProvider gets both Timeout and RepairTimeout.
+	dir := t.TempDir()
+	// ~20 KiB spec -> Estimator ScopeStandard.
+	var sb strings.Builder
+	sb.WriteString("# Standard Architecture Spec\n\n")
+	for sb.Len() < 20*1024 {
+		sb.WriteString("Detailed requirement covering authentication, state transitions, and error handling.\n")
+	}
+	standardSpec := writeTestFile(t, filepath.Join(dir, "standard_spec.md"), sb.String())
+
+	t.Run("prepareReviewPanel wires non-explicit agy standard adjudicator to 12m initial and 8m repair", func(t *testing.T) {
+		s := newTestService(t)
+		panel, err := prepareReviewPanel(context.Background(), s, reviewPanelOptions{
+			sp:           stageParams{mode: "bar", targets: []string{standardSpec}},
+			pp:           providerParams{profile: "agy"},
+			accessPolicy: review.AccessInline,
+			stderr:       io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("prepareReviewPanel failed: %v", err)
+		}
+		defer panel.cleanup(io.Discard)
+
+		if panel.estimate.ScopeTier != estimator.ScopeStandard {
+			t.Fatalf("ScopeTier = %q, want standard", panel.estimate.ScopeTier)
+		}
+		if panel.provCfg.Timeout != 8*time.Minute {
+			t.Errorf("default provCfg.Timeout = %s, want 8m0s", panel.provCfg.Timeout)
+		}
+		adjRP, ok := panel.roleProviders[adjudicatorRoleID]
+		if !ok {
+			t.Fatalf("expected adjudicator roleProvider to be populated")
+		}
+		if adjRP.Timeout != 12*time.Minute || adjRP.RepairTimeout != 8*time.Minute {
+			t.Errorf("adjudicator RoleProvider = (Timeout=%s, RepairTimeout=%s), want (12m0s, 8m0s)",
+				adjRP.Timeout, adjRP.RepairTimeout)
+		}
+	})
+
+	t.Run("prepareReviewPanel honors explicitly pinned adjudicator 2m timeout without 1.5x expansion", func(t *testing.T) {
+		cfgPath := writeTestFile(t, filepath.Join(dir, "pinned_adj.yaml"), `
+profiles:
+  agy:
+    provider: agy
+    roles:
+      adjudicator:
+        timeout: 2m
+`)
+		s := newTestService(t)
+		panel, err := prepareReviewPanel(context.Background(), s, reviewPanelOptions{
+			configPath:   cfgPath,
+			sp:           stageParams{mode: "bar", targets: []string{standardSpec}},
+			pp:           providerParams{profile: "agy"},
+			accessPolicy: review.AccessInline,
+			stderr:       io.Discard,
+		})
+		if err != nil {
+			t.Fatalf("prepareReviewPanel failed: %v", err)
+		}
+		defer panel.cleanup(io.Discard)
+
+		adjRP, ok := panel.roleProviders[adjudicatorRoleID]
+		if !ok {
+			t.Fatalf("expected adjudicator roleProvider to be populated")
+		}
+		if adjRP.Timeout != 2*time.Minute || adjRP.RepairTimeout != 2*time.Minute {
+			t.Errorf("pinned adjudicator RoleProvider = (Timeout=%s, RepairTimeout=%s), want (2m0s, 2m0s)",
+				adjRP.Timeout, adjRP.RepairTimeout)
 		}
 	})
 }

@@ -778,7 +778,7 @@ func runSectioned(ctx context.Context, req Request, start time.Time) (Result, er
 		runS3: func(validFindingIDs map[string]struct{}) (stage3Outcome, error) {
 			return runSectionedStage3(ctx, req, diag, stage3Participants, ledgerText, indexedFindings, validFindingIDs, roleConfigs, maxRepairRetries)
 		},
-		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, error) {
+		runS4: func(indexedS3 []IndexedFinding, validFindingIDs map[string]struct{}, stage3Challenges []CharterChallenges, flagged []FlaggedOutput, warnings []string, stage3TimedOut []string, liteStage3Skipped bool) (Stage4Output, []string, string, []Severity, error) {
 			return runSectionedStage4(
 				ctx, req, diag, selectedCharterIDs, ledgerText, indexedFindings, indexedS3, validFindingIDs,
 				stage3Challenges, flagged, warnings, s2FullyTimedOut, stage3TimedOut, liteStage3Skipped,
@@ -967,103 +967,35 @@ func runSectionedStage4(
 	liteStage3Skipped bool,
 	rc resolvedRole,
 	maxRepairRetries int,
-) (Stage4Output, []string, string, error) {
+) (Stage4Output, []string, string, []Severity, error) {
 	evCtx, err := evidence.BuildSynthesisInlinePack(req.Workspace, ledgerText, 0)
 	if err != nil {
-		return Stage4Output{}, nil, "", err
+		return Stage4Output{}, nil, "", nil, err
 	}
 
 	boundedFlagged := boundFlaggedOutputsForPrompt(flagged, stage4FlaggedBudgetBytes)
 	boundedWarnings := boundWarningsForPrompt(warnings, stage4WarningsBudgetBytes)
 
-	userPrompt, err := BuildStage4UserPrompt(Stage4PromptInput{
-		EvidenceContext:   evCtx,
-		ToolsEnabled:      false,
-		SelectedCharters:  req.Charters,
-		Stage2Findings:    indexedFindings,
-		Stage3Challenges:  stage3Challenges,
-		Stage3NewFindings: indexedS3,
-		FlaggedOutputs:    boundedFlagged,
-		Warnings:          boundedWarnings,
-		Stage2TimedOut:    stage2TimedOut,
-		Stage3TimedOut:    stage3TimedOut,
-		LiteStage3Skipped: liteStage3Skipped,
+	return executeStage4(ctx, stage4ExecParams{
+		req:                    req,
+		diag:                   diag,
+		selectedCharterIDs:     selectedCharterIDs,
+		indexedFindings:        indexedFindings,
+		indexedS3:              indexedS3,
+		validFindingIDs:        validFindingIDs,
+		stage3Challenges:       stage3Challenges,
+		flagged:                boundedFlagged,
+		warnings:               boundedWarnings,
+		stage2TimedOut:         stage2TimedOut,
+		stage3TimedOut:         stage3TimedOut,
+		liteStage3Skipped:      liteStage3Skipped,
+		rc:                     rc,
+		maxRepairRetries:       maxRepairRetries,
+		evCtx:                  evCtx,
+		evidenceTruncated:      false,
+		systemPrompt:           BuildStage4SectionedSystemPrompt(req.Mode),
+		toolPolicy:             provider.ToolPolicyNone,
+		toolsEnabled:           false,
+		enforceMaxInlinePrompt: true,
 	})
-	if err != nil {
-		return Stage4Output{}, nil, "", err
-	}
-	if maxInline := maxInlineBudget(req.Workspace); len(userPrompt) > maxInline {
-		return Stage4Output{}, nil, "", fmt.Errorf(
-			"%w: stage4 assembled user prompt (%d bytes) exceeds max inline budget (%d bytes)",
-			secerr.ErrValidation, len(userPrompt), maxInline,
-		)
-	}
-
-	repairCtxPacket := struct {
-		SelectedCharters  []string            `json:"selected_charters"`
-		Stage2Findings    []IndexedFinding    `json:"stage2_findings"`
-		Stage3Challenges  []CharterChallenges `json:"stage3_challenges"`
-		Stage3NewFindings []IndexedFinding    `json:"stage3_new_findings"`
-		FlaggedOutputs    []FlaggedOutput     `json:"flagged_outputs"`
-	}{
-		SelectedCharters:  selectedCharterIDs,
-		Stage2Findings:    nonNilSlice(indexedFindings),
-		Stage3Challenges:  nonNilSlice(stage3Challenges),
-		Stage3NewFindings: nonNilSlice(indexedS3),
-		FlaggedOutputs:    nonNilSlice(boundedFlagged),
-	}
-	repairCtxJSON, err := json.Marshal(repairCtxPacket)
-	if err != nil {
-		return Stage4Output{}, nil, "", fmt.Errorf("stage4: marshal repair context: %w", err)
-	}
-
-	invReq := provider.InvokeRequest{
-		SystemPrompt: BuildStage4SectionedSystemPrompt(req.Mode),
-		UserPrompt:   userPrompt,
-		JSONSchema:   Stage4Schema(),
-		ToolPolicy:   provider.ToolPolicyNone,
-		WorkspaceDir: req.Workspace.Dir,
-		Model:        rc.Model,
-		Timeout:      rc.Timeout,
-	}
-
-	callStart := time.Now()
-	val, model, flaggedOut, _, err := invokeWithRepair(
-		ctx, rc.Provider, diag, "stage4", adjudicatorRoleID, invReq,
-		func(raw []byte) (stage4Validated, error) {
-			out, warns, verr := ValidateStage4(raw, validFindingIDs, selectedCharterIDs)
-			if verr != nil {
-				return stage4Validated{}, verr
-			}
-			return stage4Validated{output: out, warnings: warns}, nil
-		},
-		string(repairCtxJSON), maxRepairRetries,
-	)
-	elapsed := time.Since(callStart)
-	if err != nil {
-		if errors.Is(err, provider.ErrTimeout) && ctx.Err() == nil {
-			cfgTimeout := formatConfiguredTimeout(rc.Timeout)
-			err = fmt.Errorf(
-				"stage=stage4 charter=%s: provider timeout after %s (configured timeout %s); raise timeout to allow more time: %w",
-				adjudicatorRoleID, elapsed.Round(time.Millisecond), cfgTimeout, err,
-			)
-		}
-		diag.log(diagEvent{
-			Stage:    "stage4",
-			Charter:  adjudicatorRoleID,
-			Provider: rc.Provider.Name(),
-			Model:    rc.Model,
-			Duration: elapsed,
-			Status:   "error",
-			Err:      err,
-		})
-		return Stage4Output{}, nil, "", err
-	}
-	if flaggedOut != nil {
-		if maxRepairRetries == 0 {
-			return Stage4Output{}, nil, "", fmt.Errorf("stage4 adjudicator failed validation: %s", flaggedOut.Error)
-		}
-		return Stage4Output{}, nil, "", fmt.Errorf("stage4 adjudicator failed validation after repair retry: %s", flaggedOut.Error)
-	}
-	return val.output, val.warnings, model, nil
 }

@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1960,6 +1961,219 @@ func TestRenderMarkdown_PanelSnapshotOrderSanitizationAndLiteParity(t *testing.T
 		}
 		if snapFull != snapLite {
 			t.Fatalf("Panel Snapshot drifted between Lite:false and Lite:true:\n--- FULL ---\n%s\n--- LITE ---\n%s", snapFull, snapLite)
+		}
+	})
+}
+
+func TestRenderLeanSummary_BoundedWarningsAndTriageRows(t *testing.T) {
+	t.Run("includes metadata warnings panel snapshot triage and omits verbose bodies", func(t *testing.T) {
+		res := review.Result{
+			Mode:          evidence.ModeCAR,
+			TargetSummary: "diff HEAD~1..HEAD",
+			Provider:      "mock",
+			Model:         "mock-v1",
+			Charters:      []string{"intent-requirements", "security-abuse"},
+			Duration:      1500 * time.Millisecond,
+			Warnings:      []string{"minor truncation warning"},
+			Findings: []review.AdjudicatedItem{
+				{
+					Title:                 "Auth bypass on admin route",
+					Finding:               "VERBOSE_FINDING_BODY_SHOULD_BE_OMITTED",
+					Location:              "api/admin.go:42",
+					Severity:              review.SeverityHigh,
+					Category:              "security",
+					Evidence:              "VERBOSE_EVIDENCE_BODY_SHOULD_BE_OMITTED",
+					FailureScenario:       "VERBOSE_FAILURE_SCENARIO_SHOULD_BE_OMITTED",
+					Impact:                "VERBOSE_IMPACT_SHOULD_BE_OMITTED",
+					Recommendation:        "VERBOSE_RECOMMENDATION_SHOULD_BE_OMITTED",
+					Confidence:            review.ConfidenceHigh,
+					EvidenceBasis:         review.EvidenceBasisVerifiedSource,
+					SourceFindingIDs:      []string{"F-001"},
+					AdjudicationRationale: "VERBOSE_RATIONALE_SHOULD_BE_OMITTED",
+				},
+			},
+			Concerns: []review.AdjudicatedItem{
+				{
+					Title:            "Retry backoff cap unclear",
+					Finding:          "VERBOSE_CONCERN_BODY_SHOULD_BE_OMITTED",
+					Location:         "api/client.go:88",
+					Severity:         review.SeverityMedium,
+					Category:         "reliability",
+					Evidence:         "VERBOSE_CONCERN_EVIDENCE",
+					Confidence:       review.ConfidenceMedium,
+					SourceFindingIDs: []string{"F-002"},
+				},
+			},
+			Observations: []review.AdjudicatedItem{
+				{
+					Title:            "Acronym unexpanded",
+					Finding:          "VERBOSE_OBS_BODY_SHOULD_BE_OMITTED",
+					Location:         "docs/spec.md:10",
+					Severity:         review.SeverityLow,
+					Category:         "clarity",
+					Evidence:         "VERBOSE_OBS_EVIDENCE",
+					Confidence:       review.ConfidenceLow,
+					SourceFindingIDs: []string{"F-003"},
+				},
+			},
+			CoverageAudit: review.CoverageAudit{
+				OverallAssessment: "VERBOSE_COVERAGE_AUDIT_BODY",
+				CharterCoverage: []review.CharterCoverage{
+					{CharterID: "intent-requirements", Status: review.CoverageCovered, Notes: "Checked all requirements"},
+					{CharterID: "security-abuse", Status: review.CoverageCovered, Notes: "Checked auth paths"},
+				},
+			},
+		}
+
+		out := RenderLeanSummary(res, 16<<10)
+		if len(out) > 16<<10 {
+			t.Fatalf("len(out) = %d, want <= %d", len(out), 16<<10)
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("RenderLeanSummary produced invalid UTF-8")
+		}
+		for _, want := range []string{
+			"# Skeptics' Council Review Report",
+			"## Run Metadata",
+			"### Warnings",
+			"minor truncation warning",
+			"## Panel Snapshot",
+			"intent-requirements",
+			"## Triage Summary",
+			"Auth bypass on admin route",
+			"Retry backoff cap unclear",
+			"Acronym unexpanded",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected lean summary to contain %q\ngot:\n%s", want, out)
+			}
+		}
+		for _, absent := range []string{
+			"## Findings (Actionable)",
+			"## Concerns (Investigate)",
+			"## Observations (Informational)",
+			"## Coverage & Blind-Spot Audit",
+			"## Dismissed Candidates",
+			"VERBOSE_FINDING_BODY_SHOULD_BE_OMITTED",
+			"VERBOSE_EVIDENCE_BODY_SHOULD_BE_OMITTED",
+			"VERBOSE_CONCERN_BODY_SHOULD_BE_OMITTED",
+			"VERBOSE_OBS_BODY_SHOULD_BE_OMITTED",
+			"VERBOSE_COVERAGE_AUDIT_BODY",
+		} {
+			if strings.Contains(out, absent) {
+				t.Errorf("expected lean summary to omit %q\ngot:\n%s", absent, out)
+			}
+		}
+	})
+
+	t.Run("multi-KB warnings and 100 triage rows strictly bounded under 4096", func(t *testing.T) {
+		warnings := make([]string, 15)
+		for i := range warnings {
+			warnings[i] = fmt.Sprintf("warning-%02d: %s", i+1, strings.Repeat("éx", 400)) // ~1.2 KiB each
+		}
+		findings := make([]review.AdjudicatedItem, 100)
+		for i := range findings {
+			findings[i] = review.AdjudicatedItem{
+				Title:            fmt.Sprintf("Finding %03d — 日本語 boundary check", i+1),
+				Finding:          strings.Repeat("detailed prose body ", 40),
+				Location:         fmt.Sprintf("internal/pkg%02d/file.go:%d", i%10, i+10),
+				Severity:         review.SeverityHigh,
+				Category:         "correctness",
+				Evidence:         strings.Repeat("evidence ", 40),
+				Confidence:       review.ConfidenceHigh,
+				EvidenceBasis:    review.EvidenceBasisVerifiedSource,
+				SourceFindingIDs: []string{fmt.Sprintf("F-%03d", i+1)},
+			}
+		}
+		res := review.Result{
+			Mode:          evidence.ModeCAR,
+			TargetSummary: "diff main..HEAD",
+			Provider:      "mock",
+			Model:         "mock-v1",
+			Charters:      []string{"intent-requirements", "hostile-generalist"},
+			Duration:      5 * time.Second,
+			Warnings:      warnings,
+			Findings:      findings,
+			CoverageAudit: review.CoverageAudit{
+				CharterCoverage: []review.CharterCoverage{
+					{CharterID: "intent-requirements", Status: review.CoverageCovered, Notes: "Reviewed thoroughly"},
+					{CharterID: "hostile-generalist", Status: review.CoverageCovered, Notes: "Checked failure modes"},
+				},
+			},
+		}
+
+		const budget = 4096
+		out := RenderLeanSummary(res, budget)
+		if len(out) > budget {
+			t.Fatalf("len(out) = %d, exceeds strict maxBytes budget %d", len(out), budget)
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("RenderLeanSummary produced invalid UTF-8 under 4096 budget")
+		}
+		for _, want := range []string{
+			"## Run Metadata",
+			"## Panel Snapshot",
+			"## Triage Summary",
+			"more in saved report)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected lean summary under 4096 budget to contain %q\ngot:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "## Findings (Actionable)") {
+			t.Errorf("expected verbose Findings section to be omitted")
+		}
+	})
+
+	t.Run("oversized metadata and panel snapshot plus tiny and zero maxBytes", func(t *testing.T) {
+		charters := make([]string, 30)
+		coverage := make([]review.CharterCoverage, 30)
+		for i := range charters {
+			id := fmt.Sprintf("charter-%02d", i+1)
+			charters[i] = id
+			coverage[i] = review.CharterCoverage{
+				CharterID: id,
+				Status:    review.CoverageCovered,
+				Notes:     fmt.Sprintf("Detailed coverage notes for %s: %s", id, strings.Repeat("日本語é", 40)),
+			}
+		}
+		res := review.Result{
+			Mode:          evidence.ModeBAR,
+			TargetSummary: strings.Repeat("docs/very-long-spec-path-é/", 80) + "spec.md",
+			Provider:      "mock",
+			Model:         "mock-v1",
+			Charters:      charters,
+			Warnings:      []string{strings.Repeat("warn-é-", 500)},
+			Findings: []review.AdjudicatedItem{
+				{
+					Title:            "Sample finding",
+					Finding:          "Sample finding body",
+					Location:         "spec.md:1",
+					Severity:         review.SeverityCritical,
+					Confidence:       review.ConfidenceHigh,
+					SourceFindingIDs: []string{"F-001"},
+				},
+			},
+			CoverageAudit: review.CoverageAudit{
+				CharterCoverage: coverage,
+			},
+		}
+
+		if got := RenderLeanSummary(res, 0); got != "" {
+			t.Fatalf("RenderLeanSummary(res, 0) = %q, want empty string", got)
+		}
+		if got := RenderLeanSummary(res, -50); got != "" {
+			t.Fatalf("RenderLeanSummary(res, -50) = %q, want empty string", got)
+		}
+
+		for _, budget := range []int{1, 10, 100, 512, 4096} {
+			out := RenderLeanSummary(res, budget)
+			if len(out) > budget {
+				t.Errorf("RenderLeanSummary(res, %d): len(out) = %d > %d", budget, len(out), budget)
+			}
+			if !utf8.ValidString(out) {
+				t.Errorf("RenderLeanSummary(res, %d): produced invalid UTF-8", budget)
+			}
 		}
 	})
 }

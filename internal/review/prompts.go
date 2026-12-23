@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	maxStage4EvidenceBytes = 256 << 10 // 256 KiB cap on Stage 4 inline evidence context
+
 	truncationRuleTitle                   = "Truncation & absence claims"
 	truncationAbsenceClaimRule            = "- " + truncationRuleTitle + ": when the manifest or warnings report staging/evidence truncation, any absence or dead-code claim (\"no callers\", \"unused\", \"dead code\", \"never set\", \"never called\") MUST use evidence_basis \"target_text_only\" (never \"verified_source\" or \"high\" confidence; cap confidence <= 0.50 / \"medium\" or \"low\") and cite the truncated file/section or staging truncation.\n"
 	stage4TruncationTierClause            = "absence/dead-code claims made over a truncated workspace belong in Tier 2 (concerns)"
@@ -420,9 +422,9 @@ func BuildStage4UserPrompt(in Stage4PromptInput) (string, error) {
 	if in.LiteStage3Skipped {
 		b.WriteString("Note: Stage 3 cross-challenge was intentionally skipped (lite mode); evaluate Stage 2 findings directly without assuming peer validation.\n\n")
 	}
-	b.WriteString(in.EvidenceContext)
-	b.WriteString("\n")
 	b.WriteString(framedPacket)
+	b.WriteString("\n")
+	b.WriteString(in.EvidenceContext)
 	return b.String(), nil
 }
 

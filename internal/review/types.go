@@ -414,9 +414,10 @@ type EstimateSummary struct {
 // RoleProvider configures a per-role (charter ID or "adjudicator") provider,
 // model, and timeout override for Stages 2–4 execution.
 type RoleProvider struct {
-	Provider provider.Provider
-	Model    string
-	Timeout  time.Duration
+	Provider      provider.Provider
+	Model         string
+	Timeout       time.Duration
+	RepairTimeout time.Duration
 }
 
 // ProgressEvent describes a stage transition or per-reviewer completion update
@@ -471,8 +472,9 @@ type Result struct {
 	Concerns      []AdjudicatedItem
 	Observations  []AdjudicatedItem
 	Dismissed     []DismissedItem
-	CoverageAudit     CoverageAudit
-	Flagged           []FlaggedOutput
-	SourceCharterByID map[string]string `json:"source_charters,omitempty"`
-	RuleAliases       map[string]string `json:"rule_aliases,omitempty"`
+	CoverageAudit             CoverageAudit
+	Flagged                   []FlaggedOutput
+	SourceCharterByID         map[string]string `json:"source_charters,omitempty"`
+	RuleAliases               map[string]string `json:"rule_aliases,omitempty"`
+	DegradedDroppedSeverities []Severity        `json:"degraded_dropped_severities,omitempty"`
 }

@@ -28,7 +28,12 @@ const (
 	maxMaxReviewers   = 20
 	minMaxRetries     = 0
 	maxMaxRetries     = 5
-	maxCallerTimeout  = 30 * time.Minute
+	maxCallerTimeout = 30 * time.Minute
+
+	// MaxInlineMCPReportBytes caps the inline Markdown text returned by
+	// skeptics_review and skeptics_get_review when SaveReports is enabled and
+	// the full report has been durably written to disk.
+	MaxInlineMCPReportBytes = 24 << 10
 )
 
 // Backend is the narrow stdout-free application interface consumed by the MCP
@@ -342,7 +347,7 @@ func (s *Server) prepareReviewCall(in reviewInput) (preparedReview, error) {
 }
 
 func (s *Server) renderReviewContent(result review.Result, includeJSON bool, resolvedRepo string, resolvedTargets []string, reportRoot, reportRelDir string) (string, string, error) {
-	md := report.RenderMarkdown(result)
+	fullMD := report.RenderMarkdown(result)
 	var jsonStr string
 	if includeJSON {
 		renderJSONFn := report.RenderJSON
@@ -356,16 +361,31 @@ func (s *Server) renderReviewContent(result review.Result, includeJSON bool, res
 		jsonStr = string(jsonBytes)
 	}
 	if s.cfg.SaveReports {
-		savedPath, saveErr := saveReviewReport(resolvedRepo, resolvedTargets, reportRoot, reportRelDir, md)
+		savedPath, saveErr := saveReviewReport(resolvedRepo, resolvedTargets, reportRoot, reportRelDir, fullMD)
 		if saveErr != nil {
 			if s.stderr != nil {
 				fmt.Fprintf(s.stderr, "warning: failed to auto-save review report: %v\n", saveErr)
 			}
-		} else if savedPath != "" {
-			md = fmt.Sprintf("> Saved report: `%s`\n\n%s", savedPath, md)
+			return fullMD, jsonStr, nil
+		}
+		if savedPath != "" {
+			fullBanner := fmt.Sprintf("> Saved report: `%s`\n\n", savedPath)
+			if len(fullBanner)+len(fullMD) <= MaxInlineMCPReportBytes {
+				return fullBanner + fullMD, jsonStr, nil
+			}
+			leanBanner := fmt.Sprintf(
+				"> Full report saved to: `%s` (%d bytes; inline summary capped at %d bytes — read the saved file for complete Findings, Concerns, Observations, and Coverage Audit)\n\n",
+				savedPath, len(fullMD), MaxInlineMCPReportBytes,
+			)
+			budget := MaxInlineMCPReportBytes - len(leanBanner)
+			if budget < 0 {
+				leanBanner = review.TruncateUTF8(leanBanner, MaxInlineMCPReportBytes)
+				budget = 0
+			}
+			return leanBanner + report.RenderLeanSummary(result, budget), jsonStr, nil
 		}
 	}
-	return md, jsonStr, nil
+	return fullMD, jsonStr, nil
 }
 
 func reviewResultContent(md, jsonStr string, includeJSON bool) []mcp.Content {

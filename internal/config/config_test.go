@@ -91,6 +91,14 @@ func TestDefaultConfig(t *testing.T) {
 	if err != nil || gemini.Provider != ProviderGemini || gemini.Timeout != 3*time.Minute {
 		t.Fatalf("ResolveProfile(gemini) = (%+v, %v), want gemini with 3m timeout", gemini, err)
 	}
+	agyDef, ok := DefaultProfiles()["agy"]
+	if !ok || agyDef.Provider != ProviderAgy || agyDef.Timeout != 6*time.Minute {
+		t.Fatalf("DefaultProfiles()[agy] = (%+v, ok=%v), want agy with 6m timeout", agyDef, ok)
+	}
+	agy, err := cfg.ResolveProfile("agy")
+	if err != nil || agy.Provider != ProviderAgy || agy.Timeout != 6*time.Minute {
+		t.Fatalf("ResolveProfile(agy) = (%+v, %v), want agy with 6m timeout", agy, err)
+	}
 	overnight, err := cfg.ResolveProfile("overnight")
 	if err != nil || overnight.Provider != ProviderOllama || overnight.Model == "" {
 		t.Fatalf("ResolveProfile(overnight) = (%+v, %v), want ollama with model", overnight, err)

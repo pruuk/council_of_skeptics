@@ -5627,3 +5627,750 @@ func TestRun_MixedOutcomeTaskQuestionChecksForwardedToStage4(t *testing.T) {
 		}
 	}
 }
+
+func TestRunStage4_RepairUsesFreshTighterTimeoutClampedToCtxDeadline(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "intent-requirements")
+	charterIDs := []string{"intent-requirements"}
+	s2Schema := Stage2Schema()
+	s4Schema := Stage4Schema()
+
+	makeDropDraft := func() string {
+		// Schema-valid Stage 4 output that silently drops F-001 -> repairable semantic error.
+		return mustJSONString(t, Stage4Output{
+			Findings:      []AdjudicatedItem{},
+			Concerns:      []AdjudicatedItem{},
+			Observations:  []AdjudicatedItem{},
+			Dismissed:     []DismissedItem{},
+			CoverageAudit: makeCoverageAudit(charterIDs, nil),
+		})
+	}
+	makeValidStage4 := func() string {
+		return mustJSONString(t, Stage4Output{
+			Findings: []AdjudicatedItem{
+				makeAdjudicatedItem("Missing validation", "spec.md:10", SeverityHigh, ConfidenceHigh, []string{"F-001"}),
+			},
+			Concerns:      []AdjudicatedItem{},
+			Observations:  []AdjudicatedItem{},
+			Dismissed:     []DismissedItem{},
+			CoverageAudit: makeCoverageAudit(charterIDs, nil),
+		})
+	}
+
+	t.Run("no ctx deadline: initial gets rc.Timeout and repair gets rc.RepairTimeout", func(t *testing.T) {
+		var mu sync.Mutex
+		var s4Timeouts []time.Duration
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						Findings: []Finding{makeValidFinding("Missing validation", "spec.md:10", SeverityHigh, ConfidenceHigh, "correctness")},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					mu.Lock()
+					attempt := len(s4Timeouts)
+					s4Timeouts = append(s4Timeouts, req.Timeout)
+					mu.Unlock()
+					if attempt == 0 {
+						return makeDropDraft(), nil
+					}
+					return makeValidStage4(), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		_, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			Timeout:   8 * time.Minute,
+			RoleProviders: map[string]RoleProvider{
+				adjudicatorRoleID: {
+					Provider:      prov,
+					Timeout:       12 * time.Minute,
+					RepairTimeout: 8 * time.Minute,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(s4Timeouts) != 2 {
+			t.Fatalf("expected 2 Stage 4 calls (initial + repair), got %d (%v)", len(s4Timeouts), s4Timeouts)
+		}
+		if s4Timeouts[0] != 12*time.Minute {
+			t.Errorf("initial Stage 4 Timeout = %s, want 12m0s", s4Timeouts[0])
+		}
+		if s4Timeouts[1] != 8*time.Minute {
+			t.Errorf("repair Stage 4 Timeout = %s, want 8m0s", s4Timeouts[1])
+		}
+	})
+
+	t.Run("tight ctx deadline (45s left): repair Timeout clamped to remaining - 15s", func(t *testing.T) {
+		var mu sync.Mutex
+		var s4Timeouts []time.Duration
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					return mustJSONString(t, Stage2Output{
+						Findings: []Finding{makeValidFinding("Missing validation", "spec.md:10", SeverityHigh, ConfidenceHigh, "correctness")},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					mu.Lock()
+					attempt := len(s4Timeouts)
+					s4Timeouts = append(s4Timeouts, req.Timeout)
+					mu.Unlock()
+					if attempt == 0 {
+						return makeDropDraft(), nil
+					}
+					return makeValidStage4(), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		_, err := Run(ctx, Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			Timeout:   8 * time.Minute,
+			RoleProviders: map[string]RoleProvider{
+				adjudicatorRoleID: {
+					Provider:      prov,
+					Timeout:       12 * time.Minute,
+					RepairTimeout: 8 * time.Minute,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(s4Timeouts) != 2 {
+			t.Fatalf("expected 2 Stage 4 calls, got %d (%v)", len(s4Timeouts), s4Timeouts)
+		}
+		if s4Timeouts[0] != 12*time.Minute {
+			t.Errorf("initial Stage 4 Timeout = %s, want 12m0s", s4Timeouts[0])
+		}
+		if s4Timeouts[1] <= 20*time.Second || s4Timeouts[1] > 31*time.Second {
+			t.Errorf("clamped repair Timeout = %s, want ~30s (remaining 45s - 15s)", s4Timeouts[1])
+		}
+	})
+
+	t.Run("boundary remaining deadlines (15s and 20s): clampRepairTimeout returns (0, false) and invokeWithRepair skips doomed repair", func(t *testing.T) {
+		for _, remaining := range []time.Duration{15 * time.Second, 20 * time.Second} {
+			t.Run(remaining.String(), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), remaining)
+				defer cancel()
+
+				if gotDur, ok := clampRepairTimeout(ctx, 8*time.Minute, stage4RepairDeadlineReserve); ok || gotDur != 0 {
+					t.Fatalf("clampRepairTimeout(remaining=%s, reserve=%s) = (%s, %v), want (0, false)", remaining, stage4RepairDeadlineReserve, gotDur, ok)
+				}
+
+				var s4Calls int32
+				prov := provider.NewMockProvider(provider.MockConfig{
+					ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+						switch {
+						case bytes.Equal(req.JSONSchema, s2Schema):
+							return mustJSONString(t, Stage2Output{
+								Findings: []Finding{makeValidFinding("Missing validation", "spec.md:10", SeverityHigh, ConfidenceHigh, "correctness")},
+							}), nil
+						case bytes.Equal(req.JSONSchema, s4Schema):
+							atomic.AddInt32(&s4Calls, 1)
+							return makeDropDraft(), nil
+						default:
+							return "", fmt.Errorf("unexpected schema")
+						}
+					},
+				})
+
+				_, err := Run(ctx, Request{
+					Mode:      evidence.ModeBAR,
+					Workspace: ws,
+					Provider:  prov,
+					Charters:  charters,
+					Timeout:   8 * time.Minute,
+					RoleProviders: map[string]RoleProvider{
+						adjudicatorRoleID: {
+							Provider:      prov,
+							Timeout:       12 * time.Minute,
+							RepairTimeout: 8 * time.Minute,
+						},
+					},
+				})
+				if !errors.Is(err, provider.ErrTimeout) {
+					t.Fatalf("expected local provider.ErrTimeout when skipping doomed repair, got: %v", err)
+				}
+				if ctx.Err() != nil {
+					t.Fatalf("expected ctx.Err() == nil after skipped repair, got: %v", ctx.Err())
+				}
+				if got := atomic.LoadInt32(&s4Calls); got != 1 {
+					t.Fatalf("expected doomed repair attempt to be skipped (1 Stage 4 call), got %d calls", got)
+				}
+			})
+		}
+	})
+
+	t.Run("Stage 2 repair with 15s remaining on ctx.Deadline dispatches normally (repairReserve == 0)", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		if gotDur, ok := clampRepairTimeout(ctx, 8*time.Minute, 0); !ok || gotDur != 8*time.Minute {
+			t.Fatalf("clampRepairTimeout(remaining=15s, reserve=0) = (%s, %v), want (8m0s, true)", gotDur, ok)
+		}
+
+		var s2Calls int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					if atomic.AddInt32(&s2Calls, 1) == 1 {
+						// Trigger Stage 2 schema/semantic repair.
+						return `{"broken":"output"}`, nil
+					}
+					return mustJSONString(t, Stage2Output{
+						Findings: []Finding{makeValidFinding("Missing validation", "spec.md:10", SeverityHigh, ConfidenceHigh, "correctness")},
+					}), nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					return makeValidStage4(), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(ctx, Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+			Timeout:   8 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("expected Stage 2 repair with 15s remaining to dispatch and succeed, got error: %v", err)
+		}
+		if got := atomic.LoadInt32(&s2Calls); got != 2 {
+			t.Fatalf("expected 2 Stage 2 calls (initial + repair), got %d", got)
+		}
+		if len(res.Findings) != 1 {
+			t.Fatalf("expected 1 adjudicated finding, got %d", len(res.Findings))
+		}
+	})
+}
+
+func TestRunStage4_DegradedFallbackOnRepairTimeoutAndUnrepairable(t *testing.T) {
+	ws := stageBARWorkspace(t)
+	charters := testCharters(t, "security-abuse", "intent-requirements")
+	charterIDs := []string{charters[0].ID, charters[1].ID}
+	s2Schema := Stage2Schema()
+	s3Schema := Stage3Schema()
+	s4Schema := Stage4Schema()
+
+	f1 := makeValidFinding("Auth bypass on admin route", "api.go:10", SeverityHigh, ConfidenceHigh, "security")
+	f2 := makeValidFinding("Unchecked nil pointer in cache", "cache.go:42", SeverityCritical, ConfidenceMedium, "correctness")
+	f2.Recommendation = "Add nil guard before dereferencing entry."
+	f2.EvidenceBasis = EvidenceBasisTargetTextOnly
+	f2.VerificationHint = "For the author: inspect cache.go:42."
+	f3 := makeValidFinding("Minor logging typo", "log.go:8", SeverityLow, ConfidenceLow, "correctness")
+	f4 := makeValidFinding("Missing timeout on HTTP client", "client.go:25", SeverityMedium, ConfidenceMedium, "correctness")
+
+	makeStage4WithIDs := func(ids ...string) string {
+		items := make([]AdjudicatedItem, 0, len(ids))
+		for _, id := range ids {
+			items = append(items, makeAdjudicatedItem("Upheld "+id, "file.go:1", SeverityLow, ConfidenceMedium, []string{id}))
+		}
+		return mustJSONString(t, Stage4Output{
+			Findings:      items,
+			Concerns:      []AdjudicatedItem{},
+			Observations:  []AdjudicatedItem{},
+			Dismissed:     []DismissedItem{},
+			CoverageAudit: makeCoverageAudit(charterIDs, nil),
+		})
+	}
+
+	t.Run("drops F-002 (1 of 3) and repair times out with ctx alive -> degraded fallback succeeds", func(t *testing.T) {
+		var s4Attempt int32
+		prov := &multiModelMockProvider{
+			name: "fake-degraded",
+			invokeFn: func(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == charters[0].ID {
+						return provider.InvokeResponse{
+							Content: mustJSONString(t, Stage2Output{Findings: []Finding{f1, f3}}),
+							Model:   "model-s2",
+						}, nil
+					}
+					return provider.InvokeResponse{
+						Content: mustJSONString(t, Stage2Output{Findings: []Finding{f2}}),
+						Model:   "model-s2",
+					}, nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return provider.InvokeResponse{Content: `{"challenges":[],"new_findings":[]}`, Model: "model-s3"}, nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					att := atomic.AddInt32(&s4Attempt, 1)
+					if att == 1 {
+						// Sorted order by severity: F-001 = f2 (critical), F-002 = f1 (high), F-003 = f3 (low).
+						// Drop F-002 (high severity).
+						return provider.InvokeResponse{
+							Content: makeStage4WithIDs("F-001", "F-003"),
+							Model:   "model-draft-0",
+						}, nil
+					}
+					return provider.InvokeResponse{Model: "model-timeout"}, fmt.Errorf("repair hung: %w", provider.ErrTimeout)
+				default:
+					return provider.InvokeResponse{}, fmt.Errorf("unexpected schema")
+				}
+			},
+		}
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("expected degraded Stage 4 fallback to succeed, got error: %v", err)
+		}
+
+		// Verify synthetic A-DEGRADED-001 Tier 2 concern preserves F-002 (f1: high).
+		var degraded *AdjudicatedItem
+		for i := range res.Concerns {
+			if res.Concerns[i].ID == "A-DEGRADED-001" {
+				degraded = &res.Concerns[i]
+				break
+			}
+		}
+		if degraded == nil {
+			t.Fatalf("expected synthetic concern A-DEGRADED-001, got concerns: %+v", res.Concerns)
+		}
+		if degraded.Severity != f1.Severity ||
+			degraded.Location != f1.Location ||
+			degraded.Finding != f1.Finding ||
+			degraded.Evidence != f1.Evidence ||
+			degraded.Recommendation != f1.Recommendation ||
+			degraded.Confidence != f1.Confidence ||
+			degraded.EvidenceBasis != f1.EvidenceBasis ||
+			degraded.VerificationHint != f1.VerificationHint ||
+			!reflect.DeepEqual(degraded.SourceFindingIDs, []string{"F-002"}) {
+			t.Errorf("synthetic A-DEGRADED-001 fields mismatch:\ngot:  %+v\nwant: %+v", *degraded, f1)
+		}
+
+		// Verify single-line DEGRADED STAGE 4 warning.
+		foundWarn := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "DEGRADED STAGE 4") && strings.Contains(w, "F-002") {
+				if strings.ContainsAny(w, "\r\n") {
+					t.Errorf("DEGRADED STAGE 4 warning must be single-line, got %q", w)
+				}
+				foundWarn = true
+			}
+		}
+		if !foundWarn {
+			t.Errorf("expected DEGRADED STAGE 4 warning citing F-002, got %v", res.Warnings)
+		}
+
+		// Verify Result.DegradedDroppedSeverities populated.
+		if !reflect.DeepEqual(res.DegradedDroppedSeverities, []Severity{SeverityHigh}) {
+			t.Errorf("DegradedDroppedSeverities = %v, want [high]", res.DegradedDroppedSeverities)
+		}
+	})
+
+	t.Run("repair exhaustion (err == nil && flaggedOut != nil) recovers without panic", func(t *testing.T) {
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == charters[0].ID {
+						return mustJSONString(t, Stage2Output{Findings: []Finding{f1, f3}}), nil
+					}
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f2}}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return `{"challenges":[],"new_findings":[]}`, nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					// Both initial and repair drop F-002 -> repair exhausts with flaggedOut != nil, err == nil.
+					return makeStage4WithIDs("F-001", "F-003"), nil
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("expected degraded recovery on repair exhaustion, got: %v", err)
+		}
+		if len(res.Concerns) != 1 || res.Concerns[0].ID != "A-DEGRADED-001" {
+			t.Fatalf("expected 1 synthetic concern A-DEGRADED-001, got %+v", res.Concerns)
+		}
+		if !reflect.DeepEqual(res.DegradedDroppedSeverities, []Severity{SeverityHigh}) {
+			t.Errorf("DegradedDroppedSeverities = %v, want [high]", res.DegradedDroppedSeverities)
+		}
+	})
+
+	t.Run("dropped Stage 3 candidate S3-001 maps cleanly into A-DEGRADED-001 and DegradedDroppedSeverities", func(t *testing.T) {
+		s3Finding := makeValidFinding("Cross-module lock inversion", "lock.go:99", SeverityCritical, ConfidenceMedium, "concurrency")
+		s3Finding.EvidenceBasis = EvidenceBasisTargetTextOnly
+		var s4Attempt int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == charters[0].ID {
+						return mustJSONString(t, Stage2Output{Findings: []Finding{f1}}), nil
+					}
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f3}}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == charters[0].ID {
+						return mustJSONString(t, Stage3Output{
+							Challenges:  []Challenge{},
+							NewFindings: []Finding{s3Finding},
+						}), nil
+					}
+					return `{"challenges":[],"new_findings":[]}`, nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					if atomic.AddInt32(&s4Attempt, 1) == 1 {
+						// Drop S3-001 (1 of 3 candidates: F-001, F-002, S3-001).
+						return makeStage4WithIDs("F-001", "F-002"), nil
+					}
+					return "", fmt.Errorf("repair timeout: %w", provider.ErrTimeout)
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		res, err := Run(context.Background(), Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if err != nil {
+			t.Fatalf("expected degraded recovery for dropped S3-001, got: %v", err)
+		}
+		if len(res.Concerns) != 1 || res.Concerns[0].ID != "A-DEGRADED-001" {
+			t.Fatalf("expected A-DEGRADED-001 concern, got %+v", res.Concerns)
+		}
+		got := res.Concerns[0]
+		if got.Finding != s3Finding.Finding || got.Location != s3Finding.Location || got.Severity != SeverityCritical || !reflect.DeepEqual(got.SourceFindingIDs, []string{"S3-001"}) {
+			t.Errorf("S3-001 synthetic concern mismatch: %+v", got)
+		}
+		if !reflect.DeepEqual(res.DegradedDroppedSeverities, []Severity{SeverityCritical}) {
+			t.Errorf("DegradedDroppedSeverities = %v, want [critical]", res.DegradedDroppedSeverities)
+		}
+	})
+
+	t.Run("evidenceTruncated warning propagates on both normal and degraded Stage 4 paths", func(t *testing.T) {
+		dir := t.TempDir()
+		bigTarget := filepath.Join(dir, "big.md")
+		if err := os.WriteFile(bigTarget, []byte(strings.Repeat("line of spec content\n", 15000)), 0o600); err != nil {
+			t.Fatalf("write big.md: %v", err)
+		}
+		bigWS, err := evidence.Stage(context.Background(), evidence.StageRequest{
+			Mode:    evidence.ModeBAR,
+			Targets: []string{bigTarget},
+			Task:    "Review big spec.",
+		})
+		if err != nil {
+			t.Fatalf("evidence.Stage: %v", err)
+		}
+		defer func() { _ = bigWS.Close() }()
+
+		for _, degrade := range []bool{false, true} {
+			name := "normal"
+			if degrade {
+				name = "degraded"
+			}
+			t.Run(name, func(t *testing.T) {
+				var s4Attempt int32
+				prov := provider.NewMockProvider(provider.MockConfig{
+					ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+						switch {
+						case bytes.Equal(req.JSONSchema, s2Schema):
+							cid := charterIDFromSystemPrompt(req.SystemPrompt)
+							if cid == charters[0].ID {
+								return mustJSONString(t, Stage2Output{Findings: []Finding{f1}}), nil
+							}
+							return mustJSONString(t, Stage2Output{Findings: []Finding{f3}}), nil
+						case bytes.Equal(req.JSONSchema, s3Schema):
+							return `{"challenges":[],"new_findings":[]}`, nil
+						case bytes.Equal(req.JSONSchema, s4Schema):
+							if !degrade {
+								return makeStage4WithIDs("F-001", "F-002"), nil
+							}
+							if atomic.AddInt32(&s4Attempt, 1) == 1 {
+								return makeStage4WithIDs("F-001"), nil
+							}
+							return "", fmt.Errorf("timeout: %w", provider.ErrTimeout)
+						default:
+							return "", fmt.Errorf("unexpected schema")
+						}
+					},
+				})
+
+				res, err := Run(context.Background(), Request{
+					Mode:      evidence.ModeBAR,
+					Workspace: bigWS,
+					Provider:  prov,
+					Charters:  charters,
+				})
+				if err != nil {
+					t.Fatalf("Run(%s) failed: %v", name, err)
+				}
+				foundTruncWarn := false
+				for _, w := range res.Warnings {
+					if strings.Contains(strings.ToLower(w), "stage4") && strings.Contains(strings.ToLower(w), "truncat") {
+						foundTruncWarn = true
+						break
+					}
+				}
+				if !foundTruncWarn {
+					t.Errorf("Run(%s): expected Stage 4 evidence truncation warning in Result.Warnings, got %v", name, res.Warnings)
+				}
+			})
+		}
+	})
+
+	t.Run("multi-attempt best-draft selection picks attempt 1 with model m2", func(t *testing.T) {
+		var s4Attempt int32
+		retries := 2
+		prov := &multiModelMockProvider{
+			name: "fake-multi-attempt",
+			invokeFn: func(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					cid := charterIDFromSystemPrompt(req.SystemPrompt)
+					if cid == charters[0].ID {
+						return provider.InvokeResponse{
+							Content: mustJSONString(t, Stage2Output{Findings: []Finding{f1, f3}}),
+							Model:   "m2",
+						}, nil
+					}
+					return provider.InvokeResponse{
+						Content: mustJSONString(t, Stage2Output{Findings: []Finding{f2, f4}}),
+						Model:   "m2",
+					}, nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return provider.InvokeResponse{Content: `{"challenges":[],"new_findings":[]}`, Model: "m2"}, nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					switch atomic.AddInt32(&s4Attempt, 1) {
+					case 1:
+						// Attempt 0: drops 2 of 4 (F-003, F-004).
+						return provider.InvokeResponse{
+							Content: makeStage4WithIDs("F-001", "F-002"),
+							Model:   "m1",
+						}, nil
+					case 2:
+						// Repair attempt 1: drops only 1 of 4 (F-004), model "m2".
+						return provider.InvokeResponse{
+							Content: makeStage4WithIDs("F-001", "F-002", "F-003"),
+							Model:   "m2",
+						}, nil
+					default:
+						// Repair attempt 2: times out.
+						return provider.InvokeResponse{Model: "m3"}, fmt.Errorf("timeout: %w", provider.ErrTimeout)
+					}
+				default:
+					return provider.InvokeResponse{}, fmt.Errorf("unexpected schema")
+				}
+			},
+		}
+
+		res, err := Run(context.Background(), Request{
+			Mode:             evidence.ModeBAR,
+			Workspace:        ws,
+			Provider:         prov,
+			Charters:         charters,
+			MaxRepairRetries: &retries,
+		})
+		if err != nil {
+			t.Fatalf("expected best-draft recovery from attempt 1, got: %v", err)
+		}
+		if len(res.Findings) != 3 {
+			t.Fatalf("expected 3 findings from attempt 1's draft, got %d", len(res.Findings))
+		}
+		if len(res.Concerns) != 1 || !reflect.DeepEqual(res.Concerns[0].SourceFindingIDs, []string{"F-004"}) {
+			t.Fatalf("expected only F-004 preserved as A-DEGRADED-001, got %+v", res.Concerns)
+		}
+		if res.Model != "m2" {
+			t.Errorf("expected producing attempt 1's model %q to be preserved in Result.Model, got %q", "m2", res.Model)
+		}
+	})
+
+	t.Run("completeness bound fail-closed: 2 of 2 dropped and 2 of 3 dropped both fail", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			s2Charter0   []Finding
+			s2Charter1   []Finding
+			s4KeptIDs    []string
+		}{
+			{
+				name:       "all dropped (2 of 2)",
+				s2Charter0: []Finding{f1},
+				s2Charter1: []Finding{f2},
+				s4KeptIDs:  nil,
+			},
+			{
+				name:       "over 50 percent dropped (2 of 3)",
+				s2Charter0: []Finding{f1, f3},
+				s2Charter1: []Finding{f2},
+				s4KeptIDs:  []string{"F-001"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var s4Attempt int32
+				prov := provider.NewMockProvider(provider.MockConfig{
+					ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+						switch {
+						case bytes.Equal(req.JSONSchema, s2Schema):
+							if charterIDFromSystemPrompt(req.SystemPrompt) == charters[0].ID {
+								return mustJSONString(t, Stage2Output{Findings: tc.s2Charter0}), nil
+							}
+							return mustJSONString(t, Stage2Output{Findings: tc.s2Charter1}), nil
+						case bytes.Equal(req.JSONSchema, s3Schema):
+							return `{"challenges":[],"new_findings":[]}`, nil
+						case bytes.Equal(req.JSONSchema, s4Schema):
+							if atomic.AddInt32(&s4Attempt, 1) == 1 {
+								return makeStage4WithIDs(tc.s4KeptIDs...), nil
+							}
+							return "", fmt.Errorf("timeout: %w", provider.ErrTimeout)
+						default:
+							return "", fmt.Errorf("unexpected schema")
+						}
+					},
+				})
+
+				_, err := Run(context.Background(), Request{
+					Mode:      evidence.ModeBAR,
+					Workspace: ws,
+					Provider:  prov,
+					Charters:  charters,
+				})
+				if err == nil {
+					t.Fatalf("%s: expected fail-closed error, got nil", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("outer ctx cancellation fails closed with no degraded fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var s4Attempt int32
+		prov := provider.NewMockProvider(provider.MockConfig{
+			ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+				switch {
+				case bytes.Equal(req.JSONSchema, s2Schema):
+					if charterIDFromSystemPrompt(req.SystemPrompt) == charters[0].ID {
+						return mustJSONString(t, Stage2Output{Findings: []Finding{f1, f3}}), nil
+					}
+					return mustJSONString(t, Stage2Output{Findings: []Finding{f2}}), nil
+				case bytes.Equal(req.JSONSchema, s3Schema):
+					return `{"challenges":[],"new_findings":[]}`, nil
+				case bytes.Equal(req.JSONSchema, s4Schema):
+					if atomic.AddInt32(&s4Attempt, 1) == 1 {
+						return makeStage4WithIDs("F-001", "F-003"), nil
+					}
+					cancel()
+					return "", context.Canceled
+				default:
+					return "", fmt.Errorf("unexpected schema")
+				}
+			},
+		})
+
+		_, err := Run(ctx, Request{
+			Mode:      evidence.ModeBAR,
+			Workspace: ws,
+			Provider:  prov,
+			Charters:  charters,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on outer ctx cancel, got: %v", err)
+		}
+	})
+
+	t.Run("fabricated ID or malformed JSON initial draft fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			initial string
+		}{
+			{
+				name:    "fabricated ID F-999",
+				initial: makeStage4WithIDs("F-001", "F-999"),
+			},
+			{
+				name:    "malformed JSON",
+				initial: `{"findings": [broken`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var s4Attempt int32
+				prov := provider.NewMockProvider(provider.MockConfig{
+					ResponseFunc: func(ctx context.Context, req provider.InvokeRequest) (string, error) {
+						switch {
+						case bytes.Equal(req.JSONSchema, s2Schema):
+							if charterIDFromSystemPrompt(req.SystemPrompt) == charters[0].ID {
+								return mustJSONString(t, Stage2Output{Findings: []Finding{f1, f3}}), nil
+							}
+							return mustJSONString(t, Stage2Output{Findings: []Finding{f2}}), nil
+						case bytes.Equal(req.JSONSchema, s3Schema):
+							return `{"challenges":[],"new_findings":[]}`, nil
+						case bytes.Equal(req.JSONSchema, s4Schema):
+							if atomic.AddInt32(&s4Attempt, 1) == 1 {
+								return tc.initial, nil
+							}
+							return "", fmt.Errorf("timeout: %w", provider.ErrTimeout)
+						default:
+							return "", fmt.Errorf("unexpected schema")
+						}
+					},
+				})
+
+				_, err := Run(context.Background(), Request{
+					Mode:      evidence.ModeBAR,
+					Workspace: ws,
+					Provider:  prov,
+					Charters:  charters,
+				})
+				if err == nil {
+					t.Fatalf("%s: expected fail-closed error, got nil", tc.name)
+				}
+			})
+		}
+	})
+}
+
+type multiModelMockProvider struct {
+	name     string
+	invokeFn func(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error)
+}
+
+func (m *multiModelMockProvider) Name() string { return m.name }
+func (m *multiModelMockProvider) Capabilities() provider.Capabilities {
+	return provider.Capabilities{SupportsReadOnlyTools: false}
+}
+func (m *multiModelMockProvider) Invoke(ctx context.Context, req provider.InvokeRequest) (provider.InvokeResponse, error) {
+	return m.invokeFn(ctx, req)
+}
